@@ -884,7 +884,7 @@ const VendorQuotationPage = () => {
             <span className="count-badge">{quotations.filter((quotation) => quotation.status === 'Rejected').length} Rejected</span>
           </div>
           <div className="history-table-wrapper vq-table-wrapper">
-            <table className="history-table vq-history-table">
+            <table className="history-table vq-history-table vq-rejected-table">
               <thead><tr>
                 <th>Quotation</th><th>Vendor</th><th>Enquiry / Indent</th>
                 <th>Rejection Reason</th><th>Actions</th>
@@ -896,7 +896,7 @@ const VendorQuotationPage = () => {
                     <td>{quotation.vendorName}</td>
                     <td>{quotation.enquiryNumber}<div className="vq-secondary-text">{quotation.indentNumber || '—'}</div></td>
                     <td>{quotation.rejectionReason || 'No reason recorded'}</td>
-                    <td>
+                    <td className="vq-rejected-actions-cell">
                       <div className="vq-action-stack">
                         <button type="button" className="button-secondary button-small" onClick={() => setViewDetail(quotation.quotationNumber)}>View</button>
                         {canFollowup && <button type="button" className="button-primary button-small" onClick={() => handleBeginRevision(quotation)}>Request Revision from Same Vendor</button>}
