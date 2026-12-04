@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { AlertTriangle } from 'lucide-react';
-import { NEUTRAL_LOGO_DATA_URI as defaultLogoUrl } from '../utils/companyBranding.js';
+import officialLogoUrl from '../assets/logo.png';
 import { useCompanyBranding } from '../utils/companyBranding.js';
 
 import { setStoredAuth } from '../utils/auth.js';
@@ -18,7 +18,7 @@ export const getStoredAuth = () => {
 };
 
 const LoginPage = ({ onLoginSuccess }) => {
-  const { logoUrl, companyName: brandName, company: brandCompany } = useCompanyBranding(defaultLogoUrl);
+  const { logoUrl, companyName: brandName, company: brandCompany } = useCompanyBranding(officialLogoUrl);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -93,7 +93,7 @@ const LoginPage = ({ onLoginSuccess }) => {
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || 'Unable to sign in.');
-      const authData = { ...payload.user, token: payload.token, expiresAt: payload.expiresAt, loginTime: new Date().toISOString() };
+      const authData = { ...payload.user, token: payload.token, expiresAt: payload.expiresAt, resetEpoch: payload.resetEpoch, loginTime: new Date().toISOString() };
       setStoredAuth(authData);
       setPassword('');
       if (onLoginSuccess) onLoginSuccess(authData);
@@ -136,10 +136,6 @@ const LoginPage = ({ onLoginSuccess }) => {
               width: '74px',
               height: '74px',
               margin: '0 auto 14px',
-              borderRadius: '14px',
-              background: '#f8fafc',
-              border: '1px solid #e2e8f0',
-              padding: '6px',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center'

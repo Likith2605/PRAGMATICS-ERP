@@ -1,11 +1,13 @@
 export const PHONE_ERROR = 'Phone number must contain exactly 10 digits.';
 export const EMAIL_ERROR = 'Please enter a valid email address.';
 export const GSTIN_ERROR = 'GSTIN must contain exactly 15 alphanumeric characters.';
+export const PAN_ERROR = 'PAN must contain five letters, four digits, and a final letter.';
 
 export const EMAIL_PATTERN = "[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])";
 export const GSTIN_PATTERN = '[A-Z0-9]{15}';
 
 const GSTIN_REGEX = new RegExp(`^${GSTIN_PATTERN}$`);
+const PAN_REGEX = /^[A-Z]{5}[0-9]{4}[A-Z]$/;
 const EMAIL_REGEX = new RegExp(`^(?=.{3,254}$)${EMAIL_PATTERN}$`, 'i');
 
 const empty = (value) => value == null || String(value).length === 0;
@@ -27,6 +29,11 @@ export const validateEmail = (value, { required = false } = {}) => {
 export const validateGSTIN = (value, { required = false } = {}) => {
   if (empty(value)) return required ? GSTIN_ERROR : null;
   return GSTIN_REGEX.test(String(value)) ? null : GSTIN_ERROR;
+};
+
+export const validatePAN = (value, { required = false } = {}) => {
+  if (empty(value)) return required ? PAN_ERROR : null;
+  return PAN_REGEX.test(String(value)) ? null : PAN_ERROR;
 };
 
 export const normalizeGSTINInput = (value) => String(value ?? '').toUpperCase();

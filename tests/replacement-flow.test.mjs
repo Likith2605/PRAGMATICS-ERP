@@ -29,8 +29,37 @@ globalThis.localStorage = {
     return mem.size;
   }
 };
+globalThis.window = {
+  location: { port: '5173', hostname: 'localhost' },
+  setTimeout: globalThis.setTimeout.bind(globalThis),
+  clearTimeout: globalThis.clearTimeout.bind(globalThis),
+  dispatchEvent: () => true
+};
+await import('./helpers/availability-api-stub.mjs');
+const { installWorkflowStockPostingStub } = await import('./helpers/workflow-stock-posting-stub.mjs');
+installWorkflowStockPostingStub();
 
 const W = await import('../src/utils/workflowService.js');
+const S = await import('../src/utils/storeService.js');
+
+/* This suite exercises the legacy Debit Note mutation API. Public relationship
+ * reads now use the PostgreSQL authority cache, so mirror each legacy mutation
+ * into that cache before the read assertions. */
+const syncDebitAuthority = () => W.setDebitNoteAuthorityCache(JSON.parse(localStorage.getItem('debitNotes') || '[]'));
+const WA = new Proxy(W, {
+  get(target, prop) {
+    const value = target[prop];
+    if (typeof value === 'function' &&
+      /^(createDebitNote|issueDebitNote|reviewDebitNote|approveDebitNoteByAdmin|submitDebitNoteRequest|sendDebitNoteToVendor|closeDebitNote)$/.test(String(prop))) {
+      return (...args) => {
+        const result = value(...args);
+        syncDebitAuthority();
+        return result;
+      };
+    }
+    return value;
+  }
+});
 const { hasPermission } = await import('../src/utils/permissions.js');
 
 /* --------------------------------- test runner --------------------------------- */
@@ -141,6 +170,7 @@ const seed = () => {
 /* =================================== scenario =================================== */
 section('0. Seeding + RBAC tokens');
 seed();
+await S.hydrateInventoryItemAuthority();
 check(W.getPurchaseOrders().length === 1, 'seeded 1 purchase order');
 
 loginAs('Store Department', 'store_manager', 'Suresh Store');
@@ -267,16 +297,13 @@ check(rejections[0].items[0].rejectedQty === 10, 'rejection carries the 10 rejec
 check(rejections[0].receiptNumber === rec1.receiptNumber, 'rejection linked to the receipt');
 
 loginAs('Store Department', 'store_manager', 'Suresh Store');
-const posted = W.postApprovedMaterialToInventory(qc1.qcNumber);
-check(posted.posted === 2, `two accepted lines posted (${posted.posted})`);
+const posted = await W.postApprovedMaterialToInventory(qc1.qcNumber);
+check(posted.movements.length === 2, `two accepted lines posted (${posted.movements.length})`);
 check(invQty('RAW-001') === 90, 'inventory holds 90 accepted MS Plate (100 − 10 rejected)');
 check(invQty('RAW-002') === 50, 'inventory holds 50 accepted SS 304 Sheet');
 check(stockInFor('RAW-001', 'PO-900').length === 1, 'one IN transaction for the accepted line');
-expectThrows(
-  () => W.postApprovedMaterialToInventory(qc1.qcNumber),
-  /already been posted/,
-  'duplicate inventory posting blocked'
-);
+const retryPost = await W.postApprovedMaterialToInventory(qc1.qcNumber);
+check(retryPost.duplicate === true, 'duplicate inventory posting is idempotent on the server');
 check(invQty('RAW-001') === 90, 'inventory unchanged after the blocked second posting');
 
 const prog1 = W.getPOProgress('PO-900');
@@ -287,7 +314,7 @@ check(!prog1.closureReady, 'PO cannot close while the rejection is open');
 /* --------------------------- 3. Debit Note approval chain --------------------------- */
 section('3. Debit Note: Store request → Admin approval → Purchase issues → vendor with reasons');
 loginAs('Store Department', 'store_manager', 'Suresh Store');
-const dn1 = W.createDebitNote({
+const dn1 = WA.createDebitNote({
   rejectionNumber,
   debitNoteDate: '2026-10-04',
   items: [{ materialCode: 'RAW-001', materialName: 'MS Plate 10mm', debitQty: 10 }]
@@ -298,27 +325,27 @@ check(dn1.receiptNumber === rec1.receiptNumber, 'receipt resolved automatically'
 check(dn1.qcNumber === qc1.qcNumber, 'quality check resolved automatically');
 
 loginAs('Purchase Department', 'purchase_manager', 'Priya Purchase');
-expectThrows(() => W.reviewDebitNote(dn1.debitNoteNumber), /Requested/, 'Purchase cannot review a Draft');
+expectThrows(() => WA.reviewDebitNote(dn1.debitNoteNumber), /Requested/, 'Purchase cannot review a Draft');
 expectThrows(
-  () => W.issueDebitNote(dn1.debitNoteNumber),
+  () => WA.issueDebitNote(dn1.debitNoteNumber),
   /submit it for Admin approval/,
   'Purchase cannot issue a Draft — the Draft → Issue shortcut is closed'
 );
 expectThrows(
-  () => W.approveDebitNoteByAdmin(dn1.debitNoteNumber),
+  () => WA.approveDebitNoteByAdmin(dn1.debitNoteNumber),
   /Permission denied/,
   'Purchase cannot approve as the Admin'
 );
 loginAs('Store Department', 'store_manager', 'Suresh Store');
 expectThrows(() => W.approveDebitNote(dn1.debitNoteNumber), /Permission denied/, 'Store cannot approve');
 expectThrows(
-  () => W.approveDebitNoteByAdmin(dn1.debitNoteNumber),
+  () => WA.approveDebitNoteByAdmin(dn1.debitNoteNumber),
   /Permission denied/,
   'Store cannot approve as the Admin'
 );
 
 /* Store submits → it goes to the ADMIN, and Store keeps visibility of it. */
-const requested = W.submitDebitNoteRequest(dn1.debitNoteNumber);
+const requested = WA.submitDebitNoteRequest(dn1.debitNoteNumber);
 check(requested.status === W.DEBIT_NOTE_STATUS.ADMIN_REVIEW, `status → ${requested.status}`);
 check(requested.requestedBy === 'Suresh Store', 'requester recorded');
 check(
@@ -332,7 +359,7 @@ check(
   'Store is notified and keeps visibility of its own request'
 );
 expectThrows(
-  () => W.issueDebitNote(dn1.debitNoteNumber),
+  () => WA.issueDebitNote(dn1.debitNoteNumber),
   /awaiting Admin approval/,
   'a submitted Debit Note cannot be issued before the Admin approves it'
 );
@@ -343,7 +370,7 @@ const dnCtx = W.getDebitNoteContext(rejectionNumber);
 check(dnCtx.lines[0].remainingQty === 0, 'the rejected quantity is reserved by the open request');
 expectThrows(
   () =>
-    W.createDebitNote({
+    WA.createDebitNote({
       rejectionNumber,
       items: [{ materialCode: 'RAW-001', materialName: 'MS Plate 10mm', debitQty: 5 }]
     }),
@@ -353,22 +380,22 @@ expectThrows(
 
 loginAs('Store Department', 'store_manager', 'Suresh Store');
 expectThrows(
-  () => W.issueDebitNote(dn1.debitNoteNumber),
+  () => WA.issueDebitNote(dn1.debitNoteNumber),
   /awaiting Admin approval/,
   'Store cannot issue before the Admin approves either'
 );
-expectThrows(() => W.reviewDebitNote(dn1.debitNoteNumber), /Permission denied/, 'Store cannot move it into Purchase review');
+expectThrows(() => WA.reviewDebitNote(dn1.debitNoteNumber), /Permission denied/, 'Store cannot move it into Purchase review');
 
 /* The Admin approval is the gate — Purchase does NOT review first. */
 loginAs('Purchase Department', 'purchase_manager', 'Priya Purchase');
 expectThrows(
-  () => W.reviewDebitNote(dn1.debitNoteNumber),
+  () => WA.reviewDebitNote(dn1.debitNoteNumber),
   /Admin Approval/,
   'Purchase review is not the gate — the note is with the Admin'
 );
 
 loginAs('Admin', 'admin', 'Ravi Admin');
-const adminApproved = W.approveDebitNoteByAdmin(dn1.debitNoteNumber);
+const adminApproved = WA.approveDebitNoteByAdmin(dn1.debitNoteNumber);
 check(adminApproved.status === W.DEBIT_NOTE_STATUS.APPROVED, `status → ${adminApproved.status}`);
 check(adminApproved.adminApprovedBy === 'Ravi Admin', 'Admin approval recorded');
 check(
@@ -395,12 +422,12 @@ check(
 );
 
 loginAs('Purchase Department', 'purchase_manager', 'Priya Purchase');
-const issued = W.issueDebitNote(dn1.debitNoteNumber);
+const issued = WA.issueDebitNote(dn1.debitNoteNumber);
 check(issued.status === W.DEBIT_NOTE_STATUS.ISSUED, `status → ${issued.status}`);
 check(issued.issuedBy === 'Priya Purchase', 'issuer recorded');
-expectThrows(() => W.issueDebitNote(dn1.debitNoteNumber), /already issued/, 'an issued Debit Note cannot be re-issued');
+expectThrows(() => WA.issueDebitNote(dn1.debitNoteNumber), /already issued/, 'an issued Debit Note cannot be re-issued');
 
-const sentVendor = W.sendDebitNoteToVendor(dn1.debitNoteNumber);
+const sentVendor = WA.sendDebitNoteToVendor(dn1.debitNoteNumber);
 check(sentVendor.status === W.DEBIT_NOTE_STATUS.SENT_VENDOR, `status → ${sentVendor.status}`);
 check(Boolean(sentVendor.vendorNotice) && sentVendor.vendorNotice.lines.length === 1, 'a rejection notice travels with the Debit Note to the vendor');
 check(
@@ -421,12 +448,12 @@ check(
 /* The loop is not finished: the Debit Note stays open until the replacement
    material has been received and passed Quality Check. */
 expectThrows(
-  () => W.closeDebitNote(dn1.debitNoteNumber),
+  () => WA.closeDebitNote(dn1.debitNoteNumber),
   /have not passed Quality Check as replacement material/,
   'the Debit Note cannot be closed before the replacement passes Quality Check'
 );
 expectThrows(
-  () => W.closeDebitNote(dn1.debitNoteNumber, { force: true }),
+  () => WA.closeDebitNote(dn1.debitNoteNumber, { force: true }),
   /have not passed Quality Check as replacement material/,
   'the force flag does not bypass the replacement Quality Check requirement'
 );
@@ -513,7 +540,7 @@ check(!acceptedAwaitingInventory.closureReady, 'physical fulfillment does not re
 check(acceptedAwaitingInventory.status === W.PO_STATUS.FULL, 'PO is Fully Received before inventory/invoice closure');
 
 loginAs('Store Department', 'store_manager', 'Suresh Store');
-W.postApprovedMaterialToInventory(qc2.qcNumber);
+await W.postApprovedMaterialToInventory(qc2.qcNumber);
 check(invQty('RAW-001') === 100, 'inventory = 90 + 10 replacement = 100 accepted units');
 
 const finalProgress = W.getPOProgress('PO-900');
@@ -533,11 +560,11 @@ check(storedPO.payload.poDetails.pendingReplacementQty === 0, 'persisted pending
    be closed: receive → re-inspect → close. */
 section('5b. Debit Note closes only after the replacement passes Quality Check');
 loginAs('Purchase Department', 'purchase_manager', 'Priya Purchase');
-const closed = W.closeDebitNote(dn1.debitNoteNumber);
+const closed = WA.closeDebitNote(dn1.debitNoteNumber);
 check(closed.status === W.DEBIT_NOTE_STATUS.CLOSED, `status → ${closed.status}`);
 check(closed.closedBy === 'Priya Purchase', 'closer recorded (Purchase)');
 expectThrows(
-  () => W.closeDebitNote(dn1.debitNoteNumber),
+  () => WA.closeDebitNote(dn1.debitNoteNumber),
   /send it to the vendor|already/i,
   'a closed note cannot be closed twice'
 );

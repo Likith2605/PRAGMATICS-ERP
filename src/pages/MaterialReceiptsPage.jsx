@@ -1,4 +1,4 @@
-import { useMemo, useState, useEffect } from 'react';
+import { useMemo, useState, useEffect, useRef } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { FileText, Pencil } from 'lucide-react';
 import NotificationsPanel from '../components/NotificationsPanel.jsx';
@@ -14,6 +14,7 @@ import {
   getRejectionReport,
   getDebitNoteSummaryForRejection,
   getDebitNoteContext,
+  hydrateDebitNoteAuthority,
   forwardRejectionToPurchase,
   sendRejectionToVendor,
   getQualityCheck,
@@ -23,13 +24,18 @@ import {
   postApprovedMaterialToInventory} from '../utils/workflowService.js';
 import { saveWorkflowDocument, openWorkflowDocument } from '../utils/workflowFiles.js';
 import { generateMaterialReceiptPDF } from '../services/pdfGenerator.js';
-import { deleteMaterialReceiptApi, listMaterialReceiptsApi } from '../services/materialReceiptApi.js';
+import { createVendorDeliveryRecordApi, deleteMaterialReceiptApi, listMaterialReceiptQualityChecksApi, listMaterialReceiptsApi } from '../services/materialReceiptApi.js';
+import { ensureQualityCheckReport } from '../services/qualityCheckReportService.js';
 import { listPurchaseOrders } from '../services/procurementIntakeApi.js';
+import { listInventoryItems } from '../services/inventoryApi.js';
 import { flushErpStateSync } from '../services/erpStateSync.js';
-import MaterialReceiptMigrationReview from '../components/MaterialReceiptMigrationReview.jsx';
 
 const badgeClass = (status) => `status-badge st-${String(status || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}`;
 const num = (v) => Number(v) || 0;
+const debitNoteLabels = (numbers = []) =>
+  numbers.map(({ debitNoteNumber, status }) => `${debitNoteNumber} (${status})`);
+const createVendorDeliveryToken = () =>
+  `vendor-delivery:${Date.now()}:${Math.random().toString(36).slice(2, 12)}`;
 
 /** Purchase Order PDF that Purchase sent to the Store Department on save. */
 const poDocumentsFor = (ref) => {
@@ -61,7 +67,7 @@ const buildEditLines = (rec) => {
         (!it.materialCode && i.materialName === it.materialName)
     );
   return (rec.items || []).map((it) => {
-    const pl = match(prog.lines, it);
+    const pl = match(Array.isArray(prog?.lines) ? prog.lines : [], it);
     const qcLine = qcRec ? match(qcRec.items, it) : null;
     const reportLine = report ? match(report.items, it) : null;
     const own = num(it.receivedQty);
@@ -105,14 +111,27 @@ const MaterialReceiptsPage = () => {
   const [message, setMessage] = useState(null);
   const [tick, setTick] = useState(0);
   const [serverReceipts, setServerReceipts] = useState([]);
+  const [serverReceiptQCs, setServerReceiptQCs] = useState([]);
+  const [qcLoadError, setQcLoadError] = useState('');
   const [serverPOs, setServerPOs] = useState([]);
+  const [inventoryItems, setInventoryItems] = useState([]);
+  const [inventoryLoadError, setInventoryLoadError] = useState('');
   const [poLoadError, setPoLoadError] = useState('');
   const [receiptsError, setReceiptsError] = useState('');
+  const [debitNoteLoadError, setDebitNoteLoadError] = useState('');
   const [receiptsLoading, setReceiptsLoading] = useState(true);
   const [receiptSearch, setReceiptSearch] = useState('');
   const [awaitingSearch, setAwaitingSearch] = useState('');
   const [rejectionSearch, setRejectionSearch] = useState('');
   const [searchParams, setSearchParams] = useSearchParams();
+
+  useEffect(() => {
+    let active = true;
+    listInventoryItems()
+      .then((rows) => { if (active) { setInventoryItems(rows); setInventoryLoadError(''); } })
+      .catch((error) => { if (active) { setInventoryItems([]); setInventoryLoadError(error.message || 'Inventory could not be loaded.'); } });
+    return () => { active = false; };
+  }, []);
 
   // Notification / dashboard deep links carry ?po= (open the receipt form for
   // that PO) or ?receipt= (open a recorded receipt). Applied once, then cleared
@@ -169,6 +188,30 @@ const MaterialReceiptsPage = () => {
     } finally { setReceiptsLoading(false); }
   };
   useEffect(() => { refreshReceipts().catch(() => {}); }, []);
+  useEffect(() => {
+    let active = true;
+    const handleDebitNoteAuthorityUpdated = () => {
+      setDebitNoteLoadError('');
+      setTick((current) => current + 1);
+    };
+    window.addEventListener('debit-note-authority-updated', handleDebitNoteAuthorityUpdated);
+    hydrateDebitNoteAuthority().catch((error) => {
+      if (active) {
+        setDebitNoteLoadError(error.message || 'Debit Note relationships could not be refreshed.');
+      }
+    });
+    return () => {
+      active = false;
+      window.removeEventListener('debit-note-authority-updated', handleDebitNoteAuthorityUpdated);
+    };
+  }, []);
+  useEffect(() => {
+    let active = true;
+    listMaterialReceiptQualityChecksApi()
+      .then((checks) => { if (active) { setServerReceiptQCs(checks); setQcLoadError(''); } })
+      .catch((error) => { if (active) { setServerReceiptQCs([]); setQcLoadError(error.message); } });
+    return () => { active = false; };
+  }, []);
   const receipts = useMemo(() => serverReceipts, [serverReceipts, tick]);
   const rejections = useMemo(() => getRejectionReports(), [tick]);
   const canCreate = hasPermission('receipt.create');
@@ -249,7 +292,6 @@ const MaterialReceiptsPage = () => {
         )}
       </div>
 
-      {tab === 'receipts' && <MaterialReceiptMigrationReview onImported={refreshReceipts} />}
       {receiptsLoading && <p role="status">Loading Material Receipts from PostgreSQL…</p>}
 
       {message && (
@@ -419,6 +461,7 @@ const MaterialReceiptsPage = () => {
 
       {receiptsError && <div className="alert alert-error" role="alert">{receiptsError}</div>}
       {poLoadError && <div className="alert alert-error" role="alert">{poLoadError}</div>}
+      {inventoryLoadError && <div className="alert alert-error" role="alert">Inventory items could not be loaded from PostgreSQL: {inventoryLoadError}</div>}
       {tab === 'receipts' &&
         (creating ? (
           <ReceiptForm
@@ -440,6 +483,8 @@ const MaterialReceiptsPage = () => {
           <ReceiptDetail
             key={`${receipt.receiptNumber}-${tick}`}
             receipt={receipt}
+            qcRecord={serverReceiptQCs.find((row) => String(row.receiptNumber) === String(receipt.receiptNumber)) || null}
+            qcLoadError={qcLoadError}
             onBack={() => { setOpenReceipt(null); setTick((t) => t + 1); }}
             onEdit={(receiptNumber) => {
               setEditingReceipt(receiptNumber);
@@ -461,6 +506,10 @@ const MaterialReceiptsPage = () => {
             }}
             flash={flash}
             canCreate={canCreate}
+            onReportUpdated={(updated) => setServerReceiptQCs((current) => [
+              updated,
+              ...current.filter((row) => String(row.qcNumber) !== String(updated.qcNumber))
+            ])}
           />
         ) : (
           <div className="content-block">
@@ -531,7 +580,16 @@ const MaterialReceiptsPage = () => {
 
 /* ------------------------------- receipt form ------------------------------- */
 
-export const ReceiptForm = ({ onDone, onCancel, onError, initialPO = '', editing = null }) => {
+export const ReceiptForm = ({
+  onDone,
+  onCancel,
+  onError,
+  initialPO = '',
+  editing = null,
+  mode = 'receipt',
+  serverProgress = null,
+  onUploadStateChange
+}) => {
   const [formPOs, setFormPOs] = useState([]);
   useEffect(() => {
     let active = true;
@@ -557,6 +615,10 @@ export const ReceiptForm = ({ onDone, onCancel, onError, initialPO = '', editing
   const [lines, setLines] = useState(() => (editing ? buildEditLines(editing) : []));
   const [docs, setDocs] = useState(editing?.documents || []);
   const [uploading, setUploading] = useState(false);
+  const [savingVendorRecord, setSavingVendorRecord] = useState(false);
+  const [uploadError, setUploadError] = useState(null);
+  const vendorDeliveryCreateToken = useRef(createVendorDeliveryToken());
+  const vendorDeliverySubmitInFlight = useRef(false);
   const [linkedQc, setLinkedQc] = useState(() =>
     editing ? getQualityCheckForReceipt(editing.receiptNumber) : null
   );
@@ -564,9 +626,10 @@ export const ReceiptForm = ({ onDone, onCancel, onError, initialPO = '', editing
 
   // While editing, the receipt's own quantities are excluded from the progress
   // so "Previously Received" / "Balance" describe the state after this save.
-  const progress = poNumber
-    ? getPOProgress(poNumber, editing ? { excludeReceipt: editing.receiptNumber } : {})
-    : null;
+  const selectedServerProgress = formPOs.find((po) => String(po.reference) === String(poNumber))?.progress || null;
+  const progress = mode === 'vendorRecord'
+    ? serverProgress || selectedServerProgress
+    : poNumber ? getPOProgress(poNumber, editing ? { excludeReceipt: editing.receiptNumber } : {}) : null;
   /* PO PDF sent to Store by Purchase when the Purchase Order was saved. */
   const poDocuments = poDocumentsFor(poNumber);
 
@@ -576,6 +639,9 @@ export const ReceiptForm = ({ onDone, onCancel, onError, initialPO = '', editing
     : [];
   const replacementReport = replacementFor
     ? openRejections.find((r) => r.rejectionNumber === replacementFor) || getRejectionReport(replacementFor)
+    : null;
+  const replacementDebitNotes = replacementReport
+    ? getDebitNoteSummaryForRejection(replacementReport.rejectionNumber)
     : null;
   const isReplacement = Boolean(replacementReport);
 
@@ -646,6 +712,8 @@ export const ReceiptForm = ({ onDone, onCancel, onError, initialPO = '', editing
 
   const handleFiles = async (kind, fileList) => {
     setUploading(true);
+    onUploadStateChange?.(true);
+    setUploadError(null);
     try {
       const added = [];
       for (const file of Array.from(fileList || [])) {
@@ -654,14 +722,22 @@ export const ReceiptForm = ({ onDone, onCancel, onError, initialPO = '', editing
       }
       setDocs((prev) => [...prev, ...added]);
     } catch (err) {
-      onError(err);
+      setUploadError({ status: err.status, message: err.message });
+      if (mode !== 'vendorRecord') onError?.(err);
     } finally {
       setUploading(false);
+      onUploadStateChange?.(false);
     }
   };
 
   const submit = async (e) => {
     e.preventDefault();
+    const savingVendorDeliveryRecord = mode === 'vendorRecord';
+    if (savingVendorDeliveryRecord) {
+      if (vendorDeliverySubmitInFlight.current) return;
+      vendorDeliverySubmitInFlight.current = true;
+      setSavingVendorRecord(true);
+    }
     try {
       if (editing) {
         const result = await updateMaterialReceipt(editing.receiptNumber, {
@@ -678,6 +754,35 @@ export const ReceiptForm = ({ onDone, onCancel, onError, initialPO = '', editing
           documents: docs
         });
         onDone(result.receipt.receiptNumber);
+        return;
+      }
+      if (mode === 'vendorRecord') {
+        if (!/^\d{10}$/.test(contactNumber)) throw new Error('Contact number must contain exactly 10 digits.');
+        const result = await createVendorDeliveryRecordApi({
+          poNumber,
+          invoiceNumber,
+          invoiceDate,
+          dcNumber,
+          dcDate,
+          vehicleNumber,
+          deliveredBy,
+          contactNumber,
+          transporter,
+          remarks,
+          documents: docs
+        }, vendorDeliveryCreateToken.current);
+        onDone(result.record);
+        vendorDeliveryCreateToken.current = createVendorDeliveryToken();
+        setInvoiceNumber('');
+        setInvoiceDate(new Date().toISOString().slice(0, 10));
+        setDcNumber('');
+        setDcDate('');
+        setVehicleNumber('');
+        setDeliveredBy('');
+        setContactNumber('');
+        setTransporter('');
+        setRemarks('');
+        setDocs([]);
         return;
       }
       const result = await createMaterialReceipt({
@@ -699,6 +804,11 @@ export const ReceiptForm = ({ onDone, onCancel, onError, initialPO = '', editing
       onDone(result.receipt.receiptNumber);
     } catch (err) {
       onError(err);
+    } finally {
+      if (savingVendorDeliveryRecord) {
+        vendorDeliverySubmitInFlight.current = false;
+        setSavingVendorRecord(false);
+      }
     }
   };
 
@@ -724,31 +834,35 @@ export const ReceiptForm = ({ onDone, onCancel, onError, initialPO = '', editing
       )}
       <div className="form-section">
         <div className="section-heading">
-          <h3>Receipt Header</h3>
+          <h3>{mode === 'vendorRecord' ? 'Vendor Delivery Record' : 'Receipt Header'}</h3>
         </div>
         <div className="section-grid">
           <div className="field-group">
             <label>Purchase Order *</label>
-            <select
-              required
-              value={poNumber}
-              disabled={Boolean(editing)}
-              title={editing ? 'The Purchase Order of a recorded receipt cannot be changed' : ''}
-              onChange={(e) => selectPO(e.target.value)}
-            >
-              <option value="">-- Select PO --</option>
-              {pos.map((p) => {
-                const prog = getPOProgress(p.reference);
-                return (
-                  <option key={p.reference} value={p.reference}>
-                    {p.reference} — {p.vendor} (Pending {prog.pending}
-                    {prog.pendingReplacement > 0 ? ` · Replacement ${prog.pendingReplacement}` : ''})
-                  </option>
-                );
-              })}
-            </select>
+            {mode === 'vendorRecord' ? (
+              <input readOnly value={poNumber} aria-label="Purchase Order" />
+            ) : (
+              <select
+                required
+                value={poNumber}
+                disabled={Boolean(editing)}
+                title={editing ? 'The Purchase Order of a recorded receipt cannot be changed' : ''}
+                onChange={(e) => selectPO(e.target.value)}
+              >
+                <option value="">-- Select PO --</option>
+                {pos.map((p) => {
+                  const prog = getPOProgress(p.reference);
+                  return (
+                    <option key={p.reference} value={p.reference}>
+                      {p.reference} — {p.vendor} (Pending {prog.pending}
+                      {prog.pendingReplacement > 0 ? ` · Replacement ${prog.pendingReplacement}` : ''})
+                    </option>
+                  );
+                })}
+              </select>
+            )}
           </div>
-          <div className="field-group">
+          {mode !== 'vendorRecord' && <div className="field-group">
             <label>Receipt Type *</label>
             <select
               required
@@ -766,7 +880,7 @@ export const ReceiptForm = ({ onDone, onCancel, onError, initialPO = '', editing
                 </option>
               ))}
             </select>
-          </div>
+          </div>}
           {poDocuments.length > 0 && (
             <div className="field-group">
               <label>Purchase Order Document</label>
@@ -839,7 +953,7 @@ export const ReceiptForm = ({ onDone, onCancel, onError, initialPO = '', editing
             </div>
             <div className="field-group">
               <label>Debit Note</label>
-              <input readOnly value={(replacementReport.debitNoteNumbers || []).join(', ') || '—'} />
+              <input readOnly value={debitNoteLabels(replacementDebitNotes?.numbers).join(', ') || '—'} />
             </div>
             <div className="field-group">
               <label>Vendor</label>
@@ -864,7 +978,14 @@ export const ReceiptForm = ({ onDone, onCancel, onError, initialPO = '', editing
           </div>
           <div className="field-group">
             <label>Contact Number</label>
-            <input value={contactNumber} onChange={(e) => setContactNumber(e.target.value)} placeholder="Mobile / phone" />
+            <input
+              value={contactNumber}
+              onChange={(e) => setContactNumber(e.target.value.replace(/\D/g, '').slice(0, 10))}
+              placeholder="10-digit mobile / phone"
+              inputMode="numeric"
+              maxLength={10}
+              required={mode === 'vendorRecord'}
+            />
           </div>
           <div className="field-group">
             <label>Supplier / Transporter</label>
@@ -877,7 +998,7 @@ export const ReceiptForm = ({ onDone, onCancel, onError, initialPO = '', editing
         </div>
       </div>
 
-      {!progress && (
+      {mode === 'receipt' && !progress && (
         <div className="form-section">
           <div className="section-heading">
             <h3>Material Lines — Batch No &amp; Lot No</h3>
@@ -891,7 +1012,7 @@ export const ReceiptForm = ({ onDone, onCancel, onError, initialPO = '', editing
         </div>
       )}
 
-      {progress && (
+      {mode === 'receipt' && progress && (
         <div className="form-section">
           <div className="section-heading">
             <h3>
@@ -983,23 +1104,17 @@ export const ReceiptForm = ({ onDone, onCancel, onError, initialPO = '', editing
                           value={l.mfgDate || ''}
                           onChange={(e) => {
                             setLine(idx, 'mfgDate', e.target.value);
-                            // Shelf-life-managed items: suggest expiry = Mfg date + item's
-                            // standard shelf life (the operator can still override it).
-                            try {
-                              const inv = JSON.parse(localStorage.getItem('inventoryItems') || '[]');
-                              const item = (Array.isArray(inv) ? inv : []).find(
-                                (it) =>
-                                  l.materialCode &&
-                                  String(it.itemCode || '').toLowerCase() === String(l.materialCode).toLowerCase()
-                              );
-                              const months = Number(item?.shelfLifeMonths) || 0;
-                              if (e.target.value && months > 0 && !l.expiryDate) {
-                                const d = new Date(`${e.target.value}T00:00:00`);
-                                d.setMonth(d.getMonth() + months);
-                                setLine(idx, 'expiryDate', d.toISOString().slice(0, 10));
-                              }
-                            } catch {
-                              /* no item master data — manual entry only */
+                            const item = inventoryItems.find((it) =>
+                              l.materialCode &&
+                              String(it.item_code || it.itemCode || '').toLowerCase() === String(l.materialCode).toLowerCase()
+                            );
+                            const shelfLifeDays = Number(item?.shelf_life_days ?? item?.payload?.shelfLifeDays) || 0;
+                            const shelfLifeMonths = Number(item?.payload?.shelfLifeMonths ?? item?.shelfLifeMonths) || 0;
+                            if (e.target.value && (shelfLifeDays > 0 || shelfLifeMonths > 0) && !l.expiryDate) {
+                              const d = new Date(`${e.target.value}T00:00:00`);
+                              if (shelfLifeDays > 0) d.setDate(d.getDate() + shelfLifeDays);
+                              else d.setMonth(d.getMonth() + shelfLifeMonths);
+                              setLine(idx, 'expiryDate', d.toISOString().slice(0, 10));
                             }
                           }}
                           title="Manufacturing date (from the supplier's label)"
@@ -1067,7 +1182,15 @@ export const ReceiptForm = ({ onDone, onCancel, onError, initialPO = '', editing
             ))}
           </ul>
         )}
-        {docs.length === 0 && poNumber && (
+        {uploadError && (
+          <div role="alert" className="form-error" style={{ marginTop: '10px' }}>
+            <strong>Upload failed{uploadError.status ? ` (HTTP ${uploadError.status})` : ''}:</strong> {uploadError.message}
+            <button type="button" className="button-small button-secondary" onClick={() => setUploadError(null)} style={{ marginLeft: '10px' }}>
+              Dismiss
+            </button>
+          </div>
+        )}
+        {mode === 'receipt' && docs.length === 0 && poNumber && (
           <p style={{ color: '#92400e', fontSize: '12.5px', fontWeight: 600, marginTop: '10px' }}>
             ⚠ No invoice/DC document attached — the receipt will be flagged as missing documents.
           </p>
@@ -1076,8 +1199,10 @@ export const ReceiptForm = ({ onDone, onCancel, onError, initialPO = '', editing
 
       <div className="form-actions">
         <button type="button" className="button-secondary" onClick={onCancel}>Cancel</button>
-        <button type="submit" className="button-primary">
-          {editing
+        <button type="submit" className="button-primary" disabled={uploading || savingVendorRecord}>
+          {mode === 'vendorRecord'
+            ? savingVendorRecord ? 'Saving Vendor Delivery Record…' : 'Save Vendor Delivery Record'
+            : editing
             ? 'Save Changes'
             : isReplacement
               ? 'Save Replacement Receipt'
@@ -1090,10 +1215,11 @@ export const ReceiptForm = ({ onDone, onCancel, onError, initialPO = '', editing
 
 /* ------------------------------ receipt detail ------------------------------ */
 
-const ReceiptDetail = ({ receipt, onBack, onEdit, onDelete, flash, canCreate }) => {
+const ReceiptDetail = ({ receipt, qcRecord, qcLoadError, onBack, onEdit, onDelete, flash, canCreate, onReportUpdated }) => {
   const navigate = useNavigate();
+  const [reportLoading, setReportLoading] = useState(false);
   const progress = getPOProgress(receipt.poNumber);
-  const qc = getQualityCheckForReceipt(receipt.receiptNumber);
+  const qc = qcRecord;
   const receiptDebitNotes = getDebitNotesForReceipt(receipt.receiptNumber);
   const canPost = canCreate && qc && !receipt.postedToInventory && num(qc.items?.reduce((a, i) => a + num(i.acceptedQty), 0)) > 0;
 
@@ -1396,6 +1522,30 @@ const ReceiptDetail = ({ receipt, onBack, onEdit, onDelete, flash, canCreate }) 
             </table>
           </div>
           <div className="form-actions" style={{ justifyContent: 'flex-start' }}>
+              {['Approved', 'Partially Approved'].includes(qc.status) && (
+                <button
+                  type="button"
+                  className="button-secondary"
+                  disabled={reportLoading}
+                  onClick={async () => {
+                    setReportLoading(true);
+                    try {
+                      const result = await ensureQualityCheckReport(qc, receipt, {
+                        canGenerate: hasPermission('production.qc.manage') || hasPermission('*'),
+                        download: true
+                      });
+                      if (result.generated) onReportUpdated(result.record);
+                      flash('ok', `Quality Check report ${qc.qcNumber} downloaded.`);
+                    } catch (error) {
+                      flash('err', `Quality Check report could not be downloaded: ${error.message}`);
+                    } finally {
+                      setReportLoading(false);
+                    }
+                  }}
+                >
+                  <FileText size={14} aria-hidden="true" /> {reportLoading ? 'Preparing report…' : 'Download QC Report'}
+                </button>
+              )}
             {canPost && (
               <button
                 className="button-primary"
@@ -1419,6 +1569,9 @@ const ReceiptDetail = ({ receipt, onBack, onEdit, onDelete, flash, canCreate }) 
             {receipt.postedToInventory && <span className={badgeClass('Posted')}>Added to Inventory</span>}
           </div>
         </div>
+      )}
+      {!qc && qcLoadError && (
+        <div role="alert" className="form-error">Quality Check report information could not be loaded from PostgreSQL: {qcLoadError}</div>
       )}
 
       <div className="content-block">
@@ -1508,13 +1661,13 @@ const RejectionsTab = ({ flash, tick, onTick }) => {
         >
           <strong>Debit Note:</strong>{' '}
           {dnContext && dnContext.totalRemainingQty > 0
-            ? `Rejected ${num(dnContext.totalRejectedQty)} · Already debited ${num(dnContext.totalDebitedQty)} · Available to claim ${num(dnContext.totalRemainingQty)}`
+            ? `Rejected ${num(dnContext.totalRejectedQty)} · Already claimed ${num(dnContext.totalClaimedQty)} · Available to claim ${num(dnContext.totalRemainingQty)}`
             : dnSummary.count > 0
               ? 'All rejected quantity on this report has been debited.'
               : 'No rejected quantity available to debit.'}
           {dnSummary.count > 0 && (
             <div style={{ marginTop: '6px' }}>
-              Issued: {dnSummary.numbers.join(', ')} · {num(dnSummary.committedQty)} qty · ₹
+              Claimed: {debitNoteLabels(dnSummary.numbers).join(', ')} · {num(dnSummary.totalClaimedQty)} qty · ₹
               {num(dnSummary.committedValue).toFixed(2)}
             </div>
           )}
@@ -1635,9 +1788,9 @@ const RejectionsTab = ({ flash, tick, onTick }) => {
           {dnSummary.count > 0 && (
             <button
               className="button-secondary"
-              onClick={() => navigate('/debit-notes', { state: { openDebitNote: dnSummary.numbers[0] } })}
+              onClick={() => navigate('/debit-notes', { state: { openDebitNote: dnSummary.numbers[0].debitNoteNumber } })}
             >
-              View Debit Note {dnSummary.numbers[0]}
+              View Debit Note {dnSummary.numbers[0].debitNoteNumber}
             </button>
           )}
         </div>
@@ -1663,6 +1816,11 @@ const RejectionsTab = ({ flash, tick, onTick }) => {
         <span className="muted-text">Quality Check → Rejection Report → Store → Purchase → Vendor</span>
       </div>
       <RecordSearchBar value={search} onChange={setSearch} placeholder="Search rejection report, PO, QC, receipt, vendor..." label="Search rejection reports" />
+      {debitNoteLoadError && (
+        <p role="alert" style={{ color: '#b45309', fontWeight: 600 }}>
+          Debit Note data may be out of date: {debitNoteLoadError}
+        </p>
+      )}
       <div className="history-table-wrapper">
         <table className="history-table">
             <thead>
@@ -1688,14 +1846,14 @@ const RejectionsTab = ({ flash, tick, onTick }) => {
                       <td>{r.poNumber}</td>
                       <td>{r.vendor || '—'}</td>
                       <td style={{ color: '#b91c1c', fontWeight: 700 }}>{rejectedQty}</td>
-                      <td>{num(dn.committedQty)}</td>
+                      <td>{num(dn.totalClaimedQty)}</td>
                       <td>
                         {dn.count > 0 ? (
                           <button
                             className="button-small button-secondary"
-                            onClick={() => navigate('/debit-notes', { state: { openDebitNote: dn.numbers[0] } })}
+                            onClick={() => navigate('/debit-notes', { state: { openDebitNote: dn.numbers[0].debitNoteNumber } })}
                           >
-                            {dn.numbers.join(', ')}
+                            {debitNoteLabels(dn.numbers).join(', ')}
                           </button>
                         ) : (
                           '—'

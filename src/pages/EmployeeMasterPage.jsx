@@ -2,10 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import { DEPARTMENTS, ROLES_BY_DEPARTMENT, ROLE_PERMISSIONS, roleKeyForRole, normalizeDepartment, isAdmin } from '../utils/permissions.js';
 import {
   listDepartments, listRoles, createDepartment, createRole, deleteDepartment, deleteRole,
-  updateDepartment, updateRole, restoreDepartment, restoreRole, getRolePermissions, saveRolePermissions,
-  getLegacyDepartmentRolePreview, importSelectedDepartmentRoleCatalog
+  updateDepartment, updateRole, restoreDepartment, restoreRole, getRolePermissions, saveRolePermissions
 } from '../services/departmentRoleCatalogApi.js';
-import { listEmployees, createEmployee, updateEmployee, deleteEmployee, restoreEmployee, getLegacyEmployeesPreview, importLegacyEmployees } from '../services/employeeApi.js';
+import { listEmployees, createEmployee, updateEmployee, deleteEmployee, restoreEmployee } from '../services/employeeApi.js';
 import { stableDepartmentId, stableRoleId } from '../../shared/roleIdentity.js';
 
 const EMPTY_FORM = {
@@ -74,18 +73,6 @@ const EmployeeMasterPage = () => {
   const [deleteBlocked, setDeleteBlocked] = useState(false);
   const [deleteCanDeactivate, setDeleteCanDeactivate] = useState(false);
   const [deleteNotice, setDeleteNotice] = useState(null);
-  const [showLegacy, setShowLegacy] = useState(false);
-  const [legacyEntries, setLegacyEntries] = useState([]);
-  const [legacySelection, setLegacySelection] = useState([]);
-  const [legacyError, setLegacyError] = useState('');
-  const [legacyLoading, setLegacyLoading] = useState(false);
-  const [legacyImporting, setLegacyImporting] = useState(false);
-  const [showCatalogLegacy, setShowCatalogLegacy] = useState(false);
-  const [catalogLegacyEntries, setCatalogLegacyEntries] = useState([]);
-  const [catalogLegacySelection, setCatalogLegacySelection] = useState([]);
-  const [catalogLegacyError, setCatalogLegacyError] = useState('');
-  const [catalogLegacyLoading, setCatalogLegacyLoading] = useState(false);
-  const [catalogLegacyImporting, setCatalogLegacyImporting] = useState(false);
   const deleteRequestLock = useRef(false);
 
   const admin = isAdmin();
@@ -140,7 +127,7 @@ const EmployeeMasterPage = () => {
   const rolesFor = (dept) => {
     const assignedRole = form.departmentAssignments.find((item) => item.department === dept)?.role;
     const selectable = (roleCatalog[dept] || []).filter((item) =>
-      (!item.legacy && item.active !== false && !item.deletedAt) || item.name === assignedRole
+      (item.active !== false && !item.deletedAt) || item.name === assignedRole
     ).map((item) => item.name);
     return [...new Set([...(ROLES_BY_DEPARTMENT[dept] || []), ...selectable])];
   };
@@ -151,7 +138,7 @@ const EmployeeMasterPage = () => {
     const existing = prev.departmentAssignments || [];
     const assigned = existing.some((item) => item.department === department);
     const catalogRecord = departmentCatalog.find((item) => item.name === department);
-    if (!assigned && catalogRecord && (catalogRecord.legacy || catalogRecord.active === false || catalogRecord.deletedAt)) return prev;
+    if (!assigned && catalogRecord && (catalogRecord.active === false || catalogRecord.deletedAt)) return prev;
     const departmentAssignments = assigned
       ? existing.filter((item) => item.department !== department)
       : [...existing, { department, role: defaultRoleFor(department), roleKey: defaultRoleFor(department) ? roleKeyForAssignment(department, defaultRoleFor(department)) : '' }];
@@ -161,7 +148,7 @@ const EmployeeMasterPage = () => {
   const setAssignmentRole = (department, role) => setForm((prev) => {
     const currentRole = prev.departmentAssignments.find((item) => item.department === department)?.role;
     const roleRecord = roleCatalog[department]?.find((item) => item.name === role);
-    if (roleRecord && (roleRecord.legacy || roleRecord.active === false || roleRecord.deletedAt) && role !== currentRole) return prev;
+    if (roleRecord && (roleRecord.active === false || roleRecord.deletedAt) && role !== currentRole) return prev;
     const departmentAssignments = prev.departmentAssignments.map((item) => item.department === department
       ? { department, role, roleKey: roleKeyForAssignment(department, role) }
       : item);
@@ -170,7 +157,7 @@ const EmployeeMasterPage = () => {
 
   const requestRoleDeletion = (department, role) => {
     if (deleteRequestLock.current || deleteConfirmation) return;
-    const isCustomRole = (roleCatalog[department] || []).some((item) => item.name === role && !item.legacy);
+    const isCustomRole = (roleCatalog[department] || []).some((item) => item.name === role);
     if (!admin || !isCustomRole) return;
     const customRole = (roleCatalog[department] || []).find((item) => item.name === role);
     if (!customRole?.id || ['undefined', 'null'].includes(String(customRole.id).toLowerCase())) {
@@ -200,13 +187,6 @@ const EmployeeMasterPage = () => {
     setDeleteNotice(null);
     setDeleteError('');
     setDeleteBlocked(false);
-    const anyEntry = departmentCatalog.find((item) => item.name === department);
-    if (anyEntry?.legacy) {
-      deleteRequestLock.current = false;
-      setDeleteSaving(false);
-      setDeleteNotice({ type: 'error', message: `Department "${department}" is a preserved legacy record. Import it before managing it.` });
-      return;
-    }
     const entry = departmentCatalog.find((item) => item.name === department && !item.deletedAt);
     deleteRequestLock.current = false;
     setDeleteSaving(false);
@@ -284,86 +264,6 @@ const EmployeeMasterPage = () => {
       setDeleteCanDeactivate(dependencyBlocked && deleteConfirmation?.kind === 'department');
       setDeleteBlocked(dependencyBlocked);
     } finally { deleteRequestLock.current = false; setDeleteSaving(false); }
-  };
-
-  const openLegacyPreview = async () => {
-    setShowLegacy(true);
-    setLegacyLoading(true);
-    setLegacyError('');
-    try {
-      const entries = await getLegacyEmployeesPreview();
-      setLegacyEntries(entries);
-      setLegacySelection(entries.filter((entry) => entry.status === 'eligible').map((entry) => entry.key));
-    } catch (previewError) {
-      setLegacyError(previewError.message || 'Legacy employee preview could not be loaded.');
-    } finally {
-      setLegacyLoading(false);
-    }
-  };
-
-  const toggleLegacySelection = (key) => setLegacySelection((current) =>
-    current.includes(key) ? current.filter((value) => value !== key) : [...current, key]
-  );
-
-  const importLegacySelection = async () => {
-    if (!legacySelection.length || legacyImporting) return;
-    setLegacyImporting(true);
-    setLegacyError('');
-    try {
-      const result = await importLegacyEmployees(legacySelection);
-      await refresh();
-      setLegacyEntries((current) => current.map((entry) =>
-        legacySelection.includes(entry.key) ? { ...entry, status: 'already-imported' } : entry
-      ));
-      setLegacySelection([]);
-      setDeleteNotice({ type: 'success', message: `${result.imported?.length || 0} selected legacy employee(s) imported. The legacy snapshot was preserved.` });
-    } catch (importError) {
-      setLegacyError(importError.message || 'Selected employees could not be imported.');
-    } finally {
-      setLegacyImporting(false);
-    }
-  };
-
-  const openCatalogLegacyPreview = async () => {
-    setShowCatalogLegacy(true);
-    setCatalogLegacyLoading(true);
-    setCatalogLegacyError('');
-    try {
-      const entries = await getLegacyDepartmentRolePreview();
-      setCatalogLegacyEntries(entries);
-      setCatalogLegacySelection([]);
-    } catch (previewError) {
-      setCatalogLegacyError(previewError.message || 'Legacy department and role catalogs could not be loaded.');
-    } finally {
-      setCatalogLegacyLoading(false);
-    }
-  };
-
-  const toggleCatalogLegacySelection = (entry) => {
-    const key = `${entry.kind}:${entry.key}`;
-    setCatalogLegacySelection((current) => current.includes(key) ? current.filter((value) => value !== key) : [...current, key]);
-  };
-
-  const importCatalogLegacySelection = async () => {
-    if (!catalogLegacySelection.length || catalogLegacyImporting) return;
-    setCatalogLegacyImporting(true);
-    setCatalogLegacyError('');
-    const selected = catalogLegacyEntries
-      .filter((entry) => catalogLegacySelection.includes(`${entry.kind}:${entry.key}`))
-      .map(({ kind, key }) => ({ kind, key }));
-    try {
-      const result = await importSelectedDepartmentRoleCatalog(selected);
-      await refreshMasterCatalogs();
-      setCatalogLegacyEntries((current) => current.map((entry) =>
-        catalogLegacySelection.includes(`${entry.kind}:${entry.key}`) ? { ...entry, status: 'already-imported' } : entry
-      ));
-      setCatalogLegacySelection([]);
-      setDeleteNotice({ type: 'success', message: `${result.imported?.length || 0} selected catalog record(s) imported. The legacy snapshots were preserved.` });
-    } catch (importError) {
-      setCatalogLegacyError(importError.message || 'Selected catalog records could not be imported.');
-    } finally {
-      setCatalogLegacyImporting(false);
-    }
   };
 
   const restoreCatalogRecord = async (kind, record) => {
@@ -626,8 +526,6 @@ const EmployeeMasterPage = () => {
         <div className="header-actions">
           {admin && (
             <>
-              <button type="button" className="button-secondary" onClick={openLegacyPreview}>Review Legacy Records</button>
-              <button type="button" className="button-secondary" onClick={openCatalogLegacyPreview}>Review Catalog Legacy</button>
               <button type="button" className="button-primary" onClick={openAdd}>+ Add Employee</button>
             </>
           )}
@@ -639,7 +537,16 @@ const EmployeeMasterPage = () => {
           <h3 className="block-title">Employees</h3>
           <span className="muted-text">{filtered.length} shown / {employees.length} total</span>
         </div>
-        {admin && <label className="form-field"><span><input type="checkbox" checked={includeDeleted} onChange={(event) => setIncludeDeleted(event.target.checked)} /> Include deleted employees</span></label>}
+        {admin && (
+          <button
+            type="button"
+            className="employee-deleted-toggle"
+            aria-pressed={includeDeleted}
+            onClick={() => setIncludeDeleted((current) => !current)}
+          >
+            Include deleted employees
+          </button>
+        )}
         {deleteNotice && <div className={deleteNotice.type === 'success' ? 'employee-delete-notice success' : 'employee-delete-notice error'} role="status">{deleteNotice.message}</div>}
         {employeeLoading && <div className="muted-text" role="status">Loading employees from PostgreSQL…</div>}
         {employeeError && <div className="form-error" role="alert">{employeeError} <button type="button" className="button-secondary button-small" onClick={() => refresh().catch((error) => setEmployeeError(error.message))}>Retry</button></div>}
@@ -747,39 +654,48 @@ const EmployeeMasterPage = () => {
                 <div className="employee-assignment-heading"><label>Department Assignments and Roles *</label>{admin && <button type="button" className="button-secondary button-small" onClick={() => openMasterDialog('department')}>+ Add Department</button>}</div>
                 {catalogLoading && <div className="muted-text" role="status">Loading department and role catalogs from PostgreSQL…</div>}
                 {catalogError && <div className="form-error" role="alert">{catalogError} <button type="button" className="button-secondary button-small" onClick={() => refreshMasterCatalogs().catch(() => {})}>Retry</button></div>}
-                {admin && <label className="form-field"><span><input type="checkbox" checked={showDeletedCatalogs} onChange={(event) => setShowDeletedCatalogs(event.target.checked)} /> Include inactive and deleted catalog records</span></label>}
+                {admin && (
+                  <button
+                    type="button"
+                    className="employee-catalog-toggle"
+                    aria-pressed={showDeletedCatalogs}
+                    onClick={() => setShowDeletedCatalogs((current) => !current)}
+                  >
+                    Include inactive and deleted catalog records
+                  </button>
+                )}
                 {deleteNotice && <div className={deleteNotice.type === 'success' ? 'employee-delete-notice success' : 'employee-delete-notice error'} role="status">{deleteNotice.message}</div>}
                 <div className="employee-department-editor">
                   {departments.map((department) => {
                     const assignment = form.departmentAssignments.find((item) => item.department === department);
                     const departmentRecord = departmentCatalog.find((item) => item.name === department);
                     return <div className="employee-department-row" key={department}>
-                      <label className="employee-department-check"><input type="checkbox" checked={Boolean(assignment)} disabled={!assignment && Boolean(departmentRecord && (departmentRecord.legacy || departmentRecord.active === false || departmentRecord.deletedAt))} title={!assignment && departmentRecord?.legacy ? 'Import this legacy department before assigning it' : !assignment && (departmentRecord?.active === false || departmentRecord?.deletedAt) ? 'Activate or restore this department before assigning it' : ''} onChange={() => toggleDepartment(department)} /> {department}</label>
+                      <label className="employee-department-check"><input type="checkbox" checked={Boolean(assignment)} disabled={!assignment && Boolean(departmentRecord && (departmentRecord.active === false || departmentRecord.deletedAt))} title={!assignment && (departmentRecord?.active === false || departmentRecord?.deletedAt) ? 'Activate or restore this department before assigning it' : ''} onChange={() => toggleDepartment(department)} /> {department}</label>
                       {assignment && <div className="employee-role-controls">
                         <select className="action-select" aria-label={`${department} role`} value={assignment.role} onChange={(event) => setAssignmentRole(department, event.target.value)}>
                           {!assignment.role && <option value="">Select role</option>}
                           {rolesFor(department).map((role) => <option key={role} value={role}>{role}</option>)}
                         </select>
-                        {admin && <button type="button" className="button-secondary button-small" disabled={catalogLoading || Boolean(departmentRecord?.legacy || departmentRecord?.active === false || departmentRecord?.deletedAt)} title={departmentRecord?.legacy ? 'Import this legacy department before adding roles' : departmentRecord?.active === false || departmentRecord?.deletedAt ? 'Activate or restore this department before adding roles' : ''} onClick={() => openMasterDialog('role', department)}>+ Add Role</button>}
+                        {admin && <button type="button" className="button-secondary button-small" disabled={catalogLoading || Boolean(departmentRecord?.active === false || departmentRecord?.deletedAt)} title={departmentRecord?.active === false || departmentRecord?.deletedAt ? 'Activate or restore this department before adding roles' : ''} onClick={() => openMasterDialog('role', department)}>+ Add Role</button>}
                         {admin && assignment.role && <button type="button" className="button-secondary button-small" onClick={() => openPermissionEditor(department, assignment.role)}>Permissions</button>}
-                        {admin && (roleCatalog[department] || []).some((item) => item.name === assignment.role && !item.legacy && item.active !== false && !item.deletedAt) && <button type="button" className="employee-delete-icon" aria-label={`Delete ${assignment.role} role`} title="Delete Role" disabled={deleteSaving || Boolean(deleteConfirmation)} onClick={() => requestRoleDeletion(department, assignment.role)}>&times;</button>}
+                        {admin && (roleCatalog[department] || []).some((item) => item.name === assignment.role && item.active !== false && !item.deletedAt) && <button type="button" className="employee-delete-icon" aria-label={`Delete ${assignment.role} role`} title="Delete Role" disabled={deleteSaving || Boolean(deleteConfirmation)} onClick={() => requestRoleDeletion(department, assignment.role)}>&times;</button>}
                       </div>}
-                      {admin && !EMPLOYEE_DEPARTMENTS.includes(department) && <button type="button" className="employee-delete-icon employee-delete-department" aria-label={`Delete ${department} department`} title={departmentRecord?.legacy ? 'Import this legacy department before managing it' : 'Delete Department'} disabled={deleteSaving || Boolean(deleteConfirmation) || Boolean(departmentRecord?.legacy)} onClick={() => requestDepartmentDeletion(department)}>&times;</button>}
+                      {admin && !EMPLOYEE_DEPARTMENTS.includes(department) && <button type="button" className="employee-delete-icon employee-delete-department" aria-label={`Delete ${department} department`} title="Delete Department" disabled={deleteSaving || Boolean(deleteConfirmation)} onClick={() => requestDepartmentDeletion(department)}>&times;</button>}
                     </div>;
                   })}
                 </div>
                 {showDeletedCatalogs && <div className="employee-department-editor" aria-label="Inactive and deleted catalog records">
                   {departmentCatalog.filter((item) => item.active === false || item.deletedAt).map((item) => <div className="employee-department-row" key={`deleted-department-${item.id}`}>
-                    <span>{item.name} <small>{item.deletedAt ? 'Deleted' : 'Inactive'}{item.legacy ? ' · Legacy (read-only)' : ''}</small></span>
-                    {!item.legacy && (item.deletedAt
+                    <span>{item.name} <small>{item.deletedAt ? 'Deleted' : 'Inactive'}</small></span>
+                    {item.deletedAt
                       ? <button type="button" className="button-secondary button-small" onClick={() => restoreCatalogRecord('department', item)}>Restore</button>
-                      : <button type="button" className="button-secondary button-small" onClick={() => activateCatalogRecord('department', item)}>Activate</button>)}
+                      : <button type="button" className="button-secondary button-small" onClick={() => activateCatalogRecord('department', item)}>Activate</button>}
                   </div>)}
                   {roleRecords.filter((item) => item.active === false || item.deletedAt).map((item) => <div className="employee-department-row" key={`deleted-role-${item.id}`}>
-                    <span>{item.department} · {item.name} <small>{item.deletedAt ? 'Deleted' : 'Inactive'}{item.legacy ? ' · Legacy (read-only)' : ''}</small></span>
-                    {!item.legacy && (item.deletedAt
+                    <span>{item.department} · {item.name} <small>{item.deletedAt ? 'Deleted' : 'Inactive'}</small></span>
+                    {item.deletedAt
                       ? <button type="button" className="button-secondary button-small" onClick={() => restoreCatalogRecord('role', item)}>Restore</button>
-                      : <button type="button" className="button-secondary button-small" onClick={() => activateCatalogRecord('role', item)}>Activate</button>)}
+                      : <button type="button" className="button-secondary button-small" onClick={() => activateCatalogRecord('role', item)}>Activate</button>}
                   </div>)}
                   {!departmentCatalog.some((item) => item.active === false || item.deletedAt) && !roleRecords.some((item) => item.active === false || item.deletedAt) && <span className="muted-text">No inactive or deleted catalog records.</span>}
                 </div>}
@@ -884,67 +800,6 @@ const EmployeeMasterPage = () => {
           </div>
           {permissionError && <div className="form-error" role="alert">{permissionError}</div>}
           <div className="template-modal-actions"><button type="button" className="button-secondary" disabled={permissionSaving} onClick={() => setPermissionDialog(null)}>Cancel</button><button type="button" className="button-primary" disabled={permissionSaving || !permissionDialog.departmentId || !permissionDialog.roleId} onClick={persistRolePermissions}>{permissionSaving ? 'Saving…' : 'Save Permissions'}</button></div>
-        </div>
-      </div>}
-      {showLegacy && <div className="template-modal-backdrop employee-master-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !legacyImporting) setShowLegacy(false); }}>
-        <div className="template-modal employee-master-dialog" role="dialog" aria-modal="true" aria-labelledby="employee-legacy-title">
-          <div className="template-modal-header"><h3 id="employee-legacy-title">Legacy Employee Preview</h3><button type="button" className="template-modal-close" disabled={legacyImporting} onClick={() => setShowLegacy(false)} aria-label="Close">&times;</button></div>
-          <p>Review the preserved PostgreSQL legacy snapshot. Only selected records are imported; nothing is changed automatically.</p>
-          {legacyLoading ? <div className="muted-text" role="status">Loading legacy records…</div> : (
-            <div className="history-table-wrapper">
-              <table className="history-table">
-                <thead><tr><th>Select</th><th>Employee ID</th><th>Name</th><th>Email</th><th>Department / Role</th><th>Status</th></tr></thead>
-                <tbody>
-                  {legacyEntries.length ? legacyEntries.map((entry) => (
-                    <tr key={entry.key}>
-                      <td><input type="checkbox" aria-label={`Select ${entry.employee.name}`} checked={legacySelection.includes(entry.key)} disabled={entry.status !== 'eligible' || legacyImporting} onChange={() => toggleLegacySelection(entry.key)} /></td>
-                      <td>{entry.employee.employeeId || entry.key}</td>
-                      <td>{entry.employee.name || '—'}</td>
-                      <td>{entry.employee.email || '—'}</td>
-                      <td>{entry.employee.department || '—'} / {entry.employee.role || entry.employee.roleKey || '—'}</td>
-                      <td>{entry.status === 'eligible' ? 'Available to import' : 'Already imported'}</td>
-                    </tr>
-                  )) : <tr><td colSpan="6" className="no-history-row">No legacy employee records were found.</td></tr>}
-                </tbody>
-              </table>
-            </div>
-          )}
-          {legacyError && <div className="form-error" role="alert">{legacyError}</div>}
-          <div className="template-modal-actions">
-            <button type="button" className="button-secondary" disabled={legacyImporting} onClick={() => setShowLegacy(false)}>Close</button>
-            <button type="button" className="button-primary" disabled={legacyImporting || legacySelection.length === 0} onClick={importLegacySelection}>{legacyImporting ? 'Importing…' : `Import Selected (${legacySelection.length})`}</button>
-          </div>
-        </div>
-      </div>}
-      {showCatalogLegacy && <div className="template-modal-backdrop employee-master-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !catalogLegacyImporting) setShowCatalogLegacy(false); }}>
-        <div className="template-modal employee-master-dialog" role="dialog" aria-modal="true" aria-labelledby="catalog-legacy-title">
-          <div className="template-modal-header"><h3 id="catalog-legacy-title">Legacy Department and Role Catalog Preview</h3><button type="button" className="template-modal-close" disabled={catalogLegacyImporting} onClick={() => setShowCatalogLegacy(false)} aria-label="Close">&times;</button></div>
-          <p>Preserved PostgreSQL snapshots are read-only. Only explicitly selected records are imported; nothing is changed automatically.</p>
-          {catalogLegacyLoading ? <div className="muted-text" role="status">Loading legacy catalog records…</div> : (
-            <div className="history-table-wrapper">
-              <table className="history-table">
-                <thead><tr><th>Select</th><th>Kind</th><th>Identifier</th><th>Details</th><th>Status</th></tr></thead>
-                <tbody>
-                  {catalogLegacyEntries.length ? catalogLegacyEntries.map((entry) => (
-                    <tr key={`${entry.kind}:${entry.key}`}>
-                      <td><input type="checkbox" aria-label={`Select legacy ${entry.kind} ${entry.key}`} checked={catalogLegacySelection.includes(`${entry.kind}:${entry.key}`)} disabled={entry.status !== 'eligible' || catalogLegacyImporting} onChange={() => toggleCatalogLegacySelection(entry)} /></td>
-                      <td>{entry.kind}</td>
-                      <td>{entry.key}</td>
-                      <td>{entry.kind === 'permission'
-                        ? `${entry.record.department || entry.record.departmentId} · ${entry.record.roleKey || entry.record.roleId}`
-                        : `${entry.record.department ? `${entry.record.department} · ` : ''}${entry.record.name || 'Unnamed'}`}</td>
-                      <td>{entry.status === 'eligible' ? 'Available to import' : entry.status === 'already-imported' ? 'Already imported' : 'Conflict; review before import'}</td>
-                    </tr>
-                  )) : <tr><td colSpan="5" className="no-history-row">No legacy department, role, or permission records were found.</td></tr>}
-                </tbody>
-              </table>
-            </div>
-          )}
-          {catalogLegacyError && <div className="form-error" role="alert">{catalogLegacyError}</div>}
-          <div className="template-modal-actions">
-            <button type="button" className="button-secondary" disabled={catalogLegacyImporting} onClick={() => setShowCatalogLegacy(false)}>Close</button>
-            <button type="button" className="button-primary" disabled={catalogLegacyImporting || catalogLegacySelection.length === 0} onClick={importCatalogLegacySelection}>{catalogLegacyImporting ? 'Importing…' : `Import Selected (${catalogLegacySelection.length})`}</button>
-          </div>
         </div>
       </div>}
       {deleteConfirmation && <div className="template-modal-backdrop employee-delete-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) closeDeleteConfirmation(); }}>

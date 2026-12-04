@@ -1,26 +1,22 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { FileText } from 'lucide-react';
+import { Download, FileText } from 'lucide-react';
+import { createWorker } from 'tesseract.js';
 import NotificationsPanel from '../components/NotificationsPanel.jsx';
 import RecordSearchBar from '../components/RecordSearchBar.jsx';
 import { filterMaterialRecords } from '../utils/historySearch.js';
 import { hasPermission } from '../utils/permissions.js';
+import { ensureQualityCheckReport } from '../services/qualityCheckReportService.js';
+import { listMaterialReceiptsApi, listMaterialReceiptQualityChecksApi } from '../services/materialReceiptApi.js';
 import {
-  getReceiptsForPO,
   getQualityChecks,
   getQualityCheckForReceipt,
-  getQualityCheckForIndent,
   getDebitNotesForQualityCheck,
-  getIndentsAwaitingQualityCheck,
-  getIndent,
-  getPOProgress,
   saveQualityCheck,
   postApprovedMaterialToInventory,
   QC_STATUS
 } from '../utils/workflowService.js';
-import { openWorkflowDocument } from '../utils/workflowFiles.js';
-import { listPurchaseIndentQualityChecks, listProcurementRecords } from '../services/procurementIntakeApi.js';
-import { listMaterialReceiptsApi, listMaterialReceiptQualityChecksApi } from '../services/materialReceiptApi.js';
+import { getWorkflowDocument, openWorkflowDocument, saveWorkflowDocument } from '../utils/workflowFiles.js';
 
 const badgeClass = (status) => `status-badge st-${String(status || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}`;
 const num = (v) => Number(v) || 0;
@@ -29,36 +25,17 @@ const QualityCheckPage = () => {
   const navigate = useNavigate();
   const [tab, setTab] = useState('queue');
   const [queueSearch, setQueueSearch] = useState('');
-  const [indentSearch, setIndentSearch] = useState('');
   const [inspectionSearch, setInspectionSearch] = useState('');
   const [inspectReceipt, setInspectReceipt] = useState(null);
-  const [inspectIndent, setInspectIndent] = useState(null);
   const [openQC, setOpenQC] = useState(null);
+  const [reportBusy, setReportBusy] = useState('');
   const [message, setMessage] = useState(null);
   const [tick, setTick] = useState(0);
-  const [serverIndentQCs, setServerIndentQCs] = useState([]);
   const [serverReceipts, setServerReceipts] = useState([]);
   const [serverReceiptQCs, setServerReceiptQCs] = useState([]);
   const [receiptListReady, setReceiptListReady] = useState(false);
   const [receiptListFailed, setReceiptListFailed] = useState(false);
-  const [indentQCsReady, setIndentQCsReady] = useState(false);
   const [searchParams, setSearchParams] = useSearchParams();
-
-  useEffect(() => {
-    let active = true;
-    Promise.all([listPurchaseIndentQualityChecks(), listProcurementRecords('purchaseIndent')]).then(([checks]) => {
-      if (!active) return;
-      setServerIndentQCs(checks);
-      setIndentQCsReady(true);
-      setTick((value) => value + 1);
-    }).catch((error) => {
-      if (!active) return;
-      setServerIndentQCs([]);
-      setIndentQCsReady(false);
-      setMessage({ type: 'err', text: `Purchase Indent Quality Checks could not be loaded from PostgreSQL: ${error.message}` });
-    });
-    return () => { active = false; };
-  }, []);
 
   useEffect(() => {
     let active = true;
@@ -72,7 +49,6 @@ const QualityCheckPage = () => {
      inspection (or the saved Quality Check when it already exists). */
   useEffect(() => {
     const rec = searchParams.get('receipt');
-    const indentNo = searchParams.get('indent');
     if (rec) {
       if (!receiptListReady) return;
       if (receiptListFailed) { setSearchParams({}, { replace: true }); return; }
@@ -94,60 +70,72 @@ const QualityCheckPage = () => {
       setSearchParams({}, { replace: true });
       return;
     }
-    if (indentNo) {
-      if (!indentQCsReady) return;
-      const indent = getIndent(indentNo);
-      if (!indent) {
-        setSearchParams({}, { replace: true });
-        setMessage({ type: 'err', text: `Purchase Indent ${indentNo} could not be found.` });
-        return;
-      }
-      const existing = getQualityCheckForIndent(indentNo);
-      setTab('queue');
-      if (existing) {
-        setInspectIndent(null);
-        setOpenQC(existing.qcNumber);
-      } else {
-        setOpenQC(null);
-        setInspectIndent(indentNo);
-      }
-      setSearchParams({}, { replace: true });
-    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchParams, indentQCsReady, receiptListReady, receiptListFailed]);
+  }, [searchParams, receiptListReady, receiptListFailed]);
 
   const receipts = serverReceipts;
-  const qcs = useMemo(() => [...getQualityChecks().filter((check) => !check.indentNumber && !check.receiptNumber), ...serverReceiptQCs, ...serverIndentQCs], [tick, serverIndentQCs, serverReceiptQCs]);
-  const indentQueue = useMemo(() => getIndentsAwaitingQualityCheck(), [tick]);
-  const canManage = hasPermission('production.qc.manage');
+  const qcs = useMemo(() => [
+    ...getQualityChecks().filter((check) => !check.indentNumber && check.receiptNumber),
+    ...serverReceiptQCs
+  ].filter((check, index, rows) => rows.findIndex((row) => String(row.qcNumber) === String(check.qcNumber)) === index),
+  [tick, serverReceiptQCs]);
+  const canManageProductionQuality = hasPermission('production.qc.manage');
   const isStoreUser = hasPermission('store.module') && !hasPermission('purchase.order');
+  const canPostReceiptToInventory = hasPermission('*') || (isStoreUser && hasPermission('receipt.create'));
 
   const queue = receipts.filter((r) => !r.qcNumber);
-  const filteredQueue = filterMaterialRecords(queue, queueSearch, ['receiptNumber','projectId','poNumber','soNumber','indentNumber','vendor','invoiceNumber','qcStatus','inspectionStatus','receiptDate']);
-  const filteredIndentQueue = filterMaterialRecords(indentQueue, indentSearch, ['indentNumber','projectId','poNumber','soNumber','customer','sentToQCAt','status']);
-  const filteredQcs = filterMaterialRecords(qcs, inspectionSearch, ['qcNumber','receiptNumber','indentNumber','projectId','poNumber','inspector','inspectionDate','status','vendor','invoiceNumber','soNumber']);
+  const filteredQueue = filterMaterialRecords(queue, queueSearch, ['receiptNumber','projectId','poNumber','soNumber','vendor','invoiceNumber','qcStatus','inspectionStatus','receiptDate']);
+  const filteredQcs = filterMaterialRecords(qcs, inspectionSearch, ['qcNumber','receiptNumber','projectId','poNumber','inspector','inspectionDate','status','vendor','invoiceNumber','soNumber']);
   const flash = (type, text) => {
     setMessage({ type, text });
     setTick((t) => t + 1);
     setTimeout(() => setMessage(null), 7000);
   };
 
+  const createOrDownloadReport = async (check, { download = true, forceGenerate = false } = {}) => {
+    const receipt = serverReceipts.find((row) => String(row.receiptNumber) === String(check.receiptNumber)) || {};
+    const result = await ensureQualityCheckReport(check, receipt, {
+      canGenerate: canManageProductionQuality,
+      forceGenerate,
+      download
+    });
+    if (result.generated) {
+      setServerReceiptQCs((current) => [
+        result.record,
+        ...current.filter((row) => String(row.qcNumber) !== String(result.record.qcNumber))
+      ]);
+    }
+    return result.reportDocument;
+  };
+
+  const handleReportAction = async (check, options = {}) => {
+    setReportBusy(check.qcNumber);
+    try {
+      await createOrDownloadReport(check, options);
+      if (options.download !== false) flash('ok', `Quality Check report ${check.qcNumber} downloaded.`);
+    } catch (error) {
+      flash('err', `Quality Check report could not be generated or downloaded: ${error.message}`);
+    } finally {
+      setReportBusy('');
+    }
+  };
+
   const qc = openQC ? qcs.find((check) => String(check.qcNumber) === String(openQC)) || null : null;
 
-  if (inspectReceipt || inspectIndent) {
-    const inspectTarget = inspectReceipt || inspectIndent;
+  if (inspectReceipt) {
+    const inspectTarget = inspectReceipt;
     return (
       <section className={`page-section${isStoreUser ? ' store-screen' : ''}`}>
         <div className="page-header">
           <div>
             <h1 className="page-title">
-              {inspectReceipt ? `Inspect Receipt ${inspectReceipt}` : `Inspect Purchase Indent ${inspectIndent}`}
+              {`Inspect Receipt ${inspectReceipt}`}
             </h1>
             <p className="page-description">Accepted + Rejected must equal the received quantity.</p>
           </div>
           <div className="header-actions">
             <NotificationsPanel />
-            <button className="button-secondary" onClick={() => { setInspectReceipt(null); setInspectIndent(null); }}>← Back</button>
+            <button className="button-secondary" onClick={() => setInspectReceipt(null)}>← Back</button>
           </div>
         </div>
 
@@ -169,33 +157,38 @@ const QualityCheckPage = () => {
           </div>
         )}
 
-        {canManage ? (
+        {canManageProductionQuality ? (
           <InspectionForm
             key={inspectTarget}
-            receiptNumber={inspectReceipt || ''}
-            indentNumber={inspectIndent || ''}
-            receiptRecord={inspectReceipt ? (serverReceipts.find((row) => String(row.receiptNumber) === String(inspectReceipt)) || null) : null}
-            serverQC={
-              inspectReceipt
-                ? (serverReceiptQCs.find((row) => String(row.receiptNumber) === String(inspectReceipt)) || null)
-                : (serverIndentQCs.find((row) => String(row.indentNumber) === String(inspectIndent)) || null)
-            }
+            receiptNumber={inspectReceipt}
+            receiptRecord={serverReceipts.find((row) => String(row.receiptNumber) === String(inspectReceipt)) || null}
+            serverQC={serverReceiptQCs.find((row) => String(row.receiptNumber) === String(inspectReceipt)) || null}
             onDone={async (qcNumber) => {
-              if (inspectReceipt) {
-                try { setServerReceiptQCs(await listMaterialReceiptQualityChecksApi()); }
-                catch (error) { flash('err', `Quality Check was saved, but PostgreSQL refresh failed: ${error.message}`); return; }
+              let refreshedChecks;
+              try {
+                refreshedChecks = await listMaterialReceiptQualityChecksApi();
+                setServerReceiptQCs(refreshedChecks);
               }
-              if (inspectIndent) {
-                try { setServerIndentQCs(await listPurchaseIndentQualityChecks()); }
-                catch (error) { flash('err', `Quality check was saved, but refresh failed: ${error.message}`); return; }
+              catch (error) { flash('err', `Quality Check was saved, but PostgreSQL refresh failed: ${error.message}`); return; }
+              setInspectReceipt(null);
+              setOpenQC(qcNumber);
+              const savedCheck = refreshedChecks.find((row) => String(row.qcNumber) === String(qcNumber));
+              if (savedCheck) {
+                try {
+                  await createOrDownloadReport(savedCheck, { download: false, forceGenerate: true });
+                  flash('ok', `Quality Check ${qcNumber} saved and its report version generated.`);
+                } catch (error) {
+                  flash('err', `Quality Check ${qcNumber} was saved, but its report could not be generated: ${error.message}`);
+                }
+              } else {
+                flash('ok', `Quality Check ${qcNumber} saved.`);
               }
-              setInspectReceipt(null); setInspectIndent(null); setOpenQC(qcNumber); flash('ok', `Quality check ${qcNumber} saved.`);
             }}
             onError={(err) => flash('err', err.message)}
           />
         ) : (
           <div role="alert" className="content-block" style={{ color: '#92400e' }}>
-            Quality inspections can only be entered by Production / Quality. This page is read-only for your account.
+            Quality inspections can only be entered by authorized Quality / Production users. You can download a report from a saved inspection when one is available.
           </div>
         )}
       </section>
@@ -211,7 +204,7 @@ const QualityCheckPage = () => {
           <div>
             <h1 className="page-title">Quality Check {qc.qcNumber}</h1>
             <p className="page-description">
-              PO {qc.poNumber} · {qc.receiptNumber ? `Receipt ${qc.receiptNumber}` : `Purchase Indent ${qc.indentNumber || '—'}`} · SO {qc.soNumber || '—'}
+              PO {qc.poNumber} · Receipt {qc.receiptNumber || '—'} · SO {qc.soNumber || '—'}
             </p>
           </div>
           <div className="header-actions">
@@ -234,7 +227,6 @@ const QualityCheckPage = () => {
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '12px' }}>
             <div><strong>PO:</strong> {qc.poNumber}</div>
             <div><strong>Receipt:</strong> {qc.receiptNumber || '—'}</div>
-            <div><strong>Purchase Indent:</strong> {qc.indentNumber || '—'}</div>
             <div><strong>Sales Order:</strong> {qc.soNumber || '—'}</div>
             <div><strong>Vendor:</strong> {qc.vendor || '—'}</div>
             <div><strong>Delivered By:</strong> {qc.deliveredBy || '—'}</div>
@@ -245,6 +237,23 @@ const QualityCheckPage = () => {
             <div><strong>Inventory Posted:</strong> {posted ? 'Yes' : 'No'}</div>
           </div>
           {qc.remarks && <p style={{ marginTop: '8px' }}><strong>Remarks:</strong> {qc.remarks}</p>}
+          {Array.isArray(qc.inspectionImages) && qc.inspectionImages.length > 0 && (
+            <div style={{ marginTop: '12px' }}>
+              <strong>Inspection images / test certificates:</strong>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginTop: '8px' }}>
+                {qc.inspectionImages.map((document) => (
+                  <button
+                    key={document.id}
+                    type="button"
+                    className="button-small button-secondary"
+                    onClick={() => openWorkflowDocument(document, (error) => flash('err', `Inspection file could not be opened: ${error.message}`))}
+                  >
+                    <FileText size={14} aria-hidden="true" /> {document.caption || document.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="content-block">
@@ -289,17 +298,20 @@ const QualityCheckPage = () => {
           </div>
 
           <div className="form-actions" style={{ justifyContent: 'flex-start', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="button-secondary"
+              disabled={reportBusy === qc.qcNumber}
+              onClick={() => handleReportAction(qc)}
+            >
+              <Download size={14} aria-hidden="true" /> {reportBusy === qc.qcNumber ? 'Preparing report…' : 'Download Report'}
+            </button>
             {qc.receiptNumber && (
               <button className="button-secondary" onClick={() => navigate('/material-receipts', { state: { openReceipt: qc.receiptNumber } })}>
                 Open Receipt {qc.receiptNumber}
               </button>
             )}
-            {qc.indentNumber && (
-              <button className="button-secondary" onClick={() => navigate('/purchase-indents', { state: { openIndent: qc.indentNumber } })}>
-                Open Purchase Indent {qc.indentNumber}
-              </button>
-            )}
-            {canManage && !posted && num(qc.items.reduce((a, i) => a + num(i.acceptedQty), 0)) > 0 && (
+            {canPostReceiptToInventory && qc.receiptNumber && !posted && num(qc.items.reduce((a, i) => a + num(i.acceptedQty), 0)) > 0 && (
               <button
                 className="button-primary"
                 onClick={async () => {
@@ -406,17 +418,17 @@ const QualityCheckPage = () => {
             <div className="block-header">
               <h3 className="block-title">Material awaiting quality inspection</h3>
             </div>
-            <RecordSearchBar value={queueSearch} onChange={setQueueSearch} placeholder="Search receipt, project, PO, SO, indent, vendor..." label="Search awaiting inspections" />
+            <RecordSearchBar value={queueSearch} onChange={setQueueSearch} placeholder="Search receipt, project, PO, SO, vendor..." label="Search awaiting inspections" />
             <div className="history-table-wrapper">
               <table className="history-table">
                 <thead>
                   <tr>
-                    <th>Receipt No</th><th>Date</th><th>Project ID</th><th>PO</th><th>SO</th><th>Indent</th><th>Vendor</th><th>Invoice</th><th>Materials</th><th>QC Status</th><th>Action</th>
+                    <th>Receipt No</th><th>Date</th><th>Project ID</th><th>PO</th><th>SO</th><th>Vendor</th><th>Invoice</th><th>Materials</th><th>QC Status</th><th>Action</th>
                   </tr>
                 </thead>
                 <tbody>
                   {filteredQueue.length === 0 ? (
-                    <tr><td colSpan="11" className="no-history-row">{queue.length ? 'No awaiting inspections match your search.' : 'No material awaiting quality check.'}</td></tr>
+                    <tr><td colSpan="10" className="no-history-row">{queue.length ? 'No awaiting inspections match your search.' : 'No material awaiting quality check.'}</td></tr>
                   ) : (
                     filteredQueue.map((r) => (
                       <tr key={r.receiptNumber}>
@@ -425,7 +437,6 @@ const QualityCheckPage = () => {
                         <td>{r.projectId || '—'}</td>
                         <td>{r.poNumber}</td>
                         <td>{r.soNumber || '—'}</td>
-                        <td>{r.indentNumber || '—'}</td>
                         <td>{r.vendor}</td>
                         <td>{r.invoiceNumber}</td>
                         <td>{r.items?.length || 0}</td>
@@ -433,8 +444,8 @@ const QualityCheckPage = () => {
                           <span className={badgeClass(r.qcStatus || 'Pending')}>{r.qcStatus || 'Pending'}</span>
                         </td>
                         <td>
-                          <button className="button-small button-secondary" disabled={!canManage || !Array.isArray(r.items) || r.items.length === 0} onClick={() => setInspectReceipt(r.receiptNumber)}>
-                            {!Array.isArray(r.items) || r.items.length === 0 ? 'No Materials' : canManage ? 'Start Inspection' : 'View'}
+                          <button className="button-small button-secondary" disabled={!canManageProductionQuality || !Array.isArray(r.items) || r.items.length === 0} onClick={() => setInspectReceipt(r.receiptNumber)}>
+                            {!Array.isArray(r.items) || r.items.length === 0 ? 'No Materials' : canManageProductionQuality ? 'Start Inspection' : 'View'}
                           </button>
                         </td>
                       </tr>
@@ -444,75 +455,23 @@ const QualityCheckPage = () => {
               </table>
             </div>
 
-            <div className="block-header" style={{ marginTop: '28px' }}>
-              <h3 className="block-title">Purchase Indents sent to Quality Check ({indentQueue.length})</h3>
-            </div>
-            <RecordSearchBar value={indentSearch} onChange={setIndentSearch} placeholder="Search indent, project, PO, SO, customer..." label="Search purchase indents sent to quality check" />
-            <div className="history-table-wrapper">
-              <table className="history-table">
-                <thead>
-                  <tr>
-                    <th>Indent No</th><th>Sent On</th><th>Project ID</th><th>PO</th><th>SO</th><th>Customer</th><th>Pending Qty</th><th>QC Status</th><th>Action</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredIndentQueue.length === 0 ? (
-                    <tr><td colSpan="9" className="no-history-row">{indentQueue.length ? 'No purchase indents match your search.' : 'No Purchase Indent has been sent for quality inspection.'}</td></tr>
-                  ) : (
-                    filteredIndentQueue.map((i) => {
-                      const progress = i.poNumber ? getPOProgress(i.poNumber) : null;
-                      const receiptsForPO = i.poNumber ? getReceiptsForPO(i.poNumber) : [];
-                      const receiptAlreadyRecorded = receiptsForPO.length > 0;
-                      return (
-                        <tr key={i.indentNumber}>
-                          <td><strong>{i.indentNumber}</strong></td>
-                          <td>{i.sentToQCAt || '—'}</td>
-                          <td>{i.projectId || '—'}</td>
-                          <td>{i.poNumber || '—'}</td>
-                          <td>{i.soNumber || '—'}</td>
-                          <td>{i.customer || '—'}</td>
-                          <td>{progress ? progress.pending : '—'}</td>
-                          <td>
-                            <span className={badgeClass(receiptAlreadyRecorded ? 'Receipt Required' : 'Awaiting Inspection')}>
-                              {receiptAlreadyRecorded
-                                ? `Receipt recorded: ${receiptsForPO.map((r) => r.receiptNumber).join(', ')}`
-                                : 'Awaiting Inspection'}
-                            </span>
-                          </td>
-                          <td>
-                            <button
-                              className="button-small button-secondary"
-                              disabled={!canManage || receiptAlreadyRecorded}
-                              onClick={() => setInspectIndent(i.indentNumber)}
-                              title={receiptAlreadyRecorded ? 'Inspect the specific Material Receipt in the receipt queue above.' : ''}
-                            >
-                              {receiptAlreadyRecorded ? 'Inspect Receipt Instead' : canManage ? 'Start Inspection' : 'View'}
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
           </>
         ) : (
           <>
             <div className="block-header">
               <h3 className="block-title">Inspections</h3>
             </div>
-            <RecordSearchBar value={inspectionSearch} onChange={setInspectionSearch} placeholder="Search QC, receipt, project, PO, indent, status..." label="Search inspections" />
+            <RecordSearchBar value={inspectionSearch} onChange={setInspectionSearch} placeholder="Search QC, receipt, project, PO, status..." label="Search inspections" />
             <div className="history-table-wrapper">
               <table className="history-table">
                 <thead>
                   <tr>
-                    <th>QC No</th><th>Date</th><th>Receipt / Indent</th><th>Project ID</th><th>PO</th><th>Indent</th><th>Inspector</th><th>Accepted</th><th>Rejected</th><th>Status</th><th>Action</th>
+                    <th>QC No</th><th>Date</th><th>Receipt</th><th>Project ID</th><th>PO</th><th>Inspector</th><th>Accepted</th><th>Rejected</th><th>Status</th><th>Action</th>
                   </tr>
                 </thead>
                 <tbody>
                   {filteredQcs.length === 0 ? (
-                    <tr><td colSpan="11" className="no-history-row">{qcs.length ? 'No inspections match your search.' : 'No inspections recorded yet.'}</td></tr>
+                    <tr><td colSpan="10" className="no-history-row">{qcs.length ? 'No inspections match your search.' : 'No inspections recorded yet.'}</td></tr>
                   ) : (
                     filteredQcs.map((q) => {
                       const accepted = q.items.reduce((a, i) => a + num(i.acceptedQty), 0);
@@ -521,15 +480,26 @@ const QualityCheckPage = () => {
                         <tr key={q.qcNumber}>
                           <td><strong>{q.qcNumber}</strong></td>
                           <td>{q.inspectionDate}</td>
-                          <td>{q.receiptNumber || q.indentNumber || '—'}</td>
+                          <td>{q.receiptNumber || '—'}</td>
                           <td>{q.projectId || '—'}</td>
                           <td>{q.poNumber}</td>
-                          <td>{q.indentNumber || '—'}</td>
                           <td>{q.inspector}</td>
                           <td style={{ color: '#166534', fontWeight: 700 }}>{accepted}</td>
                           <td style={{ color: rejected > 0 ? '#b91c1c' : 'inherit', fontWeight: 700 }}>{rejected}</td>
                           <td><span className={badgeClass(q.status)}>{q.status}</span></td>
-                          <td><button className="button-small button-secondary" onClick={() => setOpenQC(q.qcNumber)}>View</button></td>
+                          <td style={{ display: 'flex', gap: '6px' }}>
+                            <button className="button-small button-secondary" onClick={() => setOpenQC(q.qcNumber)}>View</button>
+                            <button
+                              className="button-small button-secondary"
+                              type="button"
+                              title="Download Quality Check Report"
+                              aria-label={`Download Quality Check Report ${q.qcNumber}`}
+                              disabled={reportBusy === q.qcNumber}
+                              onClick={() => handleReportAction(q)}
+                            >
+                              <Download size={14} aria-hidden="true" />
+                            </button>
+                          </td>
                         </tr>
                       );
                     })
@@ -546,35 +516,26 @@ const QualityCheckPage = () => {
 
 /* ------------------------------ inspection form ------------------------------ */
 
-const InspectionForm = ({ receiptNumber = '', indentNumber = '', receiptRecord = null, serverQC = null, onDone, onError }) => {
+const InspectionForm = ({ receiptNumber = '', receiptRecord = null, serverQC = null, onDone, onError }) => {
   /* Only PostgreSQL rows handed in by the page are used as the receipt record. */
   const receipt = receiptRecord || null;
-  const indent = indentNumber ? getIndent(indentNumber) : null;
-  const existing = serverQC || (receiptNumber ? getQualityCheckForReceipt(receiptNumber) : getQualityCheckForIndent(indentNumber));
-  const progress = !receipt && indent?.poNumber ? getPOProgress(indent.poNumber) : null;
+  const existing = serverQC || (receiptNumber ? getQualityCheckForReceipt(receiptNumber) : null);
   const receiptItems = Array.isArray(receipt?.items) ? receipt.items : [];
   const existingItems = Array.isArray(existing?.items) ? existing.items : [];
 
-  const sourceLines = receiptItems.length
-    ? receiptItems
-    : existingItems.length
-      ? existingItems
-      : (progress?.lines || [])
-          .filter((l) => l.pendingQty > 0)
-          .map((l) => ({
-            materialCode: l.materialCode || '',
-            materialName: l.materialName || '',
-            unit: l.unit || 'Nos',
-            batchNumber: '',
-            internalBatchId: '',
-            lotNumber: '',
-            receivedQty: l.pendingQty
-          }));
+  const sourceLines = receiptItems.length ? receiptItems : existingItems;
 
   const [inspectionDate, setInspectionDate] = useState(existing?.inspectionDate || new Date().toISOString().slice(0, 10));
   const [inspector, setInspector] = useState(existing?.inspector || '');
   const [remarks, setRemarks] = useState(existing?.remarks || '');
   const [docs, setDocs] = useState(existing?.documents || []);
+  const [inspectionImages, setInspectionImages] = useState(existing?.inspectionImages || existing?.documents || []);
+  const [captionDraft, setCaptionDraft] = useState('');
+  const [uploadError, setUploadError] = useState('');
+  const [uploadingImages, setUploadingImages] = useState(false);
+  const [ocrProgress, setOcrProgress] = useState('');
+  const ocrWorkerRef = useRef(null);
+  const previewUrlsRef = useRef(new Set());
   const [lines, setLines] = useState(
     sourceLines.map((r) => {
       const prev = existingItems.find(
@@ -627,17 +588,135 @@ const InspectionForm = ({ receiptNumber = '', indentNumber = '', receiptRecord =
   const totalsBalanced = totalAccepted + totalRejected === totalReceived;
   const undecidedLine = lines.find((l) => num(l.acceptedQty) + num(l.rejectedQty) !== num(l.receivedQty));
 
+  useEffect(() => () => {
+    if (ocrWorkerRef.current) ocrWorkerRef.current.terminate();
+    previewUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+    previewUrlsRef.current.clear();
+  }, []);
+  useEffect(() => {
+    let active = true;
+    inspectionImages.filter((image) => image.id && String(image.type || image.mimeType || '').startsWith('image/') && !image.previewUrl)
+      .forEach((image) => {
+        getWorkflowDocument(image.id).then((blob) => {
+          if (!active || !blob) return;
+          const previewUrl = URL.createObjectURL(blob);
+          previewUrlsRef.current.add(previewUrl);
+          setInspectionImages((current) => current.map((item) => item.id === image.id ? { ...item, previewUrl } : item));
+          setDocs((current) => current.map((item) => item.id === image.id ? { ...item, previewUrl } : item));
+        }).catch((error) => {
+          if (active) setUploadError(`Inspection image could not be previewed: ${error.message}`);
+        });
+      });
+    return () => { active = false; };
+  }, [inspectionImages]);
+
+  const uploadInspectionFiles = async (fileList) => {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    const invalidFile = files.find((file) =>
+      !['image/jpeg', 'image/png', 'image/webp', 'application/pdf'].includes(file.type) ||
+      file.size > 10 * 1024 * 1024
+    );
+    if (invalidFile) {
+      setUploadError(
+        !['image/jpeg', 'image/png', 'image/webp', 'application/pdf'].includes(invalidFile.type)
+          ? `${invalidFile.name}: choose a JPG, PNG, WEBP, or PDF file.`
+          : `${invalidFile.name}: each inspection attachment must be 10 MB or smaller.`
+      );
+      return;
+    }
+    setUploadingImages(true);
+    setUploadError('');
+    try {
+      for (const file of files) {
+        const caption = captionDraft.trim();
+        const saved = await saveWorkflowDocument(file, {
+          scope: 'workflow',
+          metadata: {
+            qualityCheckUpload: true,
+            qcNumber: existing?.qcNumber || '',
+            receiptNumber,
+            caption
+          }
+        });
+        const uploaded = {
+          ...saved,
+          caption,
+          previewUrl: file.type.startsWith('image/') ? URL.createObjectURL(file) : '',
+          file
+        };
+        if (uploaded.previewUrl) previewUrlsRef.current.add(uploaded.previewUrl);
+        setDocs((current) => [...current, uploaded]);
+        setInspectionImages((current) => [...current, uploaded]);
+      }
+      setCaptionDraft('');
+    } catch (error) {
+      setUploadError(error.message);
+    } finally {
+      setUploadingImages(false);
+    }
+  };
+
+  const updateInspectionImage = (id, fields) => {
+    setInspectionImages((current) => current.map((item) => item.id === id ? { ...item, ...fields } : item));
+    setDocs((current) => current.map((item) => item.id === id ? { ...item, ...fields } : item));
+  };
+
+  const removeInspectionImage = (id) => {
+    const item = inspectionImages.find((entry) => entry.id === id);
+    if (item?.previewUrl) {
+      URL.revokeObjectURL(item.previewUrl);
+      previewUrlsRef.current.delete(item.previewUrl);
+    }
+    setInspectionImages((current) => current.filter((entry) => entry.id !== id));
+    setDocs((current) => current.filter((entry) => entry.id !== id));
+  };
+
+  const readImageText = async (image) => {
+    setOcrProgress('Starting local English OCR…');
+    setUploadError('');
+    try {
+      const worker = await createWorker('eng', 1, {
+        workerPath: '/tesseract/worker.min.js',
+        corePath: '/tesseract/tesseract-core.wasm.js',
+        langPath: '/tesseract',
+        logger: (progress) => {
+          if (progress.status === 'recognizing text') {
+            setOcrProgress(`Reading text: ${Math.round((progress.progress || 0) * 100)}%`);
+          }
+        }
+      });
+      ocrWorkerRef.current = worker;
+      const source = image.file || await getWorkflowDocument(image.id);
+      if (!source) throw new Error('The selected image could not be loaded from PostgreSQL.');
+      const result = await worker.recognize(source);
+      const text = result.data.text || '';
+      const confidence = Number(result.data.confidence) || 0;
+      updateInspectionImage(image.id, { ocrText: text, ocrConfidence: confidence });
+      setOcrProgress('');
+      await worker.terminate();
+      ocrWorkerRef.current = null;
+    } catch (error) {
+      setOcrProgress('');
+      setUploadError(`OCR could not read this image: ${error.message}`);
+      if (ocrWorkerRef.current) {
+        await ocrWorkerRef.current.terminate();
+        ocrWorkerRef.current = null;
+      }
+    }
+  };
+
   const submit = async (e) => {
     e.preventDefault();
     try {
       const result = await saveQualityCheck({
         receiptNumber,
-        indentNumber,
         inspectionDate,
         inspector,
         remarks,
         items: lines,
-        documents: docs
+        documents: docs.map(({ previewUrl, file, ...document }) => document),
+        inspectionImages: inspectionImages.map(({ previewUrl, file, ...image }) => image)
       });
       onDone(result.qcNumber);
     } catch (err) {
@@ -645,10 +724,10 @@ const InspectionForm = ({ receiptNumber = '', indentNumber = '', receiptRecord =
     }
   };
 
-  if (!receipt && !indent) {
+  if (!receipt) {
     return (
       <div role="alert" className="content-block" style={{ color: '#b91c1c' }}>
-        This receipt or purchase indent is no longer available. Return to the inspection queue and reopen the record.
+        This Material Receipt is no longer available. Return to the inspection queue and reopen the record.
       </div>
     );
   }
@@ -656,7 +735,7 @@ const InspectionForm = ({ receiptNumber = '', indentNumber = '', receiptRecord =
   if (sourceLines.length === 0) {
     return (
       <div role="alert" className="content-block" style={{ color: '#92400e' }}>
-        No material lines are recorded for {receipt ? `receipt ${receipt.receiptNumber}` : `purchase indent ${indent.indentNumber}`}.
+        No material lines are recorded for receipt {receipt.receiptNumber}.
         Add the received material quantities before starting a Quality Check.
       </div>
     );
@@ -668,16 +747,16 @@ const InspectionForm = ({ receiptNumber = '', indentNumber = '', receiptRecord =
         <div className="section-heading"><h3>Inspection Details</h3></div>
         <div className="section-grid">
           <div className="field-group">
-            <label>{receipt ? 'Receipt No' : 'Purchase Indent No'}</label>
-            <input value={receipt ? receipt.receiptNumber : indent.indentNumber} readOnly />
+            <label>Receipt No</label>
+            <input value={receipt.receiptNumber} readOnly />
           </div>
           <div className="field-group">
             <label>PO Number</label>
-            <input value={receipt ? receipt.poNumber : indent.poNumber} readOnly />
+            <input value={receipt.poNumber} readOnly />
           </div>
           <div className="field-group">
             <label>Sales Order</label>
-            <input value={(receipt ? receipt.soNumber : indent.soNumber) || '—'} readOnly />
+            <input value={receipt.soNumber || '—'} readOnly />
           </div>
           <div className="field-group">
             <label>Delivered By</label>
@@ -789,6 +868,85 @@ const InspectionForm = ({ receiptNumber = '', indentNumber = '', receiptRecord =
             </tbody>
           </table>
         </div>
+        <div className="form-section" style={{ marginTop: '16px' }}>
+          <div className="section-heading">
+            <h3>Inspection images / test certificate</h3>
+            <span className="muted-text">{uploadingImages ? 'Uploading to PostgreSQL…' : `${inspectionImages.length} attachment(s)`}</span>
+          </div>
+          <div className="section-grid">
+            <div className="field-group">
+              <label htmlFor="qc-image-caption">Caption for next upload</label>
+              <input id="qc-image-caption" value={captionDraft} onChange={(event) => setCaptionDraft(event.target.value)} placeholder="e.g. Surface inspection" />
+            </div>
+            <div className="field-group">
+              <label htmlFor="qc-image-upload">Upload images or certificate (JPG, PNG, WEBP, PDF; max 10 MB each)</label>
+              <input
+                id="qc-image-upload"
+                type="file"
+                accept="image/jpeg,image/png,image/webp,application/pdf"
+                multiple
+                disabled={uploadingImages}
+                onChange={(event) => uploadInspectionFiles(event.target.files)}
+              />
+            </div>
+          </div>
+          {uploadError && <div role="alert" className="form-error">{uploadError}</div>}
+          {ocrProgress && <p role="status" style={{ color: '#1e40af', fontSize: '13px' }}>{ocrProgress}</p>}
+          <p style={{ color: '#92400e', fontSize: '12px' }}>
+            OCR is an assist only; handwriting may be recognised poorly. Review the text and copy it into the relevant Quality Parameters or Remarks before saving.
+          </p>
+          {inspectionImages.length > 0 && (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: '12px' }}>
+              {inspectionImages.map((image) => (
+                <div key={image.id} className="content-block" style={{ padding: '12px' }}>
+                  {image.previewUrl && (
+                    <img
+                      src={image.previewUrl}
+                      alt={image.caption || image.name}
+                      style={{ width: '100%', maxHeight: '180px', objectFit: 'contain', marginBottom: '8px' }}
+                    />
+                  )}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px', alignItems: 'center' }}>
+                    <button type="button" className="button-small button-secondary" onClick={() => openWorkflowDocument(image, (error) => setUploadError(error.message))}>
+                      <FileText size={14} aria-hidden="true" /> {image.name}
+                    </button>
+                    <button type="button" className="button-small button-secondary" onClick={() => removeInspectionImage(image.id)}>Remove</button>
+                  </div>
+                  <label style={{ display: 'block', marginTop: '8px' }}>
+                    Caption
+                    <input
+                      value={image.caption || ''}
+                      onChange={(event) => updateInspectionImage(image.id, { caption: event.target.value })}
+                      aria-label={`Caption for ${image.name}`}
+                    />
+                  </label>
+                  {String(image.type || image.mimeType || '').startsWith('image/') && (
+                    <button
+                      type="button"
+                      className="button-small button-secondary"
+                      disabled={Boolean(ocrProgress)}
+                      onClick={() => readImageText(image)}
+                      style={{ marginTop: '8px' }}
+                    >
+                      Read text from image
+                    </button>
+                  )}
+                  {image.ocrText != null && (
+                    <label style={{ display: 'block', marginTop: '8px' }}>
+                      Recognised text (review and edit)
+                      <textarea
+                        rows="4"
+                        value={image.ocrText}
+                        onChange={(event) => updateInspectionImage(image.id, { ocrText: event.target.value })}
+                      />
+                      <small>OCR confidence: {Number(image.ocrConfidence || 0).toFixed(1)}%</small>
+                    </label>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
         <p style={{ marginTop: '10px', fontSize: '12.5px', color: '#64748b' }}>
           Saving with a rejected quantity automatically creates a Rejection Report and notifies the Store Department.
           Status: {totalRejected === 0 ? QC_STATUS.APPROVED : totalAccepted === 0 ? QC_STATUS.REJECTED : QC_STATUS.PARTIAL}
@@ -805,7 +963,9 @@ const InspectionForm = ({ receiptNumber = '', indentNumber = '', receiptRecord =
       </div>
 
       <div className="form-actions">
-        <button type="submit" className="button-primary">{existing ? 'Update Inspection' : 'Save Inspection'}</button>
+        <button type="submit" className="button-primary" disabled={uploadingImages || Boolean(ocrProgress)}>
+          {uploadingImages ? 'Uploading attachments…' : existing ? 'Update Inspection' : 'Save Inspection'}
+        </button>
       </div>
     </form>
   );

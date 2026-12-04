@@ -60,9 +60,14 @@ try {
   const enquiryNo = `VE-T${Date.now()}`;
   const quotationNo = `VQ-T${Date.now()}`;
   const tokenIndent = `indent:${Date.now()}:token`;
-  const indent = { indentNumber: indentNo, indentDate: '2026-11-25', status: 'Under Purchase Review', projectId: 'T-PROJECT', soNumber: 'T-SO', customer: 'Test Buyer', items: [{ materialName: 'Alloy Bar', materialCode: stockFixtureMaterialCode, unit: 'kg', purchaseQty: 5 }], history: [] };
+  const indent = { indentNumber: indentNo, indentDate: '2026-11-25', deliveryDate: '2026-12-01', status: 'Under Purchase Review', projectId: 'T-PROJECT', soNumber: 'T-SO', customer: 'Test Buyer', items: [{ materialName: 'Alloy Bar', materialCode: stockFixtureMaterialCode, unit: 'kg', purchaseQty: 5 }], history: [] };
   const createdIndent = await call('/api/procurement/purchaseIndent', { method: 'POST', body: JSON.stringify({ data: indent, createToken: tokenIndent }) });
-  check(createdIndent.status === 201 && createdIndent.body.record?.indentNumber === indentNo && createdIndent.body.record.version === 1, 'creates and returns the confirmed PostgreSQL Purchase Indent');
+  check(createdIndent.status === 201 && createdIndent.body.record?.indentNumber === indentNo && createdIndent.body.record.version === 1 && !('deliveryDate' in createdIndent.body.record), 'creates and returns a Purchase Indent without the removed source delivery date');
+  const storedIndentPayload = await pool.query('SELECT payload ? $2 AS has_delivery_date FROM purchase_indents WHERE indent_number=$1', [indentNo, 'deliveryDate']);
+  check(storedIndentPayload.rows[0]?.has_delivery_date === false, 'new Purchase Indent writes omit the removed source delivery date');
+  await pool.query("UPDATE purchase_indents SET payload=jsonb_set(payload,'{deliveryDate}',to_jsonb($2::text),true) WHERE indent_number=$1", [indentNo, '2026-12-01']);
+  const legacyIndentRead = await call(`/api/procurement/purchaseIndent/${indentNo}`);
+  check(legacyIndentRead.status === 200 && !('deliveryDate' in legacyIndentRead.body.record), 'legacy Purchase Indent responses omit the removed source delivery date');
   for (const status of ['Draft', 'Pending', 'Rejected']) {
     const unapprovedNo = `IND-${status.toUpperCase()}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const unapproved = { ...indent, indentNumber: unapprovedNo, status };
@@ -83,7 +88,9 @@ try {
   const retryIndent = await call('/api/procurement/purchaseIndent', { method: 'POST', body: JSON.stringify({ data: indent, createToken: tokenIndent }) });
   check(retryIndent.status === 200 && retryIndent.body.duplicate, 'idempotent retry does not create a duplicate Purchase Indent');
   const approveIndent = await call(`/api/procurement/purchaseIndent/${indentNo}`, { method: 'PUT', body: JSON.stringify({ version: 1, data: { adminApprovedAt: new Date().toISOString(), adminApprovedBy: 'Test Admin', adminApprovedRemarks: 'Approval regression test' } }) });
-  check(approveIndent.status === 200 && approveIndent.body.record.adminApprovedBy === 'Test Admin' && approveIndent.body.record.version === 2, 'persists authorized Admin approval on the Purchase Indent in PostgreSQL');
+  check(approveIndent.status === 200 && approveIndent.body.record.adminApprovedBy === 'Test Admin' && approveIndent.body.record.version === 2 && !('deliveryDate' in approveIndent.body.record), 'persists authorized Admin approval without returning the removed source delivery date');
+  const preservedLegacyDate = await pool.query("SELECT payload->>'deliveryDate' AS delivery_date FROM purchase_indents WHERE indent_number=$1", [indentNo]);
+  check(preservedLegacyDate.rows[0]?.delivery_date === '2026-12-01', 'updates preserve the stored legacy delivery-date value');
   const approvalAudit = await pool.query("SELECT after_values->>'adminApprovedBy' AS approved_by FROM procurement_record_audit WHERE entity_type='purchaseIndent' AND record_id=$1 AND action='UPDATE' ORDER BY created_at DESC LIMIT 1", [indentNo]);
   check(approvalAudit.rows[0]?.approved_by === 'Test Admin', 'records the Purchase Indent approval in PostgreSQL audit history');
   const refreshedIndent = await call(`/api/procurement/purchaseIndent/${indentNo}`);
@@ -95,7 +102,7 @@ try {
   const qcHandoff = await call(`/api/procurement/purchaseIndent/${indentNo}`, { method: 'PUT', body: JSON.stringify({ version: 3, data: { qcStatus: 'Sent to Quality Check', sentToQCAt: new Date().toISOString(), sentToQCBy: 'Ravi Admin', history: [...indent.history, { action: 'Sent to Quality Check' }] } }) });
   check(qcHandoff.status === 200 && qcHandoff.body.record.version === 4 && qcHandoff.body.record.qcStatus === 'Sent to Quality Check', 'persists the Indent Quality Check handoff with a versioned PostgreSQL update');
   const indentList = await call('/api/procurement/purchaseIndent');
-  check(indentList.status === 200 && indentList.body.records.some((record) => record.indentNumber === indentNo && record.version === 4 && record.adminApprovedAt), 'lists the authoritative approved Purchase Indent after refresh');
+  check(indentList.status === 200 && indentList.body.records.some((record) => record.indentNumber === indentNo && record.version === 4 && record.adminApprovedAt && !('deliveryDate' in record)), 'lists the authoritative approved Purchase Indent without the removed source delivery date');
 
   const enquiry = { enquiryNumber: enquiryNo, indentNumber: indentNo, prNumber: '', soNumber: 'T-SO', projectId: 'T-PROJECT', sourceType: 'Purchase Indent', status: 'Draft', vendors: [{ vendorId: 'V-01', name: 'Test Supplier', status: 'Invited' }], items: [{ materialName: 'Alloy Bar', requiredQty: 5, shortageQty: 5, unit: 'kg' }], quotationNumbers: [] };
   const createdEnquiry = await call('/api/procurement/vendorEnquiry', { method: 'POST', body: JSON.stringify({ data: enquiry, createToken: `enquiry:${Date.now()}:token` }) });
@@ -103,7 +110,7 @@ try {
   const enquiryLink = await pool.query('SELECT indent_number,pr_number FROM vendor_enquiries WHERE enquiry_number=$1', [enquiryNo]);
   check(enquiryLink.rows[0]?.indent_number === indentNo && enquiryLink.rows[0]?.pr_number === '', 'persists the original Purchase Indent reference without misclassifying it as a Purchase Request');
   const duplicateEnquiry = await call('/api/procurement/vendorEnquiry', { method: 'POST', body: JSON.stringify({ data: { ...enquiry, enquiryNumber: `${enquiryNo}-DUP` }, createToken: `enquiry-duplicate:${Date.now()}:token` }) });
-  check(duplicateEnquiry.status === 409, 'prevents a second active Vendor Enquiry for the same Purchase Indent');
+  check(duplicateEnquiry.status === 409, 'rejects a second enquiry that exceeds the fully allocated Purchase Indent quantity');
   const quotation = { quotationNumber: quotationNo, enquiryNumber: enquiryNo, indentNumber: indentNo, vendorId: 'V-01', vendorName: 'Test Supplier', status: 'Received', items: [{ materialCode: stockFixtureMaterialCode, materialName: 'Alloy Bar', quotedQty: 5, unitPrice: 42, taxPct: 18, taxAmount: 37.8, totalPrice: 210 }], totalAmount: 210, taxAmount: 37.8, totalWithTax: 247.8 };
   const createdQuotation = await call('/api/procurement/vendorQuotation', { method: 'POST', body: JSON.stringify({ data: quotation, createToken: `quote:${Date.now()}:token` }) });
   check(createdQuotation.status === 201 && createdQuotation.body.record.quotationNumber === quotationNo, 'creates a Vendor Quotation and atomically advances its enquiry');
@@ -148,6 +155,8 @@ try {
   const readPO = await call(`/api/procurement/purchase-orders/${poNumber}`);
   const listPO = await call('/api/procurement/purchase-orders');
   check(readPO.status === 200 && readPO.body.record.version === 2 && listPO.status === 200 && listPO.body.records.some((item) => item.reference === poNumber && item.version === 2), 'retrieves and lists the authoritative Purchase Order after refresh');
+  check(Array.isArray(readPO.body.record?.progress?.lines) && readPO.body.record.progress.lines.some((line) => line.materialCode === stockFixtureMaterialCode), 'Purchase Order detail always includes reconciled progress lines');
+  check(listPO.status === 200 && listPO.body.records.every((item) => Array.isArray(item.progress?.lines)), 'every Purchase Order in the list includes progress.lines as an array');
   const receiptNumber = (await call('/api/material-receipts/sequences/next')).body.number;
   primaryReceiptNumber = receiptNumber;
   const receiptInvoiceNo = `TAX-T${Date.now()}`;
@@ -398,6 +407,8 @@ try {
     await pool.query('DELETE FROM material_receipt_inspection_audit WHERE qc_number=$1', [stockQCNumber]);
     await pool.query('DELETE FROM material_receipt_inspection_items WHERE qc_number=$1', [stockQCNumber]);
     await pool.query('DELETE FROM material_receipt_inspections WHERE qc_number=$1', [stockQCNumber]);
+    await pool.query('DELETE FROM incoming_quality_check_items WHERE qc_number IN (SELECT qc_number FROM incoming_quality_checks WHERE receipt_number=$1)', [primaryReceiptNumber]);
+    await pool.query('DELETE FROM incoming_quality_checks WHERE receipt_number=$1', [primaryReceiptNumber]);
     await pool.query('DELETE FROM material_receipt_audit WHERE receipt_number=$1', [primaryReceiptNumber]);
     await pool.query('DELETE FROM material_receipt_items WHERE receipt_number=$1', [primaryReceiptNumber]);
     await pool.query('DELETE FROM material_receipts WHERE receipt_number=$1', [primaryReceiptNumber]);

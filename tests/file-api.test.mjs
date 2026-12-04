@@ -116,7 +116,7 @@ try {
     body: JSON.stringify({
       fileName: 'test-attachment.txt',
       mimeType: 'text/plain',
-      scope: 'workflow',
+      scope: 'generic',
       metadata: { origin: 'file-api.test' },
       contentBase64: CONTENT_B64
     })
@@ -129,15 +129,23 @@ try {
   const get = await request(`/api/files/${FILE_ID}`);
   check(get.ok, 'GET /api/files/:id succeeds');
   check(get.data.fileName === 'test-attachment.txt', 'fileName round-trips');
-  check(get.data.scope === 'workflow', 'scope round-trips');
+  check(get.data.scope === 'generic', 'scope round-trips');
   check(get.data.metadata?.origin === 'file-api.test', 'metadata round-trips');
   check(get.data.contentBase64 === CONTENT_B64, 'content is byte-identical after storage',
     'base64 mismatch');
+  const binaryWithOrigin = await fetch(`${BASE_URL}/api/files/${FILE_ID}/content`, {
+    headers: { Authorization: `Bearer ${adminToken}`, Origin: 'http://localhost:5173' }
+  });
+  const exposedHeaders = new Set((binaryWithOrigin.headers.get('access-control-expose-headers') || '')
+    .split(',').map((header) => header.trim().toLowerCase()));
+  check(binaryWithOrigin.ok && exposedHeaders.has('x-file-metadata') &&
+    exposedHeaders.has('x-file-checksum-sha256') && exposedHeaders.has('x-file-size-bytes') &&
+    exposedHeaders.has('content-disposition'), 'cross-origin binary read exposes metadata and integrity headers');
 
   section('5. Overwrite (upsert)');
   const put2 = await request(`/api/files/${FILE_ID}`, {
     method: 'PUT',
-    body: JSON.stringify({ fileName: 'test-attachment-v2.txt', mimeType: 'text/plain', scope: 'workflow', contentBase64: CONTENT_B64 })
+    body: JSON.stringify({ fileName: 'test-attachment-v2.txt', mimeType: 'text/plain', scope: 'generic', contentBase64: CONTENT_B64 })
   });
   const get2 = await request(`/api/files/${FILE_ID}`);
   check(put2.ok && get2.data.fileName === 'test-attachment-v2.txt', 'PUT overwrites existing id (ON CONFLICT UPDATE)');

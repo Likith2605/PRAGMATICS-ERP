@@ -6,7 +6,7 @@ import { isAdmin } from '../utils/auth.js';
 import { getInventoryViewMeta, normalizeInventoryView } from '../utils/inventoryViews.js';
 import AddableSelect from '../components/AddableSelect.jsx';
 import StorePage from './StorePage.jsx';
-import { addInventoryCategory, DEFAULT_INVENTORY_CATEGORIES, DEFAULT_UNITS, getInventoryCategories } from '../utils/addableMasters.js';
+import { DEFAULT_INVENTORY_CATEGORIES, DEFAULT_UNITS } from '../utils/addableMasters.js';
 import { createMaster, listMasters } from '../services/masterApi.js';
 import {
   deleteInventoryItem,
@@ -23,6 +23,14 @@ import { INVENTORY_EXCEL_COLUMNS, mapInventoryExcelRow, validateInventoryExcelRo
 
 const DEFAULT_CATEGORIES = DEFAULT_INVENTORY_CATEGORIES;
 
+const nextInventoryItemCode = (records) => {
+  const existing = new Set(records.map((item) => String(item.itemCode || '').toLowerCase()));
+  const base = `PRAG-${Date.now().toString(36).toUpperCase()}`;
+  let code = base;
+  let suffix = 1;
+  while (existing.has(code.toLowerCase())) code = `${base}-${suffix++}`;
+  return code;
+};
 
 const InventoryPage = ({ view: viewProp }) => {
   const { logoUrl, companyName: brandName, company: brandCompany } = useCompanyBranding(defaultLogoUrl);
@@ -35,11 +43,16 @@ const InventoryPage = ({ view: viewProp }) => {
   const [transactions, setTransactions] = useState([]);
   const [activeTab, setActiveTab] = useState(viewMeta.tab); // inventory | transactions | receive | issues
 
-  // Categories
-  const [customCategories, setCustomCategories] = useState(() => {
-    return getInventoryCategories().filter((category) => !DEFAULT_CATEGORIES.includes(category));
-  });
-  // Custom units come from the PostgreSQL UOM Master, never browser storage.
+  // Categories and units come from PostgreSQL masters, never browser storage.
+  const [customCategories, setCustomCategories] = useState([]);
+  useEffect(() => {
+    let active = true;
+    listMasters('inventoryCategories')
+      .then((records) => { if (active) setCustomCategories(records.map((record) => record.name).filter(Boolean)); })
+      .catch(() => { if (active) setCustomCategories([]); });
+    return () => { active = false; };
+  }, []);
+
   const [customUnits, setCustomUnits] = useState([]);
   useEffect(() => {
     let active = true;
@@ -86,21 +99,34 @@ const InventoryPage = ({ view: viewProp }) => {
     const mappedRows = rows.map(mapInventoryExcelRow);
     const entries = createInventoryItemsFromExcelRows(mappedRows, items);
     let success = 0;
-    for (const entry of entries) {
-      await saveInventoryItem({
-        itemCode: entry.itemCode,
-        materialName: entry.itemName,
-        category: entry.category,
-        unit: entry.unit,
-        hsnSac: entry.hsnSac,
-        reorderLevel: entry.minReorderLevel,
-        unitPrice: entry.unitCost,
-        location: entry.location,
-        currentQty: entry.currentQty
-      });
-      success += 1;
+    try {
+      for (const entry of entries) {
+        await saveInventoryItem({
+          itemCode: entry.itemCode,
+          materialName: entry.itemName,
+          category: entry.category,
+          unit: entry.unit,
+          hsnSac: entry.hsnSac,
+          reorderLevel: entry.minReorderLevel,
+          unitPrice: entry.unitCost,
+          location: entry.location
+        }, 0);
+        if (entry.currentQty > 0) {
+          await postOpeningStock({
+            idempotencyKey: `inventory-import-opening-${entry.itemCode}`,
+            itemCode: entry.itemCode,
+            materialName: entry.itemName,
+            quantity: entry.currentQty,
+            unit: entry.unit,
+            unitCost: entry.unitCost,
+            reason: 'Opening stock from Inventory Excel import'
+          });
+        }
+        success += 1;
+      }
+    } finally {
+      await refreshInventory();
     }
-    await refreshInventory();
     return { success, skipped: Math.max(0, rows.length - success) };
   };
   const [adjustFormData, setAdjustFormData] = useState({
@@ -162,9 +188,10 @@ const InventoryPage = ({ view: viewProp }) => {
     setStatusFilter(viewMeta.status);
 
     if (canAdjust && view === 'add') {
+      const itemCode = nextInventoryItemCode(items);
       setItemFormData({
-        id: `item-${Date.now()}`,
-        itemCode: `PRAG-${Math.floor(100 + Math.random() * 900)}`,
+        id: itemCode,
+        itemCode,
         itemName: '',
         category: 'Standard Part',
         hsnSac: '',
@@ -259,9 +286,10 @@ const InventoryPage = ({ view: viewProp }) => {
   // Open Create Item Modal
   const handleOpenCreateItem = () => {
     setIsEditingItem(false);
+    const itemCode = nextInventoryItemCode(items);
     setItemFormData({
-      id: `item-${Date.now()}`,
-      itemCode: `PRAG-${Math.floor(100 + Math.random() * 900)}`,
+      id: itemCode,
+      itemCode,
       itemName: '',
       category: 'Standard Part',
       hsnSac: '',
@@ -303,7 +331,7 @@ const InventoryPage = ({ view: viewProp }) => {
     };
 
     try {
-      await saveInventoryItem(payload, isEditingItem ? Number(items.find((it) => it.id === payload.itemCode)?.recordVersion || 1) : undefined);
+      await saveInventoryItem(payload, isEditingItem ? Number(items.find((it) => it.id === payload.itemCode)?.recordVersion || 1) : 0);
       if (!isEditingItem && Number(payload.currentQty) > 0) {
         await postOpeningStock({
           idempotencyKey: `opening-${payload.itemCode}-${Date.now()}`,
@@ -325,7 +353,7 @@ const InventoryPage = ({ view: viewProp }) => {
   // Delete Item — server confirms the soft delete before the local cache changes.
   const handleDeleteItem = async (id) => {
     const item = items.find((entry) => String(entry.id) === String(id));
-    if (!isAdmin() || !item) return;
+    if ((!isAdmin() && !hasPermission('inventory.manage')) || !item) return;
     if (!window.confirm(`Delete inventory item ${item.itemCode || item.itemName || id}? Only unused items with zero stock can be deleted.`)) return;
     const reason = window.prompt(`Reason for deleting ${item.itemCode || item.itemName || id}:`)?.trim();
     if (!reason) return;
@@ -337,12 +365,6 @@ const InventoryPage = ({ view: viewProp }) => {
     } catch (err) {
       alert(err.message);
     }
-  };
-
-  const handleCreateCategory = (name) => {
-    const created = addInventoryCategory(name);
-    setCustomCategories(getInventoryCategories().filter((category) => !DEFAULT_CATEGORIES.includes(category)));
-    return created;
   };
 
   const handleCreateUnit = async ({ name, symbol }) => {
@@ -512,7 +534,7 @@ const InventoryPage = ({ view: viewProp }) => {
                   value={selectedCategory}
                   onValueChange={(category) => setSelectedCategory(category)}
                   options={[{ value: 'ALL', label: 'All Categories' }, ...allCategories]}
-                  onCreate={(values) => handleCreateCategory(values.name)}
+                  masterType="inventoryCategory"
                   title="Add Inventory Category"
                   fieldLabel="Category Name"
                   saveLabel="Save"
@@ -622,7 +644,7 @@ const InventoryPage = ({ view: viewProp }) => {
                                   Edit
                                 </button>
                               )}
-                              {isAdmin() && (
+                              {(isAdmin() || hasPermission('inventory.manage')) && (
                                 <button
                                   className="button-small danger"
                                   onClick={() => handleDeleteItem(item.id)}
@@ -736,7 +758,7 @@ const InventoryPage = ({ view: viewProp }) => {
                     value={itemFormData.category}
                     onValueChange={(category) => setItemFormData((previous) => ({ ...previous, category }))}
                     options={allCategories}
-                    onCreate={(values) => handleCreateCategory(values.name)}
+                    masterType="inventoryCategory"
                     title="Add Inventory Category"
                     fieldLabel="Category Name"
                     saveLabel="Save"

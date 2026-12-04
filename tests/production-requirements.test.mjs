@@ -121,6 +121,16 @@ localStorage.setItem(
   ])
 );
 
+loginAs('Admin', 'admin', 'Ravi Admin');
+await S.hydrateInventoryItemAuthority();
+const inventoryBeforeRefresh = ls('inventoryItems', []);
+localStorage.setItem('inventoryItems', JSON.stringify(inventoryBeforeRefresh.map((item) =>
+  item.itemCode === 'RAW-001' ? { ...item, currentQty: 123 } : item
+)));
+await S.hydrateInventoryItemAuthority();
+check(S.getInventoryItems().find((item) => item.itemCode === 'RAW-001')?.currentQty === 123,
+  'an explicit inventory hydration refreshes stock changed since the previous load');
+localStorage.setItem('inventoryItems', JSON.stringify(inventoryBeforeRefresh));
 await S.hydrateInventoryItemAuthority();
 
 const baseItems = () => [
@@ -303,6 +313,12 @@ const bar = lines.find((l) => l.itemCode === 'RAW-003');
 check(plate.currentStock === 100 && plate.reservedQty === 20, 'MS Plate stock 100 / reserved 20');
 check(plate.availableQty === 80, `MS Plate available = max(0, 100-20) = ${plate.availableQty}`);
 check(plate.shortageQty === 0, `MS Plate (req 40 after edit) shortage = ${plate.shortageQty} (available)`);
+const normalizedNameMatch = P.computeRequirementLines({
+  requirementNumber: 'PR-NAME-MATCH',
+  items: [{ lineId: 'name-match', itemName: 'MS Plate\u00a010 mm', quantity: 90, unit: 'Nos' }]
+})[0];
+check(normalizedNameMatch.inventoryMatched && normalizedNameMatch.availableQty === 80 && normalizedNameMatch.shortageQty === 10,
+  'inventory matching normalizes non-breaking spaces and measurement spacing variants');
 check(sheet.inventoryMatched === false, 'SS 304 Sheet not found in inventory');
 check(sheet.availableQty === 0 && sheet.shortageQty === 20, 'SS 304 Sheet (req 20) shortage = 20');
 check(bar.availableQty === 10 && bar.shortageQty === 5, 'EN8 Bar (req 15, stock 10) shortage = 5');

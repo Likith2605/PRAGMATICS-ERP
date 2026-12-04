@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { listInventoryItems } from '../services/inventoryApi.js';
+import { listInventoryItemLookup } from '../services/inventoryApi.js';
 
 const availableOf = (it) => Math.max(0, (Number(it.currentQty) || 0) - (Number(it.reservedQty) || 0));
 
@@ -60,6 +60,7 @@ const MaterialNameSelector = ({
       specification: row.specification || row.spec || row.payload?.specification || row.payload?.spec || '',
       spec: row.spec || row.payload?.spec || row.payload?.specification || '',
       hsnSac: row.hsn_code || row.hsnSac || row.payload?.hsnSac || '',
+      hasAvailability: row.current_qty != null || row.currentQty != null || row.payload?.currentQty != null,
       currentQty: Number(row.current_qty ?? row.currentQty ?? row.payload?.currentQty) || 0,
       reservedQty: Number(row.reservedQty ?? row.payload?.reservedQty) || 0
     })).filter((row) => row.itemName || row.itemCode);
@@ -69,7 +70,7 @@ const MaterialNameSelector = ({
     if (Array.isArray(suppliedItems)) return undefined;
     let active = true;
     const load = () => {
-      listInventoryItems()
+      listInventoryItemLookup()
         .then((rows) => { if (active) { setServerItems(rows); setLoadError(''); } })
         .catch((error) => { if (active) { setServerItems([]); setLoadError(error.message || 'Could not load Inventory items.'); } });
     };
@@ -340,7 +341,7 @@ const MaterialNameSelector = ({
                       <span>
                         {[x.category, x.unit, x.description].filter(Boolean).join(' · ')}
                       </span>
-                      {showAvailability && (
+                      {showAvailability && x.hasAvailability && (
                         <span style={{ fontWeight: 700, color: avail > 0 ? '#166534' : '#b91c1c', whiteSpace: 'nowrap' }}>
                           {avail > 0 ? `Available: ${avail}` : 'Out of stock'}
                         </span>

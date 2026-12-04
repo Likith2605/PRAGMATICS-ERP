@@ -11,7 +11,15 @@
 .sync-status--saving .sync-status__icon { color: #80520a; }
 .sync-status--offline .sync-status__dot { background: #b53535; }
 .sync-status--offline .sync-status__icon { color: #a92727; }
+.sync-status--permission .sync-status__pill { color: #991b1b; background: #fff5f5; border-color: #efb4b4; }
+.sync-status--permission .sync-status__dot { background: #b91c1c; }
+.sync-status--permission .sync-status__icon { color: #b91c1c; }
 .sync-status__detail { max-width: min(320px, calc(100vw - 32px)); padding: 12px; color: #1f2f40; background: #fff; border: 1px solid #d6e0e8; border-radius: 8px; font-size: 12px; line-height: 1.5; box-shadow: 0 6px 20px rgba(16,41,68,.12); }
+.sync-status__permission { position: fixed; top: 16px; right: 16px; z-index: 10000; display: flex; align-items: flex-start; gap: 10px; max-width: min(440px, calc(100vw - 32px)); padding: 10px 12px; color: #991b1b; background: #fff5f5; border: 1px solid #efb4b4; border-radius: 8px; font-size: 12px; line-height: 1.5; box-shadow: 0 6px 20px rgba(16,41,68,.12); pointer-events: none; }
+.sync-status__permission strong { color: #7f1d1d; font-weight: 600; }
+.sync-status__permission-dismiss { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; width: 22px; height: 22px; margin: -3px -4px 0 0; padding: 0; color: #7f1d1d; background: transparent; border: 0; border-radius: 4px; cursor: pointer; pointer-events: auto; }
+.sync-status__permission-dismiss:hover { background: #fee2e2; }
+.sync-status__permission-dismiss:focus-visible { outline: 2px solid #087e8b; outline-offset: 2px; }
 .sync-status__detail > div + div { margin-top: 4px; }
 .sync-status__detail strong { color: #17365d; font-weight: 500; }
 .sync-status__retry { margin-top: 8px; padding: 6px 9px; color: #17365d; background: #f4f7fa; border: 1px solid #d6e0e8; border-radius: 6px; font-size: 12px; cursor: pointer; }
@@ -20,4 +28,7 @@
 .sync-status__conflict { display: flex; flex-direction: column; gap: 6px; max-width: min(360px, calc(100vw - 32px)); padding: 12px; color: #5c4216; background: #fffaf0; border: 1px solid #e6cf9e; border-radius: 8px; font-size: 12px; line-height: 1.5; box-shadow: 0 6px 20px rgba(16,41,68,.12); }
 .sync-status__conflict strong { color: #563b0b; font-weight: 500; }
 .sync-status__conflict .sync-status__retry { align-self: flex-start; margin-top: 0; color: #17365d; background: #fff; }
-@media (max-width: 520px) { .sync-status { right: 10px; bottom: 10px; } }
+@media (max-width: 520px) {
+  .sync-status { right: 10px; bottom: 10px; }
+  .sync-status__permission { top: 10px; right: 10px; max-width: calc(100vw - 20px); }
+}

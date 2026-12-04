@@ -26,6 +26,15 @@ globalThis.localStorage = {
     return mem.size;
   }
 };
+globalThis.window = {
+  location: { port: '5173', hostname: 'localhost' },
+  setTimeout: globalThis.setTimeout.bind(globalThis),
+  clearTimeout: globalThis.clearTimeout.bind(globalThis),
+  dispatchEvent: () => true
+};
+const { storeAuditEntries } = await import('./helpers/availability-api-stub.mjs');
+const { installWorkflowStockPostingStub } = await import('./helpers/workflow-stock-posting-stub.mjs');
+installWorkflowStockPostingStub();
 
 const W = await import('../src/utils/workflowService.js');
 
@@ -276,7 +285,7 @@ check(n(prog2.lines[0].invoicedQty) === 5, `PO progress drops back (${prog2.line
 
 /* --------------------------- 6. posted receipts freeze --------------------------- */
 section('6. a posted receipt is frozen');
-W.postApprovedMaterialToInventory(qc.qcNumber);
+await W.postApprovedMaterialToInventory(qc.qcNumber);
 const posted = W.getReceipt(rn);
 check(Boolean(posted?.postedToInventory), 'the receipt is marked posted to inventory');
 expectThrows(
@@ -399,7 +408,8 @@ check(!report?.replacementReceiptNumber, 'the report no longer points at the del
 
 /* ------------------------------ 10. audit trail ------------------------------ */
 section('10. audit trail');
-const audit = ls('storeAuditLog', []);
+await Promise.resolve();
+const audit = storeAuditEntries;
 check(
   audit.some((e) => e.action === 'MATERIAL RECEIPT EDITED'),
   'the edit is in the audit log',

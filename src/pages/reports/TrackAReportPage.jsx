@@ -16,7 +16,6 @@ import { getMaterialRequests, getMaterialReturns, getStoreIssues } from '../../s
 import { listHtOutsource, listJobCards } from '../../services/productionApi.js';
 import { listSalesOrders } from '../../services/salesOrderApi.js';
 import { listDeliveryChallans } from '../../services/deliveryChallanApi.js';
-import { listPurchaseIndentQualityChecks } from '../../services/procurementIntakeApi.js';
 import { listModuleRecords } from '../../services/moduleRecordsApi.js';
 import { normalizeInventoryBatch, normalizeInventoryItem, normalizeStockLedgerEntry } from '../../utils/reportApiData.js';
 
@@ -69,14 +68,14 @@ const loadTrackAData = async (reportType) => {
     };
   }
   if (reportType === 'grnPoPr') {
-    const [receipts, purchaseOrders, purchaseRequests, purchaseIndents, checks, receiptChecks, indentChecks, batches] = await Promise.all([
+    const [receipts, purchaseOrders, purchaseRequests, purchaseIndents, checks, receiptChecks, batches] = await Promise.all([
       listMaterialReceiptsApi(), listPurchaseOrders(), listPurchaseRequestsApi(),
       listProcurementRecords('purchaseIndent'), listModuleRecords('qualityChecks'),
-      listMaterialReceiptQualityChecksApi(), listPurchaseIndentQualityChecks(), listInventoryLots()
+      listMaterialReceiptQualityChecksApi(), listInventoryLots()
     ]);
     return {
       ...emptyData, receipts, purchaseOrders, purchaseRequests, purchaseIndents,
-      qualityChecks: uniqueChecks(checks, receiptChecks, indentChecks),
+      qualityChecks: uniqueChecks(checks, receiptChecks),
       grns: grnsFromBatches(batches.map(normalizeInventoryBatch))
     };
   }

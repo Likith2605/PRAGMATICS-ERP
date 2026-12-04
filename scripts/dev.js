@@ -4,7 +4,18 @@ import { spawn } from 'node:child_process';
 const host = '127.0.0.1';
 const port = Number(process.env.PORT) || 3001;
 const healthUrl = `http://${host}:${port}/api/health`;
-const customerPoUrl = `http://${host}:${port}/api/customer-purchase-orders`;
+// A process can answer /api/health yet still hold an old Express router table.
+// These capabilities are published by server.js from the mounted routers, so
+// an API started before a route was added is detected instead of silently
+// serving 404s to a hot-reloaded frontend.
+const requiredCapabilities = [
+  'customerPurchaseOrders',
+  'salesOrders',
+  'inventoryCategoriesMaster',
+  'productionInventoryAvailability',
+  'productionSalesOrderReferences',
+  'ballooningDrawingFilesPostgres'
+];
 const viteArgs = ['node_modules/vite/bin/vite.js', ...process.argv.slice(2)];
 let backend;
 let frontend;
@@ -12,25 +23,25 @@ let stopping = false;
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const backendReady = async () => {
+const apiHealth = async () => {
   try {
     const response = await fetch(healthUrl, { signal: AbortSignal.timeout(1000) });
-    if (!response.ok) return false;
-    const routeResponse = await fetch(customerPoUrl, { signal: AbortSignal.timeout(1000) });
-    return [200, 401, 403].includes(routeResponse.status);
+    if (!response.ok) return null;
+    return await response.json().catch(() => ({}));
   } catch {
-    return false;
+    return null;
   }
 };
 
-const backendHealthy = async () => {
-  try {
-    const response = await fetch(healthUrl, { signal: AbortSignal.timeout(1000) });
-    return response.ok;
-  } catch {
-    return false;
-  }
+const missingCapabilities = (health) =>
+  requiredCapabilities.filter((name) => health?.capabilities?.[name] !== true);
+
+const backendReady = async () => {
+  const health = await apiHealth();
+  return Boolean(health?.ready && missingCapabilities(health).length === 0);
 };
+
+const backendHealthy = async () => Boolean(await apiHealth());
 
 const stop = (code = 0) => {
   if (stopping) return;
@@ -45,11 +56,13 @@ process.on('SIGINT', () => stop(0));
 process.on('SIGTERM', () => stop(0));
 
 if (await backendHealthy()) {
-  if (!(await backendReady())) {
-    console.error(`An Express API is responding at ${healthUrl}, but it does not expose ${customerPoUrl}. Stop or restart that stale API process, then run the development server again.`);
+  const health = await apiHealth();
+  const missing = missingCapabilities(health);
+  if (missing.length) {
+    console.error(`An Express API is responding at ${healthUrl}, but it is stale. Missing router capabilities: ${missing.join(', ')}. Stop or restart that API process, then run the development server again.`);
     stop(1);
   } else {
-    console.log(`Using existing Express API at ${healthUrl}`);
+    console.log(`Using existing Express API at ${healthUrl} with all required routes.`);
   }
 } else {
   backend = spawn(process.execPath, ['server.js'], { stdio: 'inherit', env: process.env });
@@ -74,7 +87,7 @@ if (await backendHealthy()) {
     await wait(250);
   }
   if (!ready) {
-    console.error(`Express API did not become ready with the Customer Purchase Orders route at ${healthUrl}.`);
+    console.error(`Express API did not become ready with all required router capabilities at ${healthUrl}.`);
     stop(1);
   }
 }

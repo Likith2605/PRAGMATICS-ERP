@@ -128,11 +128,6 @@ export const bomNumber = async (client) => {
   throw bad('Unable to allocate a unique BOM number.');
 };
 
-export const legacyRows = async (pool, storageKey) => {
-  const result = await pool.query('SELECT data FROM erp_state WHERE storage_key=$1', [storageKey]);
-  return Array.isArray(result.rows[0]?.data) ? result.rows[0].data : [];
-};
-
 export const auditRows = async (client, table, idColumn, id, limit = 200) => {
   const result = await client.query(
     `SELECT id,action,actor_id,actor_email,actor_role,reason,before_values,after_values,created_at

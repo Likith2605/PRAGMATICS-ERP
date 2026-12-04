@@ -57,5 +57,3 @@ export const restoreBom = async (number, reason) => {
   return result;
 };
 export const getBomAudit = async (number) => (await request(`/${encodeURIComponent(number)}/audit`)).entries || [];
-export const bomMigrationPreview = async () => request('/migration-preview');
-export const importBomMissing = (records) => mutation('/migration-preview/import-missing', 'POST', { records });

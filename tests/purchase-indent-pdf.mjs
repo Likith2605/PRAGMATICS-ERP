@@ -63,7 +63,7 @@ try {
     return result.result.value;
   };
   await evaluate(`
-    localStorage.setItem('erp_auth', JSON.stringify({ isLoggedIn:true, username:'PDF Test Admin', roleKey:'admin', role:'Administrator' }));
+    localStorage.setItem('erp_auth', JSON.stringify({ isLoggedIn:true, token:'pdf-test-token', username:'PDF Test Admin', roleKey:'admin', role:'Administrator' }));
     localStorage.setItem('companySettings', JSON.stringify({ companyName:'PDF TEST COMPANY', address:'', phone:'', email:'', website:'', gstin:'' }));
     localStorage.setItem('purchaseIndents', JSON.stringify([{
       indentNumber:'IND-PDF-TEST', indentDate:'2026-11-11', requirementNumber:'PR-2026-88', soNumber:'SO-PDF-9',
@@ -79,10 +79,31 @@ try {
       remarks:'QC note from source record', items:[{materialName:'Test Material 0',unit:'Nos',receivedQty:2,acceptedQty:2,rejectedQty:0,result:'Pass'}]
     }]));
   `);
+  await send('Page.addScriptToEvaluateOnNewDocument', { source: `
+    (() => {
+      const nativeFetch = window.fetch.bind(window);
+      window.fetch = (input, init) => {
+        const url = String(typeof input === 'string' ? input : input?.url || '');
+        if (/\\/api\\/procurement\\/purchaseIndent(?:\\?|$)/.test(url)) {
+          const records = JSON.parse(localStorage.getItem('purchaseIndents') || '[]');
+          return Promise.resolve(new Response(JSON.stringify({ records }), { headers: { 'Content-Type': 'application/json' } }));
+        }
+        if (/\\/api\\/auth\\/me(?:\\?|$)/.test(url)) {
+          const user = JSON.parse(localStorage.getItem('erp_auth') || '{}');
+          return Promise.resolve(new Response(JSON.stringify({ user, resetEpoch: null }), { headers: { 'Content-Type': 'application/json' } }));
+        }
+        if (/\\/api\\//.test(url)) {
+          return Promise.resolve(new Response(JSON.stringify({ records: [] }), { headers: { 'Content-Type': 'application/json' } }));
+        }
+        return nativeFetch(input, init);
+      };
+    })();
+  ` });
   await send('Page.navigate', { url: `http://127.0.0.1:${PORT}/purchase-indents?indent=IND-PDF-TEST` });
   await sleep(1800);
   const body = await evaluate('document.body.innerText');
   check(body.includes('IND-PDF-TEST'), 'detail page opens the seeded indent');
+  check(!['Origin:', 'Origin / SO', 'Linked PO:', 'Delivery Date (SO):'].some((label) => body.includes(label)), 'Indent Details omits Origin, Linked PO and Delivery Date (SO)');
   check(body.includes('View PDF') && body.includes('Download PDF') && body.includes('Print'), 'View, Download PDF and Print actions render on detail page');
   const edited = await evaluate(`(() => {
     const group=[...document.querySelectorAll('.field-group')].find(g=>g.querySelector('label')?.textContent.trim()==='Reason');
@@ -121,7 +142,7 @@ try {
     check(firstPageOps.fnArray.some((op) => op === OPS.paintImageXObject || op === OPS.paintImageXObjectRepeat), 'company logo image is placed in the PDF header');
     check(extracted.includes('MAT-0') && extracted.includes('Test Material 0') && extracted.includes('Production Requirement Shortage'), 'material details, UOM/source table data are present');
     check(extracted.includes('Test Preparer') && extracted.includes('Test Approver'), 'recorded preparer and approver are printed');
-    check(extracted.includes('Source Workflow') && extracted.includes('Store Review') && extracted.includes('PR-2026-88'), 'workflow source text is wrapped and legible in the PDF');
+    check(extracted.includes('PR-2026-88') && !extracted.includes('Source Workflow') && !extracted.includes('Linked Purchase Order') && !extracted.includes('Delivery Date'), 'PDF omits the removed Origin, Linked PO and Delivery Date (SO) details');
     check(extracted.includes('QC-PDF-1') && extracted.includes('Test Inspector') && extracted.includes('QC note from source record'), 'linked QC details and line information are printed');
     check(!extracted.includes('Customer Details') && !/undefined|null/.test(extracted), 'missing customer data is not fabricated');
   }

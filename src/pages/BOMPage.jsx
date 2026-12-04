@@ -1,6 +1,6 @@
 ﻿import React, { useState, useMemo, useEffect } from 'react';
-import { getInventoryItems } from '../utils/storeService.js';
 import { listBoms, getBom, createBom, updateBom, deleteBom } from '../services/bomApi.js';
+import { listProductionInventoryItems } from '../services/productionApi.js';
 import { getAllProjectsSummary } from '../utils/projectTracker.js';
 import { getFinancialYearInfo } from '../utils/financialYear.js';
 import { hasPermission } from '../utils/permissions.js';
@@ -8,7 +8,8 @@ import { isAdmin } from '../utils/auth.js';
 import { getDrawing } from '../utils/drawingStorage.js';
 import { viewDrawingFile } from '../utils/fileViewer.js';
 import AddableSelect from '../components/AddableSelect.jsx';
-import { addCustomUnit, DEFAULT_UNITS, getCustomUnits } from '../utils/addableMasters.js';
+import MaterialNameSelector from '../components/MaterialNameSelector.jsx';
+import { DEFAULT_UNITS } from '../utils/addableMasters.js';
 
 /** Opens the authoritative PostgreSQL drawing for a project + drawing number. */
 const openDrawingPDF = async (projectId, drawingNumber) => {
@@ -215,7 +216,7 @@ const BOMPage = () => {
 };
 
 const BOMForm = ({ bom, onSave, onCancel }) => {
-  const inventory = getInventoryItems();
+  const [inventoryRecords, setInventoryRecords] = useState([]);
   const allProjects = useMemo(() => {
     const fy = getFinancialYearInfo();
     const fyPrefix = `PE-${fy.fyCompact}-`;
@@ -234,7 +235,14 @@ const BOMForm = ({ bom, onSave, onCancel }) => {
   );
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [customUnits, setCustomUnits] = useState(getCustomUnits);
+
+  useEffect(() => {
+    let active = true;
+    listProductionInventoryItems()
+      .then((rows) => { if (active) setInventoryRecords(rows); })
+      .catch((err) => { if (active) setError(`Inventory items could not be loaded from PostgreSQL: ${err.message}`); });
+    return () => { active = false; };
+  }, []);
 
   const selectedProject = useMemo(() => {
     if (!projectId) return null;
@@ -261,22 +269,20 @@ const BOMForm = ({ bom, onSave, onCancel }) => {
     setLines((prev) => prev.map((ln, i) => (i === idx ? { ...ln, [field]: val } : ln)));
   };
 
-  const handleMaterialSelect = (idx, itemCode) => {
-    const item = inventory.find((i) => i.itemCode === itemCode);
+  const handleMaterialSelect = (idx, item) => {
     setLines((prev) => prev.map((ln, i) => {
       if (i !== idx) return ln;
-      return { ...ln, materialId: itemCode, materialName: item?.itemName || '', unit: item?.unit || '' };
+      return {
+        ...ln,
+        materialId: String(item.id || item.itemCode || ''),
+        materialName: item.itemName || '',
+        unit: item.unit || ''
+      };
     }));
   };
 
   const handleUnitChange = (idx, val) => {
     updateLine(idx, 'unit', val);
-  };
-
-  const handleCreateUnit = ({ name, symbol }) => {
-    const created = addCustomUnit({ name, symbol });
-    setCustomUnits(getCustomUnits());
-    return created;
   };
 
   const handleSave = async (e) => {
@@ -400,18 +406,19 @@ const BOMForm = ({ bom, onSave, onCancel }) => {
                 <tr key={idx}>
                   <td style={{ textAlign: 'center', color: '#94a3b8', fontWeight: 600 }}>{idx + 1}</td>
                   <td>
-                    <select className="action-select" value={ln.materialId} onChange={(e) => handleMaterialSelect(idx, e.target.value)} style={{ width: '100%' }}>
-                      <option value="">— Select from Inventory —</option>
-                      {inventory.map((i) => (
-                        <option key={i.itemCode} value={i.itemCode}>{i.itemName}</option>
-                      ))}
-                    </select>
+                    <MaterialNameSelector
+                      value={ln.materialName}
+                      items={inventoryRecords}
+                      onSelect={(item) => handleMaterialSelect(idx, item)}
+                      placeholder="Select from Inventory..."
+                      showAvailability={false}
+                    />
                   </td>
                   <td>
                     <input type="number" min="0" step="any" className="action-select form-input" value={ln.requiredQty} onChange={(e) => updateLine(idx, 'requiredQty', e.target.value)} />
                   </td>
                   <td>
-                    <AddableSelect value={ln.unit} onChange={(event) => handleUnitChange(idx, event.target.value)} options={[{ value: '', label: 'Unit' }, ...DEFAULT_UNITS, ...customUnits]} onCreate={handleCreateUnit} masterType="unit" title="Add Unit of Measurement" addLabel="+ Add New Unit" selectStyle={{ width: '100%' }} />
+                    <AddableSelect value={ln.unit} onChange={(event) => handleUnitChange(idx, event.target.value)} options={[{ value: '', label: 'Unit' }, ...DEFAULT_UNITS]} masterType="unit" title="Add Unit of Measurement" addLabel="+ Add New Unit" selectStyle={{ width: '100%' }} />
                   </td>
                   <td>
                     <input type="text" className="action-select form-input" value={ln.grade} onChange={(e) => updateLine(idx, 'grade', e.target.value)} placeholder="e.g. EN8" />

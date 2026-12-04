@@ -6,7 +6,8 @@ import QuotationForm from '../components/QuotationForm.jsx';
 import { NEUTRAL_LOGO_DATA_URI as defaultLogoUrl } from '../utils/companyBranding.js';
 import { useCompanyBranding } from '../utils/companyBranding.js';
 import { isAdmin } from '../utils/auth.js';
-import { deleteQuotation, getQuotationMigrationPreview, importMissingQuotations, listQuotations } from '../services/quotationApi.js';
+import { deleteQuotation, listQuotations } from '../services/quotationApi.js';
+import { getQuotationCustomerDetailsFromEnquiry } from '../utils/customerDetails.js';
 
 const QuotationPage = () => {
   const { logoUrl, companyName: brandName, company: brandCompany } = useCompanyBranding(defaultLogoUrl);
@@ -18,9 +19,6 @@ const QuotationPage = () => {
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
-  const [migrationPreview, setMigrationPreview] = useState(null);
-  const [selectedMigration, setSelectedMigration] = useState(new Set());
-  const [migrationBusy, setMigrationBusy] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -58,13 +56,10 @@ const QuotationPage = () => {
       setCreating(true);
       const prj = location.state.projectDetails || {};
       setEditingQuotation({
+        fromProjectRequest: true,
+        enquiryDetails: prj,
         customerDetails: {
-          customerName: prj.customerName || '',
-          companyName: prj.companyName || '',
-          address: prj.address || '',
-          email: prj.email || '',
-          phone: prj.phone || '',
-          gstin: prj.gstin || ''
+          ...getQuotationCustomerDetailsFromEnquiry(prj)
         },
         quotationDetails: {
           projectId: prj.projectId || '',
@@ -149,34 +144,6 @@ const QuotationPage = () => {
     }
   };
 
-  const previewLegacyQuotations = async () => {
-    setMigrationBusy(true);
-    try {
-      const preview = await getQuotationMigrationPreview();
-      setMigrationPreview(preview);
-      setSelectedMigration(new Set());
-      setLoadError('');
-    } catch (error) {
-      setLoadError(`Could not preview legacy quotation records: ${error.message}`);
-    } finally { setMigrationBusy(false); }
-  };
-
-  const confirmLegacyImport = async () => {
-    const selected = migrationPreview?.eligible?.filter((record) => selectedMigration.has(record.quotationNumber)) || [];
-    if (!selected.length || !window.confirm(`Import ${selected.length} reviewed quotation(s) into PostgreSQL? Existing, conflicting, and deleted records will not be overwritten.`)) return;
-    setMigrationBusy(true);
-    try {
-      const result = await importMissingQuotations(selected.map((record) => record.payload));
-      const preview = await getQuotationMigrationPreview();
-      setMigrationPreview(preview);
-      setSelectedMigration(new Set());
-      setHistory(await listQuotations());
-      setLoadError(`Imported ${result.imported.length} quotation(s); ${result.conflicts.length} were skipped because they already exist or are protected.`);
-    } catch (error) {
-      setLoadError(`Legacy quotation import was not confirmed: ${error.message}`);
-    } finally { setMigrationBusy(false); }
-  };
-
   return (
     <div className="page-section">
       <div className="page-header">
@@ -200,7 +167,6 @@ const QuotationPage = () => {
                   Clear History
                 </button>
               )}
-              {isAdmin() && <button className="button-secondary" onClick={previewLegacyQuotations} disabled={migrationBusy}>Review Legacy Data</button>}
               <button className="button-primary" onClick={handleCreateNew}>
                 Create Quotation
               </button>
@@ -211,27 +177,6 @@ const QuotationPage = () => {
 
       <div className="content-block">
         {loadError && <div role="alert" className="error-message">{loadError}</div>}
-        {migrationPreview && isAdmin() && (
-          <section className="content-block" aria-label="Legacy quotation migration preview">
-            <h2>Legacy Quotation Migration Preview</h2>
-            <p>New eligible: {migrationPreview.counts.eligible}; already existing: {migrationPreview.counts.existing}; conflicting: {migrationPreview.counts.conflicts}; previously deleted and blocked: {migrationPreview.counts.deleted}.</p>
-            {migrationPreview.eligible.map((record) => (
-              <label key={record.quotationNumber} style={{ display: 'block', padding: '4px 0' }}>
-                <input type="checkbox" checked={selectedMigration.has(record.quotationNumber)} onChange={(event) => setSelectedMigration((current) => {
-                  const next = new Set(current);
-                  if (event.target.checked) next.add(record.quotationNumber); else next.delete(record.quotationNumber);
-                  return next;
-                })} />{' '}
-                {record.quotationNumber} · {record.payload?.customerDetails?.companyName || record.payload?.customerDetails?.customerName || 'Customer not named'}
-              </label>
-            ))}
-            {[...migrationPreview.conflicts, ...migrationPreview.deleted].map((record, index) => <p key={`${record.quotationNumber}-${index}`}>{record.quotationNumber}: {record.reason || 'Import blocked.'}</p>)}
-            <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-              <button className="button-primary" disabled={migrationBusy || selectedMigration.size === 0} onClick={confirmLegacyImport}>Import Selected</button>
-              <button className="button-secondary" onClick={() => setMigrationPreview(null)}>Close Preview</button>
-            </div>
-          </section>
-        )}
         {creating ? (
           <QuotationForm initialData={editingQuotation} onCancel={handleBackToHistory} />
         ) : (

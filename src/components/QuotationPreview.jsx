@@ -172,6 +172,7 @@ const QuotationPreview = ({
                                 {subParts.map((sp, spIndex) => (
                                   <div key={spIndex} className="doc-sub-part-line">
                                     {spIndex + 1}. {String(sp.description).trim()}{' '}
+                                    {sp.inventoryItemCode ? <span>({sp.inventoryItemCode}) </span> : null}
                                     <span className="doc-sub-part-qty">Qty: {sp.quantity || 1}</span>
                                   </div>
                                 ))}

@@ -3,32 +3,62 @@ import { enrichCustomerDetails } from './customerMaster.js';
 import { getCachedJobCards } from '../services/productionAuthorityCache.js';
 import { listSalesOrders } from '../services/salesOrderApi.js';
 import { listCustomerInvoices } from '../services/customerInvoiceApi.js';
+import { listEnquiries } from '../services/enquiryApi.js';
+import { listQuotations } from '../services/quotationApi.js';
+import { getCustomerPurchaseOrders } from '../services/customerPurchaseOrderApi.js';
+import { listDeliveryChallans } from '../services/deliveryChallanApi.js';
+import { getStateFromGstin } from '../constants/gstStateCodes.js';
 
+/*
+ * Project lifecycle reads are PostgreSQL-authoritative. The arrays below are
+ * hydrated once per authenticated session from the dedicated domain APIs; no
+ * LocalStorage fallback is used when hydration has not happened or has failed.
+ * The synchronous read functions keep their original return shapes so existing
+ * pages and PDF generators do not need to become async.
+ */
 let authoritySalesOrders = [];
 let authorityCustomerInvoices = [];
+let authorityEnquiries = [];
+let authorityQuotations = [];
+let authorityCustomerPOs = [];
+let authorityDeliveryChallans = [];
+
+export const setProjectAuthorityData = (data = {}) => {
+  authoritySalesOrders = Array.isArray(data.salesOrders) ? data.salesOrders : [];
+  authorityCustomerInvoices = Array.isArray(data.customerInvoices) ? data.customerInvoices : [];
+  authorityEnquiries = Array.isArray(data.enquiries) ? data.enquiries : [];
+  authorityQuotations = Array.isArray(data.quotations) ? data.quotations : [];
+  authorityCustomerPOs = Array.isArray(data.customerPOs) ? data.customerPOs : [];
+  authorityDeliveryChallans = Array.isArray(data.deliveryChallans) ? data.deliveryChallans : [];
+  return {
+    salesOrders: authoritySalesOrders,
+    customerInvoices: authorityCustomerInvoices,
+    enquiries: authorityEnquiries,
+    quotations: authorityQuotations,
+    customerPOs: authorityCustomerPOs,
+    deliveryChallans: authorityDeliveryChallans
+  };
+};
 
 export const hydrateProjectAuthorityData = async () => {
-  const [salesOrders, invoices] = await Promise.all([listSalesOrders(), listCustomerInvoices()]);
-  authoritySalesOrders = Array.isArray(salesOrders) ? salesOrders : [];
-  authorityCustomerInvoices = Array.isArray(invoices) ? invoices : [];
-  return { salesOrders: authoritySalesOrders, customerInvoices: authorityCustomerInvoices };
+  const [salesOrders, invoices, enquiries, quotations, customerPOs, deliveryChallans] = await Promise.all([
+    listSalesOrders(),
+    listCustomerInvoices(),
+    listEnquiries(),
+    listQuotations(),
+    getCustomerPurchaseOrders(),
+    listDeliveryChallans()
+  ]);
+  return setProjectAuthorityData({ salesOrders, customerInvoices: invoices, enquiries, quotations, customerPOs, deliveryChallans });
 };
+
+export const getAuthorityProjectRequests = () => authorityEnquiries;
 
 /**
  * Centralized Project Lifecycle Tracker for the ERP.
  * Links all modules (Enquiry -> Quotation -> Customer PO -> Sales Order -> Job Card -> Delivery Challan -> Invoice)
  * by the unique Project ID.
  */
-
-export const getStoredList = (key) => {
-  try {
-    const data = localStorage.getItem(key);
-    return data ? JSON.parse(data) : [];
-  } catch (err) {
-    console.error(`Error reading ${key} from storage:`, err);
-    return [];
-  }
-};
 
 const normalizeReference = (value) => String(value || '').trim().toUpperCase();
 const recordProjectId = (record, kind) => kind === 'jobCard'
@@ -129,7 +159,7 @@ export const getProjectNameForId = (projectId) => {
   const cleanId = projectId.trim().toUpperCase();
   if (!cleanId) return '';
 
-  const projectRequests = getStoredList('projectRequests');
+  const projectRequests = authorityEnquiries;
   const salesOrders = authoritySalesOrders;
 
   const pr = projectRequests.find((p) => p.projectId?.trim().toUpperCase() === cleanId);
@@ -152,12 +182,12 @@ export const getProjectNameForId = (projectId) => {
  * Returns a list of all distinct Project IDs with their customer and order status
  */
 export const getAllProjectsSummary = () => {
-  const projectRequests = getStoredList('projectRequests');
-  const quotations = getStoredList('quotationHistory');
-  const customerPOs = getStoredList('customerPOHistory');
+  const projectRequests = authorityEnquiries;
+  const quotations = authorityQuotations;
+  const customerPOs = authorityCustomerPOs;
   const salesOrders = authoritySalesOrders;
   const jobCards = getCachedJobCards();
-  const challans = getStoredList('deliveryChallanHistory');
+  const challans = authorityDeliveryChallans;
   const invoices = authorityCustomerInvoices;
 
   const projectMap = new Map();
@@ -187,6 +217,7 @@ export const getAllProjectsSummary = () => {
       items: pr.items || [],
       quotationRef: '',
       customerPoNumber: '',
+      customerPoDate: '',
       soNumber: '',
       jobCardNumber: '',
       dcNumber: '',
@@ -218,6 +249,7 @@ export const getAllProjectsSummary = () => {
     if (pid && projectMap.has(pid)) {
       const rec = projectMap.get(pid);
       rec.customerPoNumber = cpo.reference || cpo.payload?.poDetails?.customerPoNumber || '';
+      rec.customerPoDate = cpo.payload?.poDetails?.customerPoDate || cpo.date || '';
       rec.status = 'Customer PO Received';
     }
   });
@@ -320,12 +352,12 @@ export const getFullProjectData = (projectId, sourceDocument = null) => {
   if (!projectId) return null;
   const cleanId = projectId.trim().toUpperCase();
 
-  const projectRequests = getStoredList('projectRequests');
-  const quotations = getStoredList('quotationHistory');
-  const customerPOs = getStoredList('customerPOHistory');
+  const projectRequests = authorityEnquiries;
+  const quotations = authorityQuotations;
+  const customerPOs = authorityCustomerPOs;
   const salesOrders = authoritySalesOrders;
   const jobCards = getCachedJobCards();
-  const challans = getStoredList('deliveryChallanHistory');
+  const challans = authorityDeliveryChallans;
   const invoices = authorityCustomerInvoices;
 
   // Match origin
@@ -382,11 +414,18 @@ export const getFullProjectData = (projectId, sourceDocument = null) => {
     customerName: rawCustName,
     companyName: rawCompName,
     address: pr?.address || q?.payload?.customerDetails?.address || so?.payload?.customerDetails?.address,
-    contactNumber: pr?.phone || q?.payload?.customerDetails?.contactNumber || so?.payload?.customerDetails?.contactNumber,
+    contactNumber: pr?.phone || pr?.contactNumber ||
+      q?.payload?.customerDetails?.contactNumber || q?.payload?.customerDetails?.phone ||
+      so?.payload?.customerDetails?.contactNumber || so?.payload?.customerDetails?.phone,
     email: pr?.email || q?.payload?.customerDetails?.email || so?.payload?.customerDetails?.email,
-    gstNumber: pr?.gstin || q?.payload?.customerDetails?.gstNumber || so?.payload?.customerDetails?.gstNumber
+    gstNumber: pr?.gstin || pr?.gstNumber ||
+      q?.payload?.customerDetails?.gstNumber || q?.payload?.customerDetails?.gstin ||
+      so?.payload?.customerDetails?.gstNumber || so?.payload?.customerDetails?.gstin
   });
 
+  const projectState = pr?.state || q?.payload?.customerDetails?.state ||
+    cpo?.payload?.customerDetails?.state || so?.payload?.customerDetails?.state ||
+    dc?.payload?.customerDetails?.state || inv?.payload?.customerDetails?.state || '';
   const customerDetails = {
     customerName: enriched.customerName || rawCustName,
     companyName: enriched.companyName || rawCompName,
@@ -395,7 +434,7 @@ export const getFullProjectData = (projectId, sourceDocument = null) => {
     email: enriched.email || '',
     gstNumber: enriched.gstNumber || '',
     vendorCode: enriched.vendorCode || '',
-    state: q?.payload?.customerDetails?.state || 'Karnataka (29)'
+    state: projectState || getStateFromGstin(enriched.gstNumber || pr?.gstin || pr?.gstNumber)
   };
 
   return {
@@ -404,6 +443,7 @@ export const getFullProjectData = (projectId, sourceDocument = null) => {
     items,
     quotationRef: q?.reference || q?.payload?.quotationDetails?.quotationNumber || '',
     customerPoNumber: cpo?.reference || cpo?.payload?.poDetails?.customerPoNumber || leg?.poNumber || '',
+    customerPoDate: cpo?.payload?.poDetails?.customerPoDate || cpo?.date || '',
     soNumber: so?.reference || so?.payload?.soDetails?.soNumber || '',
     jobCardNumber: jobCard?.jobCardNumber || '',
     jobCard,

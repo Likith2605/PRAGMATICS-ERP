@@ -155,6 +155,16 @@ try {
 
   const denied = await api('/api/masters/customers', {}, false);
   check(denied.status === 401, 'Unauthenticated master reads are rejected');
+  check((await api('/api/masters/uoms')).status === 200, 'Administrator can read the UOM master');
+  const adminUomProbeId = `${prefix}-ADMIN-UNIT`;
+  const adminUomProbe = await api('/api/masters/uoms', {
+    method: 'POST',
+    body: JSON.stringify({
+      data: { id: adminUomProbeId, code: `${prefix}-ADMIN-CODE`, name: 'Admin Permission Probe', symbol: 'APP' },
+      createToken: `${prefix}-ADMIN-UOM-PROBE`
+    })
+  });
+  check(adminUomProbe.status === 201, 'Administrator can create a UOM master');
 
   // A real session whose role is not Administrator must not be able to preview
   // or import legacy master records, even though it is authenticated.
@@ -227,7 +237,10 @@ try {
   const uomId = `${prefix}-UNIT`;
   const uomPayload = { id: uomId, code: `UOM-${prefix}`, name: 'Test Unit', symbol: 'TU' };
   const uomCreated = await api('/api/masters/uoms', { method: 'POST', body: JSON.stringify({ data: uomPayload, createToken: `${prefix}-UOM-1` }) });
-  check(uomCreated.status === 201, 'UOM master create succeeds');
+  check(uomCreated.status === 201, 'Administrator can create a UOM master');
+  check((await api('/api/masters/materials')).status === 404, 'Retired Material Master API is unavailable');
+  const masterReferences = await api('/api/masters/references');
+  check(Array.isArray(masterReferences.body.uoms) && !Object.hasOwn(masterReferences.body, 'materials'), 'Shared UOM references remain available without exposing Material Master data');
   const duplicateUom = await api('/api/masters/uoms', {
     method: 'POST',
     body: JSON.stringify({ data: { id: `${prefix}-UNIT-DUP`, code: uomPayload.code, name: 'Duplicate Unit' }, createToken: `${prefix}-UOM-2` })
@@ -373,6 +386,53 @@ try {
     body: JSON.stringify({ version: 2, reason: 'isolated master API test', idempotencyToken: `${prefix}-VENDOR-DELETE` })
   });
   check(vendorDelete.status === 200, 'Vendor deletion uses the existing soft-delete API');
+
+  // Stage 4: a migrated (normalized) record must block vendor deletion even
+  // when no legacy erp_state copy exists.
+  const referencedVendor = {
+    ...vendorData,
+    id: `${vendorId}-REF`,
+    vendorCode: `${prefix}-REF-VC`,
+    name: `${prefix} Referenced Vendor`,
+    email: 'ref-vendor@example.com'
+  };
+  const referencedVendorCreate = await api('/api/masters/vendors', {
+    method: 'POST',
+    body: JSON.stringify({ data: referencedVendor, createToken: `${prefix}-VENDOR-REF` })
+  });
+  check(referencedVendorCreate.status === 201, 'Referenced vendor fixture was created');
+  await pool.query(
+    `INSERT INTO supplier_invoices (invoice_number, vendor_name, payload, create_token, created_by, updated_by)
+     VALUES ($1,$2,$3::jsonb,$4,$5,$5)`,
+    [`${prefix}-REF-INV`, referencedVendor.name, JSON.stringify({ vendorName: referencedVendor.name }), `${prefix}-REF-INV-TOKEN`, process.env.ERP_ADMIN_EMAIL]
+  );
+  const blockedVendorDelete = await api(`/api/masters/vendors/${referencedVendor.id}`, {
+    method: 'DELETE',
+    body: JSON.stringify({ version: 1, reason: 'reference check test', idempotencyToken: `${prefix}-VENDOR-REF-DEL` })
+  });
+  check(blockedVendorDelete.status === 409 && /PostgreSQL business records/.test(blockedVendorDelete.body.error || ''),
+    'Vendor deletion is blocked by a migrated supplier invoice');
+
+  // Stage 4: inventory categories now have a PostgreSQL master and their
+  // deletion is blocked by normalized inventory_items usage.
+  const categoryId = `${prefix}-CATEGORY`;
+  const categoryCreate = await api('/api/masters/inventoryCategories', {
+    method: 'POST',
+    body: JSON.stringify({ data: { id: categoryId, name: `${prefix} Category` }, createToken: `${prefix}-CATEGORY-CREATE` })
+  });
+  check(categoryCreate.status === 201, 'Inventory category create persists through the master API');
+  const categoryList = await api('/api/masters/inventoryCategories');
+  check(categoryList.body.records.some((record) => record.id === categoryId), 'Inventory category list is shared from PostgreSQL');
+  await pool.query(
+    'INSERT INTO inventory_items (item_code, material_name, category) VALUES ($1,$2,$3)',
+    [`${prefix}-CATEGORY-ITEM`, 'Stage 4 category reference', categoryCreate.body.record.name]
+  );
+  const blockedCategoryDelete = await api(`/api/masters/inventoryCategories/${categoryId}`, {
+    method: 'DELETE',
+    body: JSON.stringify({ version: 1, reason: 'reference check test', idempotencyToken: `${prefix}-CATEGORY-DEL` })
+  });
+  check(blockedCategoryDelete.status === 409 && /inventory item/i.test(blockedCategoryDelete.body.error || ''),
+    'Inventory category deletion is blocked by items using it');
 
   const legacyVendor = {
     id: `${prefix}-LEGACY-VENDOR`, vendorCode: `${prefix}-LVC`,
@@ -540,6 +600,9 @@ try {
     await pool.query('DELETE FROM vendors WHERE id LIKE $1', [`${prefix}-%`]);
     await pool.query('DELETE FROM machines WHERE machine_id LIKE $1', [`${prefix}-%`]);
     await pool.query('DELETE FROM uom_master WHERE id LIKE $1', [`${prefix}-%`]);
+    await pool.query('DELETE FROM inventory_items WHERE item_code LIKE $1', [`${prefix}-%`]);
+    await pool.query('DELETE FROM inventory_categories WHERE id LIKE $1', [`${prefix}-%`]);
+    await pool.query('DELETE FROM supplier_invoices WHERE invoice_number LIKE $1', [`${prefix}-%`]);
     await pool.query('DELETE FROM erp_audit_log WHERE record_id LIKE $1', [`${prefix}-%`]);
     await pool.query('DELETE FROM master_idempotency WHERE token LIKE $1', [`${prefix}-%`]);
     if (nonAdminHash) await pool.query('DELETE FROM erp_sessions WHERE token_hash=$1', [nonAdminHash]);

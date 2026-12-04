@@ -34,8 +34,3 @@ export const markAvailabilityProductionNotified = async (soNumber, version) => {
   });
   return body.record;
 };
-export const previewLegacyAvailabilityChecks = () => request('/availability-checks/migration-preview');
-export const importLegacyAvailabilityChecks = (soNumbers) => request('/availability-checks/migration-preview/import', {
-  method: 'POST',
-  body: JSON.stringify({ soNumbers })
-});

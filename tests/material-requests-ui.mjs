@@ -11,6 +11,7 @@ import { readFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { extname, join, normalize } from 'node:path';
 import { tmpdir } from 'node:os';
 import { LIVE_SERVER_ISOLATION_SCRIPT } from './helpers/liveServerIsolation.mjs';
+import { buildIsolatedApiMockScript } from './helpers/isolatedApiMock.mjs';
 
 const ROOT = new URL('..', import.meta.url).pathname.replace(/^\//, '').replace(/\/$/, '');
 const DIST = join(ROOT, 'dist');
@@ -50,6 +51,62 @@ const server = createServer((req, res) => {
   }
 });
 await new Promise((r) => server.listen(PORT, r));
+
+const initialStoreApiState = {
+  requests: [{
+    mrNumber: 'MR-000001', materialRequestId: 'MR-000001',
+    requestDate: '2026-09-12', requiredDate: '2026-09-20',
+    jobCardNumber: 'JC-2026-001', salesOrderRef: '', customer: 'ACME Controls',
+    partName: 'Bracket', drawingNumber: 'DWG-01', productionDepartment: 'Production',
+    requestedBy: 'Ravi', requestedByEmpId: 'E2', priority: 'Normal', remarks: 'Line build',
+    projectId: 'PRJ-001', projectName: 'Alpha Line', status: 'Approved', version: 1, recordVersion: 1,
+    items: [{
+      materialId: 'RAW-001', itemId: 'RAW-001', materialName: 'MS Plate 6mm', unit: 'Nos',
+      requiredQty: 10, termsRequiredQty: 0, sourceType: 'ADDITIONAL', reason: 'Line build',
+      createdBy: 'Ravi'
+    }],
+    history: []
+  }],
+  inventoryItems: [{
+    item_code: 'RAW-001', material_name: 'MS Plate 6mm', category: 'Raw Material',
+    unit: 'Nos', current_qty: 100, version: 1, payload: { itemCode: 'RAW-001', itemName: 'MS Plate 6mm' }
+  }]
+};
+
+const handleStoreApiRequest = ({ state, path, method, body }) => {
+  if (path === '/api/health' && method === 'GET') return { body: { ready: true } };
+  if (path === '/api/auth/me' && method === 'GET') {
+    return { body: { user: JSON.parse(localStorage.getItem('erp_auth') || '{}') } };
+  }
+  if (path === '/api/inventory/items' && method === 'GET') return { body: { records: state.inventoryItems } };
+  if (path === '/api/store/requests' && method === 'GET') {
+    return { body: { records: state.requests.filter((request) => !request.deletedAt) } };
+  }
+  const match = path.match(/^\/api\/store\/requests\/([^/]+)$/);
+  if (match) {
+    const mrNumber = decodeURIComponent(match[1]);
+    const index = state.requests.findIndex((request) => request.mrNumber === mrNumber && !request.deletedAt);
+    const current = state.requests[index];
+    if (!current) return { status: 404, body: { error: 'Material Request not found.' } };
+    if (method === 'PUT') {
+      if (Number(body?.version) !== Number(current.version)) return { status: 409, body: { error: 'Stale Material Request version.' } };
+      const record = { ...current, ...(body.data || {}), version: current.version + 1, recordVersion: current.version + 1 };
+      state.requests[index] = record;
+      return { body: { record } };
+    }
+    if (method === 'DELETE') {
+      if (Number(body?.version) !== Number(current.version)) return { status: 409, body: { error: 'Stale Material Request version.' } };
+      current.deletedAt = new Date().toISOString();
+      current.deleteReason = body?.reason || '';
+      current.version += 1;
+      current.recordVersion = current.version;
+      return { body: { record: current } };
+    }
+  }
+  return method === 'GET'
+    ? { body: { records: [], items: [], entries: [] } }
+    : undefined;
+};
 
 const profile = mkdtempSync(join(tmpdir(), 'mr-ui-'));
 const chrome = spawn(CHROME, [
@@ -109,30 +166,16 @@ try {
   await send('Page.addScriptToEvaluateOnNewDocument', {
     source: `
 ${LIVE_SERVER_ISOLATION_SCRIPT}
+${buildIsolatedApiMockScript(initialStoreApiState, handleStoreApiRequest)}
       (() => {
         const set = (k, v) => localStorage.setItem(k, JSON.stringify(v));
-        localStorage.setItem('erp_auth', JSON.stringify({
-          isLoggedIn: true, username: 'Suresh Store', email: 'store_manager@pragmatic.test',
-          roleKey: 'store_manager', department: 'Store Department'
+        if (!localStorage.getItem('erp_auth')) localStorage.setItem('erp_auth', JSON.stringify({
+          isLoggedIn: true, token: 'isolated-test-token', username: 'Suresh Store',
+          email: 'store_manager@pragmatic.test', roleKey: 'store_manager', department: 'Store Department'
         }));
         set('employees', [{ employeeId: 'E1', name: 'Suresh Store', department: 'Store Department', role: 'Store Manager', roleKey: 'store_manager' }]);
-        set('inventoryItems', [{ itemCode: 'RAW-001', itemName: 'MS Plate 6mm', unit: 'Nos', currentQty: 100 }]);
-        set('materialRequests', [{
-          mrNumber: 'MR-000001', materialRequestId: 'MR-000001',
-          requestDate: '2026-09-12', requiredDate: '2026-09-20',
-          jobCardNumber: 'JC-2026-001', jobCardId: 'JC-2026-001',
-          salesOrderRef: '', salesOrderId: '', customer: 'ACME Controls',
-          partName: 'Bracket', drawingNumber: 'DWG-01',
-          productionDepartment: 'Production', requestedBy: 'Ravi', requestedByEmpId: 'E2',
-          priority: 'Normal', remarks: 'Line build', projectId: 'PRJ-001', projectName: 'Alpha Line',
-          status: 'Approved',
-          items: [{
-            materialId: 'RAW-001', itemId: 'I1', materialName: 'MS Plate 6mm', unit: 'Nos',
-            requiredQty: 10, termsRequiredQty: 0, sourceType: 'ADDITIONAL', reason: 'Line build',
-            createdBy: 'Ravi'
-          }],
-          history: []
-        }]);
+        window.confirm = () => true;
+        window.prompt = () => 'UI test cleanup';
       })();
     `
   });
@@ -185,14 +228,17 @@ ${LIVE_SERVER_ISOLATION_SCRIPT}
   console.log('\n== 1. Request Queue shows View / Edit / Delete');
   await goto('/store/material-requests');
   let t = await text();
+  console.log('DEBUG initial UI', t.slice(0, 1300), await evaluate('JSON.stringify(window.__testPostgres.apiCalls)'));
   check(pageErrors.length === 0, 'no uncaught exception on load', pageErrors.join(' | '));
   check(t.includes('Request Queue'), 'the Request Queue tab renders');
   check(t.includes('MR-000001'), 'the seeded request is listed');
   const labels = await buttonLabels();
   check(labels.includes('|View'), 'a View button is rendered');
   check(labels.includes('|Edit'), 'an Edit button sits next to View');
-  check(labels.includes('|Delete'), 'a Delete button sits next to View');
+  check(!labels.includes('|Delete'), 'Store Manager cannot delete a Material Request');
   check(!labels.includes('|Process|'), 'the old Process label is gone');
+  const inventoryApiCalls = await evaluate(`window.__testPostgres.apiCalls.filter(call => call.path === '/api/inventory/items').length`);
+  check(inventoryApiCalls > 0, `the page retrieves the shared PostgreSQL Inventory list (${inventoryApiCalls} requests)`);
 
   /* ------------------------------ 2. edit ------------------------------ */
   console.log('\n== 2. Edit opens the inline form and saves');
@@ -208,18 +254,28 @@ ${LIVE_SERVER_ISOLATION_SCRIPT}
   check(pageErrors.length === 0, 'no uncaught exception saving', pageErrors.join(' | '));
   check(t.includes('Material Request MR-000001 updated'), 'a success flash message is shown');
   check(t.includes('Request Queue'), 'the queue is shown again after saving');
-  const storedQty = await evaluate(`JSON.parse(localStorage.getItem('materialRequests'))[0].items[0].requiredQty`);
-  check(storedQty === 15, `the edited quantity was persisted (${storedQty})`);
+  const storedQty = await evaluate(`window.__testPostgres.requests.find(request => request.mrNumber === 'MR-000001').items[0].requiredQty`);
+  check(storedQty === 15, `the edited quantity was persisted by the PostgreSQL API (${storedQty})`);
 
   /* ------------------------------ 3. delete ------------------------------ */
   console.log('\n== 3. Delete removes the request');
+  await evaluate(`localStorage.setItem('erp_auth', JSON.stringify({
+    isLoggedIn: true, token: 'isolated-test-token', username: 'Ravi Admin', email: 'admin@pragmatic.test',
+    roleKey: 'admin', department: 'Admin'
+  }))`);
+  await goto('/store/material-requests');
+  const adminLabels = await buttonLabels();
+  check(adminLabels.includes('|Delete'), 'Admin can delete a Material Request');
   await clickButton('Delete');
   await sleep(600);
   t = await text();
   check(pageErrors.length === 0, 'no uncaught exception deleting', pageErrors.join(' | '));
   check(t.includes('Material Request MR-000001 deleted'), 'a delete confirmation flash message is shown');
-  const remaining = await evaluate(`JSON.parse(localStorage.getItem('materialRequests')).length`);
-  check(remaining === 0, `the request was removed from storage (${remaining})`);
+  const deletionState = await evaluate(`({
+    active: window.__testPostgres.requests.filter(request => !request.deletedAt).length,
+    retained: Boolean(window.__testPostgres.requests.find(request => request.mrNumber === 'MR-000001')?.deletedAt)
+  })`);
+  check(deletionState.active === 0 && deletionState.retained, 'the API removes the request from the active list while retaining its history');
   const rows = await evaluate(`[...document.querySelectorAll('.history-table tbody tr')].map(r => r.innerText).join('|')`);
   check(!rows.includes('MR-000001'), 'the queue row is gone', rows);
 } catch (err) {

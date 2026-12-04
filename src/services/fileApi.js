@@ -2,9 +2,9 @@
  * File storage client for /api/files (PostgreSQL `file_blobs` table).
  *
  * Used by drawingStorage.js and workflowFiles.js so every attachment is
- * mirrored to the database while IndexedDB remains the fast local cache.
- * Server failures are surfaced so missing or unauthorized files cannot appear
- * as successful empty previews.
+ * stored in PostgreSQL and verified on read. There is no business-record
+ * fallback in this client. Server failures are surfaced so missing or
+ * unauthorized files cannot appear as successful empty previews.
  */
 
 const getApiBase = () => {
@@ -40,6 +40,12 @@ const base64ToBlob = (b64, mimeType) => {
     return new Blob([bytes], { type: mimeType || 'application/octet-stream' });
 };
 
+const decodeBase64Url = (value) => {
+    const base64 = String(value || '').replace(/-/g, '+').replace(/_/g, '/');
+    const binary = atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, '='));
+    return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+};
+
 const request = async(path, options = {}) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
@@ -50,7 +56,11 @@ const request = async(path, options = {}) => {
             headers: { 'Content-Type': 'application/json', ...authHeaders(), ...(options.headers || {}) }
         });
         const payload = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(payload.error || `File request failed (${response.status})`);
+        if (!response.ok) {
+            const error = new Error(payload.error || `File request failed (${response.status})`);
+            error.status = response.status;
+            throw error;
+        }
         return payload;
     } finally {
         clearTimeout(timer);
@@ -61,17 +71,16 @@ const request = async(path, options = {}) => {
  * Uploads a Blob/File to PostgreSQL. Returns the stored metadata.
  * Throws on failure — callers treat it as "server copy pending".
  */
-export const putFile = async(id, blob, { fileName, mimeType, scope, metadata, ifAbsent = false } = {}) => {
+export const putFile = async(id, blob, { fileName, mimeType, scope, metadata } = {}) => {
     const contentBase64 = await blobToBase64(blob);
     const payload = await request(`/files/${encodeURIComponent(id)}`, {
-        method: 'PUT',
+        method: 'POST',
     body: JSON.stringify({
             fileName: fileName || (blob && blob.name) || 'document',
             mimeType: mimeType || (blob && blob.type) || 'application/octet-stream',
             scope: scope || 'generic',
             metadata: metadata || {},
-        contentBase64,
-        ifAbsent
+        contentBase64
         })
     });
     return payload.file;
@@ -114,22 +123,35 @@ export const getFileContentWithMetadata = async(id) => {
         }
 
         const blob = await response.blob();
-        const encodedMetadata = response.headers.get('x-file-metadata') || '';
-        let metadata;
+        let metadata = {};
         try {
-            const base64 = encodedMetadata.replace(/-/g, '+').replace(/_/g, '/');
-            const bytes = Uint8Array.from(atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, '=')), (character) => character.charCodeAt(0));
-            metadata = JSON.parse(new TextDecoder().decode(bytes));
+            const metadataHeader = response.headers.get('x-file-metadata');
+            const parsedMetadata = JSON.parse(new TextDecoder().decode(decodeBase64Url(metadataHeader)));
+            if (!parsedMetadata || typeof parsedMetadata !== 'object' || Array.isArray(parsedMetadata)) {
+                throw new Error('File metadata must be an object.');
+            }
+            metadata = parsedMetadata;
         } catch {
-            throw new Error('File response metadata is invalid.');
+            console.warn('File metadata header is missing or invalid; using empty metadata.');
         }
-        return {
-            blob,
-            id: response.headers.get('x-file-id') || '',
-            metadata,
-            checksumSha256: response.headers.get('x-file-checksum-sha256') || null,
-            sizeBytes: Number(response.headers.get('x-file-size-bytes') || blob.size)
-        };
+
+        const fileId = response.headers.get('x-file-id') || '';
+        const fileName = new TextDecoder().decode(decodeBase64Url(response.headers.get('x-file-name')));
+        const mimeType = response.headers.get('x-file-mime-type') || '';
+        const checksumSha256 = response.headers.get('x-file-checksum-sha256')?.trim().toLowerCase() || '';
+        const sizeHeader = response.headers.get('x-file-size-bytes')?.trim();
+        const sizeBytes = sizeHeader ? Number(sizeHeader) : undefined;
+
+        if (!fileId || fileId !== String(id) || !fileName || !mimeType) {
+            throw new Error('File response identity headers are missing or inconsistent.');
+        }
+        if (checksumSha256 && !/^[a-f0-9]{64}$/i.test(checksumSha256)) {
+            throw new Error('File response checksum header is invalid.');
+        }
+        if (sizeHeader && (!Number.isSafeInteger(sizeBytes) || sizeBytes < 1 || sizeBytes !== blob.size)) {
+            throw new Error('File response size header is invalid.');
+        }
+        return { blob, id: fileId, fileName, mimeType, metadata, checksumSha256, sizeBytes };
     } finally {
         clearTimeout(timer);
     }

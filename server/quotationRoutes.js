@@ -88,67 +88,6 @@ router.get('/', async (_req, res) => {
   const result = await getPool().query('SELECT * FROM quotations WHERE deleted_at IS NULL ORDER BY quotation_date DESC, quotation_number DESC');
   res.json({ records: result.rows.map(makeHistory) });
 });
-// Read-only comparison; migration is never automatic and only Admin can see
-// legacy customer data in this preview.
-router.get('/migration-preview', requireAdmin, async (_req, res) => {
-  const pool = getPool();
-  const [legacy, current] = await Promise.all([
-    pool.query("SELECT data FROM erp_state WHERE storage_key='quotationHistory'"),
-    pool.query('SELECT quotation_number,payload,deleted_at FROM quotations')
-  ]);
-  const old = Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : [];
-  const byNumber = new Map(current.rows.map((row) => [row.quotation_number, row]));
-  const eligible = [];
-  const existing = [];
-  const conflicts = [];
-  const deleted = [];
-  const seen = new Set();
-  for (const entry of old) {
-    const payload = entry?.payload;
-    const number = String(payload?.quotationDetails?.quotationNumber || entry?.reference || '').trim();
-    if (!number || seen.has(number)) { if (number) conflicts.push({ quotationNumber: number, reason: 'Duplicate legacy ID' }); continue; }
-    seen.add(number);
-    const row = byNumber.get(number);
-    if (row?.deleted_at) deleted.push({ quotationNumber: number });
-    else if (row) {
-      const server = typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload;
-      (JSON.stringify(server) === JSON.stringify(payload) ? existing : conflicts).push({ quotationNumber: number });
-    } else {
-      try { validRecord(payload); eligible.push({ quotationNumber: number, payload }); }
-      catch (error) { conflicts.push({ quotationNumber: number, reason: error.message }); }
-    }
-  }
-  res.json({ eligible, existing, conflicts, deleted, counts: { eligible: eligible.length, existing: existing.length, conflicts: conflicts.length, deleted: deleted.length } });
-});
-
-router.post('/migration-preview/import-missing', requireAdmin, async (req, res) => {
-  const records = Array.isArray(req.body?.records) ? req.body.records : [];
-  if (!records.length || records.length > 1000) throw badRequest('Select between 1 and 1000 previewed quotations to import.');
-  const client = await getPool().connect();
-  try {
-    await client.query('BEGIN');
-    const imported = [];
-    const conflicts = [];
-    for (const payload of records) {
-      const number = validRecord(payload);
-      await client.query("SELECT pg_advisory_xact_lock(hashtext('quotation:' || $1))", [number]);
-      const current = await client.query('SELECT quotation_number,deleted_at FROM quotations WHERE quotation_number=$1 FOR UPDATE', [number]);
-      if (current.rowCount) { conflicts.push({ quotationNumber: number, reason: current.rows[0].deleted_at ? 'Deleted record is protected' : 'Record already exists' }); continue; }
-      const values = saveColumns(payload, req.user.email);
-      const saved = await client.query(
-        `INSERT INTO quotations (quotation_number,project_id,customer_name,company_name,quotation_date,currency,grand_total,balance_status,payload,created_by,updated_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$10) RETURNING *`,
-        [number, ...values.slice(0, 8), req.user.email]
-      );
-      await insertItems(client, number, payload.items);
-      await audit(client, req, { number, action: 'IMPORT', after: payload, reason: 'Admin-confirmed legacy quotation migration' });
-      imported.push(number);
-    }
-    await client.query('COMMIT');
-    res.json({ imported, conflicts });
-  } catch (error) { await client.query('ROLLBACK'); throw error; }
-  finally { client.release(); }
-});
 
 router.get('/:number', async (req, res) => {
   const result = await getPool().query('SELECT * FROM quotations WHERE quotation_number=$1 AND deleted_at IS NULL', [String(req.params.number || '')]);

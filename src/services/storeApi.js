@@ -8,6 +8,21 @@ const request = async (path, options = {}) => {
   return body;
 };
 const json = (method, body) => ({ method, body: JSON.stringify(body || {}) });
+const pendingIssueTokens = new Map();
+const issueSubmissionKey = (payload) => JSON.stringify({
+  mrNumber: payload.mrNumber || '',
+  receiver: {
+    name: payload.receiver?.name || '',
+    employeeId: payload.receiver?.employeeId || ''
+  },
+  issueQtyById: Object.entries(payload.issueQtyById || {})
+    .map(([itemCode, quantity]) => [itemCode, Number(quantity) || 0])
+    .filter(([, quantity]) => quantity > 0)
+    .sort(([left], [right]) => left.localeCompare(right))
+});
+const newIssueToken = () => globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function'
+  ? globalThis.crypto.randomUUID()
+  : `store-issue-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
 export const getMaterialRequests = async () => (await request('/store/requests')).records || [];
 export const createMaterialRequest = async (data) => (await request('/store/requests', json('POST', { data }))).record;
@@ -24,8 +39,14 @@ export const closeMaterialRequest = async (mrNumber, version, closedAt) => (awai
 export const getStoreIssues = async () => (await request('/store/issues')).records || [];
 export const getStoreIssue = async (issueNumber) => (await request(`/store/issues/${encodeURIComponent(issueNumber)}`)).record;
 export const issueMaterial = async (payload) => {
-  const result = await request('/store/issue', json('POST', payload));
+  const key = issueSubmissionKey(payload);
+  const createToken = payload.createToken || pendingIssueTokens.get(key) || newIssueToken();
+  if (!payload.createToken) {
+    pendingIssueTokens.set(key, createToken);
+  }
+  const result = await request('/store/issue', json('POST', { ...payload, createToken }));
   await listJobCards();
+  if (!payload.createToken) pendingIssueTokens.delete(key);
   return result.record;
 };
 export const acknowledgeStoreIssue = async (issueNumber, payload) => (await request(`/store/issues/${encodeURIComponent(issueNumber)}/acknowledge`, json('POST', payload))).record;

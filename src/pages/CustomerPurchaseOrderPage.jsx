@@ -7,16 +7,17 @@ import { useCompanyBranding, getCompanyProfile } from '../utils/companyBranding.
 import { calculateLineAmount, calculateGSTAmount, calculateTotals } from '../utils/calculations.js';
 import { amountInWords as wordsFor, convertToINR, CURRENCIES, getCurrency, isForeignCurrency, money, moneyPlain } from '../utils/currency.js';
 import { generateQuotationPDF } from '../services/pdfGenerator.js';
-import { getAllProjectsSummary, getFullProjectData } from '../utils/projectTracker.js';
 import WorkflowNavigator from '../components/WorkflowNavigator.jsx';
 import ProjectIdAutocomplete from '../components/ProjectIdAutocomplete.jsx';
 import { listQuotations } from '../services/quotationApi.js';
+import { isEligibleCustomerPOQuotation, resolveCustomerPOQuotation } from '../utils/customerPOQuotation.js';
 import ExcelImportDialog from '../components/ExcelImportDialog.jsx';
-import { importCustomerPurchaseOrders, getCustomerPurchaseOrders, getCustomerPurchaseOrder, createCustomerPurchaseOrder, updateCustomerPurchaseOrder, deleteCustomerPurchaseOrder, reserveNextCustomerPONumber } from '../services/customerPurchaseOrderApi.js';
+import { importCustomerPurchaseOrders, getCustomerPurchaseOrders, getCustomerPurchaseOrder, createCustomerPurchaseOrder, updateCustomerPurchaseOrder, deleteCustomerPurchaseOrder } from '../services/customerPurchaseOrderApi.js';
 import { isAdmin } from '../utils/auth.js';
 import { CUSTOMER_PO_EXCEL_COLUMNS, validateCustomerPOExcelRecord } from '../utils/customerPOExcelImport.js';
 import { Upload } from 'lucide-react';
 import { getFinancialYearInfo } from '../utils/financialYear.js';
+import { normalizeCustomerDetails } from '../utils/customerDetails.js';
 
 const emptyItem = {
   itemCode: '',
@@ -37,10 +38,14 @@ const CustomerPurchaseOrderPage = () => {
   const [mode, setMode] = useState('list'); // 'list' | 'create' | 'view'
   const [history, setHistory] = useState([]);
   const [quotationList, setQuotationList] = useState([]);
+  const [quotationLookupMessage, setQuotationLookupMessage] = useState(null);
   const [selectedPO, setSelectedPO] = useState(null);
   const [selectedPOVersion, setSelectedPOVersion] = useState(null);
   const [editingPOVersion, setEditingPOVersion] = useState(null);
+  const [formError, setFormError] = useState('');
   const createToken = useRef(globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`);
+  const quotationLookupSequence = useRef(0);
+  const appliedQuotationRef = useRef('');
   const [showExcelImport, setShowExcelImport] = useState(false);
 
   // Filter & Pagination States
@@ -102,15 +107,6 @@ const CustomerPurchaseOrderPage = () => {
 
   const [items, setItems] = useState([{ ...emptyItem }]);
 
-  useEffect(() => {
-    if (poDetails.customerPoNumber) return;
-    let active = true;
-    reserveNextCustomerPONumber()
-      .then((customerPoNumber) => { if (active) setPoDetails((current) => current.customerPoNumber ? current : { ...current, customerPoNumber }); })
-      .catch((error) => { if (active) setLoadError(`Could not reserve a Customer PO number from PostgreSQL: ${error.message}`); });
-    return () => { active = false; };
-  }, [poDetails.customerPoNumber]);
-
   // Customer PO records are stored centrally in PostgreSQL.
   useEffect(() => {
     let active = true;
@@ -124,12 +120,7 @@ const CustomerPurchaseOrderPage = () => {
     return () => { active = false; window.clearInterval(refreshTimer); };
   }, []);
 
-  const [projectSummaryList, setProjectSummaryList] = useState([]);
   const [projectAutoLinkMsg, setProjectAutoLinkMsg] = useState('');
-
-  useEffect(() => {
-    setProjectSummaryList(getAllProjectsSummary());
-  }, []);
 
   // Customer PO records from live ERP history
   const allRecords = useMemo(() => {
@@ -186,104 +177,193 @@ const CustomerPurchaseOrderPage = () => {
     setCurrentPage(1);
   }, [sourceTab, fyFilter, searchQuery]);
 
-  const handleProjectLookup = (pid, directData) => {
-    setPoDetails((prev) => ({ ...prev, projectId: pid }));
-    if (!pid || !pid.trim()) {
-      setProjectAutoLinkMsg('');
-      return;
+  const clearAppliedQuotationPricing = () => {
+    appliedQuotationRef.current = '';
+    setItems([{ ...emptyItem }]);
+    setPoDetails((prev) => ({
+      ...prev,
+      quotationRef: '',
+      discount: '',
+      currency: 'INR',
+      exchangeRate: '',
+      rateDate: '',
+      rateAtConversion: '',
+      taxMode: 'intra'
+    }));
+  };
+
+  const applyQuotationToPO = (quotation) => {
+    const payload = quotation?.payload || quotation;
+    const quotationDetails = payload?.quotationDetails || {};
+    const reference = quotation?.reference || quotationDetails.quotationNumber || '';
+    const quotationItems = Array.isArray(payload?.items) ? payload.items : [];
+    const hasCompletePricing = quotationItems.length > 0 && quotationItems.every((item) =>
+      item?.quantity !== '' && item?.quantity != null && Number.isFinite(Number(item.quantity)) &&
+      item?.unitPrice !== '' && item?.unitPrice != null && Number.isFinite(Number(item.unitPrice)) &&
+      item?.gst !== '' && item?.gst != null && Number.isFinite(Number(item.gst))
+    );
+
+    if (!isEligibleCustomerPOQuotation(quotation)) {
+      if (appliedQuotationRef.current) clearAppliedQuotationPricing();
+      else setPoDetails((prev) => ({ ...prev, quotationRef: '' }));
+      setQuotationLookupMessage({
+        type: 'error',
+        text: `Quotation ${reference || ''} is already converted or invoiced and cannot supply a new Customer PO.`
+      });
+      return false;
+    }
+    if (!reference || !hasCompletePricing) {
+      if (appliedQuotationRef.current) clearAppliedQuotationPricing();
+      else setPoDetails((prev) => ({ ...prev, quotationRef: '' }));
+      setQuotationLookupMessage({
+        type: 'error',
+        text: `Quotation ${reference || ''} does not contain complete priced line items. Customer PO pricing was not populated.`
+      });
+      return false;
     }
 
-    const data = directData || getFullProjectData(pid);
-    if (data && (data.customerDetails?.customerName || data.customerDetails?.companyName || (data.items && data.items.length > 0))) {
-      if (data.customerDetails) {
+    setPoDetails((prev) => ({
+      ...prev,
+      quotationRef: reference,
+      projectId: quotationDetails.projectId || prev.projectId,
+      placeOfSupply: quotationDetails.placeOfSupply || prev.placeOfSupply,
+      discount: quotationDetails.discount ?? '',
+      currency: quotationDetails.currency || 'INR',
+      exchangeRate: quotationDetails.exchangeRate ?? '',
+      rateDate: quotationDetails.rateDate || '',
+      rateAtConversion: quotationDetails.rateAtConversion ?? quotationDetails.exchangeRate ?? '',
+      taxMode: quotationDetails.taxMode || 'intra',
+      notes: quotationDetails.notes || '',
+      termsAndConditions: quotationDetails.termsAndConditions || payload.termsAndConditions || prev.termsAndConditions
+    }));
+    if (payload.customerDetails) setCustomerDetails(normalizeCustomerDetails(payload.customerDetails));
+    if (payload.companyDetails) setCompanyDetails(payload.companyDetails);
+    setItems(quotationItems.map((item) => ({
+      ...item,
+      itemName: item.itemName || item.itemDescription || item.description || '',
+      drawingNo: item.drawingNo || item.drawingNumber || '',
+      hsnSac: item.hsnSac || item.hsn || item.hsnCode || '',
+      unit: item.unit || ''
+    })));
+    appliedQuotationRef.current = reference;
+    setFormError('');
+    setProjectAutoLinkMsg('');
+    setQuotationLookupMessage({ type: 'success', text: `Pricing populated from Sales Quotation ${reference}.` });
+    return true;
+  };
+
+  const handleProjectLookup = async (pid, directData) => {
+    const projectId = String(pid || '').trim();
+    const requestId = ++quotationLookupSequence.current;
+    setPoDetails((prev) => ({ ...prev, projectId }));
+    setProjectAutoLinkMsg('');
+    setQuotationLookupMessage(null);
+
+    if (!projectId) return;
+
+    setQuotationLookupMessage({ type: 'status', text: 'Loading linked Sales Quotation pricing from PostgreSQL...' });
+    try {
+      const quotations = await listQuotations();
+      if (requestId !== quotationLookupSequence.current) return;
+      setQuotationList(quotations);
+      setLoadError('');
+      const resolution = resolveCustomerPOQuotation(quotations, projectId, poDetails.quotationRef);
+
+      if (resolution.status === 'selected') {
+        applyQuotationToPO(resolution.quotation);
+        return;
+      }
+
+      if (appliedQuotationRef.current) {
+        clearAppliedQuotationPricing();
+      }
+
+      if (resolution.status === 'ambiguous') {
+        setQuotationLookupMessage({
+          type: 'error',
+          text: `Multiple eligible Sales Quotations are linked to Project ID ${projectId}. Select the correct quotation in Link to Quotation.`
+        });
+        return;
+      }
+
+      if (directData?.customerDetails) {
         setCustomerDetails((prev) => ({
           ...prev,
-          customerName: data.customerDetails.customerName || prev.customerName,
-          companyName: data.customerDetails.companyName || prev.companyName,
-          address: data.customerDetails.address || prev.address,
-          contactNumber: data.customerDetails.contactNumber || prev.contactNumber,
-          email: data.customerDetails.email || prev.email,
-          gstNumber: data.customerDetails.gstNumber || prev.gstNumber
+          ...normalizeCustomerDetails(directData.customerDetails, prev)
         }));
       }
-
-      if (data.quotationRef && !poDetails.quotationRef) {
-        setPoDetails((prev) => ({ ...prev, quotationRef: data.quotationRef }));
-      }
-
-      if (data.customerPoNumber && !poDetails.customerPoNumber) {
-        setPoDetails((prev) => ({ ...prev, customerPoNumber: data.customerPoNumber }));
-      }
-
-      if (data.items && data.items.length > 0) {
-        const isBlank = items.length === 1 && !items[0].itemName.trim();
-        if (isBlank) {
-          setItems(data.items);
-        }
-      }
-
-      setProjectAutoLinkMsg(`✓ Auto-linked to Project: ${pid} (${data.customerDetails?.companyName || data.customerDetails?.customerName || 'Matched'})`);
-    } else {
-      setProjectAutoLinkMsg('');
+      setQuotationLookupMessage({
+        type: 'error',
+        text: `No eligible Sales Quotation found for Project ID ${projectId}. Customer PO pricing was not populated.`
+      });
+    } catch (error) {
+      if (requestId !== quotationLookupSequence.current) return;
+      setQuotationLookupMessage({
+        type: 'error',
+        text: `Could not load Sales Quotation pricing from PostgreSQL: ${error.message}`
+      });
     }
+  };
+
+  const handleProjectIdChange = (projectId) => {
+    const nextProjectId = String(projectId || '').trim();
+    if (String(poDetails.projectId || '').trim().toLowerCase() !== nextProjectId.toLowerCase()) {
+      quotationLookupSequence.current += 1;
+      setProjectAutoLinkMsg('');
+      setQuotationLookupMessage(null);
+      if (appliedQuotationRef.current) {
+        clearAppliedQuotationPricing();
+        setPoDetails((prev) => ({ ...prev, projectId: nextProjectId }));
+        return;
+      }
+      if (poDetails.quotationRef) {
+        setPoDetails((prev) => ({ ...prev, projectId: nextProjectId, quotationRef: '' }));
+        return;
+      }
+    }
+    setPoDetails((prev) => ({ ...prev, projectId: nextProjectId }));
+  };
+
+  const handleSelectQuotation = (quotationRef) => {
+    const normalizedReference = String(quotationRef || '').trim().toLowerCase();
+    if (!normalizedReference) return;
+    const match = quotationList.find((quotation) =>
+      String(quotation.reference || quotation.payload?.quotationDetails?.quotationNumber).trim().toLowerCase() === normalizedReference
+    );
+    if (!match) return;
+    applyQuotationToPO(match);
   };
 
   // Handle incoming data if navigated with state
   useEffect(() => {
     if (location.state?.fromQuotation && location.state?.quotation) {
       const q = location.state.quotation;
+      setFormError('');
       setPoDetails({
         customerPoNumber: '',
         customerPoDate: new Date().toISOString().slice(0, 10),
         deliveryDueDate: new Date(Date.now() + 20 * 86400000).toISOString().slice(0, 10),
-        quotationRef: q.quotationDetails?.quotationNumber || '',
-        projectId: q.quotationDetails?.projectId || '',
-        placeOfSupply: q.quotationDetails?.placeOfSupply || '',
+        quotationRef: '',
+        projectId: '',
+        placeOfSupply: '',
         poStatus: 'Received',
-        discount: q.quotationDetails?.discount || '',
-        currency: q.quotationDetails?.currency || 'INR',
-        exchangeRate: q.quotationDetails?.exchangeRate ?? '',
-        rateDate: q.quotationDetails?.rateDate || '',
-        rateAtConversion: q.quotationDetails?.exchangeRate ?? '',
-        taxMode: q.quotationDetails?.taxMode || 'intra',
-        notes: q.quotationDetails?.notes || '',
-        termsAndConditions: q.quotationDetails?.termsAndConditions || q.termsAndConditions || ''
+        discount: '',
+        currency: 'INR',
+        exchangeRate: '',
+        rateDate: '',
+        rateAtConversion: '',
+        taxMode: 'intra',
+        notes: '',
+        termsAndConditions: ''
       });
-
-      if (q.customerDetails) setCustomerDetails(q.customerDetails);
-      if (q.companyDetails) setCompanyDetails(q.companyDetails);
-      if (q.items && q.items.length > 0) setItems(q.items);
-
+      setItems([{ ...emptyItem }]);
+      setQuotationLookupMessage(null);
+      applyQuotationToPO(q);
       setMode('create');
     } else if (location.state?.viewPO) {
       handleViewPO(location.state.viewPO);
     }
   }, [location.state]);
-
-  const handleSelectQuotation = (quotationRef) => {
-    if (!quotationRef) return;
-    const match = quotationList.find((q) => q.reference === quotationRef);
-    if (match && match.payload) {
-      const p = match.payload;
-      setPoDetails((prev) => ({
-        ...prev,
-        quotationRef: p.quotationDetails?.quotationNumber || quotationRef,
-        projectId: p.quotationDetails?.projectId || prev.projectId,
-        placeOfSupply: p.quotationDetails?.placeOfSupply || prev.placeOfSupply,
-        discount: p.quotationDetails?.discount || '',
-        currency: p.quotationDetails?.currency || prev.currency || 'INR',
-        exchangeRate: p.quotationDetails?.exchangeRate ?? prev.exchangeRate ?? '',
-        rateDate: p.quotationDetails?.rateDate || '',
-        rateAtConversion: p.quotationDetails?.rateAtConversion ?? p.quotationDetails?.exchangeRate ?? '',
-        taxMode: p.quotationDetails?.taxMode || prev.taxMode || 'intra',
-        notes: p.quotationDetails?.notes || '',
-        termsAndConditions: p.quotationDetails?.termsAndConditions || prev.termsAndConditions
-      }));
-
-      if (p.customerDetails) setCustomerDetails(p.customerDetails);
-      if (p.items && p.items.length > 0) setItems(p.items);
-    }
-  };
 
   const computedItems = useMemo(() => {
     return items.map((item) => {
@@ -331,10 +411,12 @@ const CustomerPurchaseOrderPage = () => {
 
   const handleSavePO = async (e) => {
     e.preventDefault();
-    if (!poDetails.customerPoNumber.trim()) {
-      alert('Please enter Customer PO Number.');
+    const customerPoNumber = String(poDetails.customerPoNumber || '').trim();
+    if (!customerPoNumber) {
+      setFormError("Please enter the customer's PO number.");
       return;
     }
+    setFormError('');
     if (!customerDetails.customerName.trim()) {
       alert('Please enter Customer Name.');
       return;
@@ -344,8 +426,9 @@ const CustomerPurchaseOrderPage = () => {
       return;
     }
 
+    const savedPoDetails = { ...poDetails, customerPoNumber };
     const payload = {
-      poDetails,
+      poDetails: savedPoDetails,
       customerDetails,
       companyDetails,
       items: computedItems,
@@ -358,13 +441,13 @@ const CustomerPurchaseOrderPage = () => {
     try {
       const record = {
         date: poDetails.customerPoDate,
-        reference: poDetails.customerPoNumber,
+        reference: customerPoNumber,
         company: customerDetails.companyName || customerDetails.customerName || '-',
         status: poDetails.poStatus || 'Received',
         payload
       };
       const entry = editingPOVersion
-        ? await updateCustomerPurchaseOrder(poDetails.customerPoNumber, record, editingPOVersion)
+        ? await updateCustomerPurchaseOrder(customerPoNumber, record, editingPOVersion)
         : await createCustomerPurchaseOrder(record, createToken.current);
       setHistory((current) => [entry, ...current.filter((record) => record.reference !== entry.reference)]);
       setSelectedPO(entry.payload);
@@ -372,8 +455,12 @@ const CustomerPurchaseOrderPage = () => {
       setEditingPOVersion(null);
       setMode('view');
     } catch (err) {
+      if (err.status === 409 && /^Customer PO .+ already exists\.$/i.test(err.message || '')) {
+        setFormError(err.message);
+        return;
+      }
       console.error('Failed to save Customer PO', err);
-      alert(err.message || 'Failed to save Customer PO to PostgreSQL.');
+      setFormError(err.message || 'Failed to save Customer PO to PostgreSQL.');
     }
   };
 
@@ -479,6 +566,7 @@ const CustomerPurchaseOrderPage = () => {
               <button
                 className="button-primary"
                 onClick={() => {
+                  setFormError('');
                   setPoDetails({
                     customerPoNumber: '',
                     customerPoDate: new Date().toISOString().slice(0, 10),
@@ -486,6 +574,8 @@ const CustomerPurchaseOrderPage = () => {
                     quotationRef: '', projectId: '', placeOfSupply: '', poStatus: 'Received', discount: '', currency: 'INR', exchangeRate: '', rateDate: '', rateAtConversion: '', taxMode: 'intra', notes: '', termsAndConditions: ''
                   });
                   setEditingPOVersion(null);
+                  appliedQuotationRef.current = '';
+                  setQuotationLookupMessage(null);
                   createToken.current = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
                   setItems([{ ...emptyItem }]);
                   setMode('create');
@@ -774,11 +864,7 @@ const CustomerPurchaseOrderPage = () => {
 
         {mode === 'create' && (
           <form className="quotation-form" onSubmit={handleSavePO}>
-            <div style={{ marginBottom: '16px', background: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: '10px', padding: '14px 20px', display: 'flex', alignItems: 'center', gap: '12px' }}>
-              <span style={{ fontSize: '13px', color: '#64748b', fontWeight: '600' }}>Customer PO ID:</span>
-              <strong className="project-id-value" style={{ fontSize: '18px', color: '#0f172a', letterSpacing: '0.5px' }}>{poDetails.customerPoNumber}</strong>
-              <span style={{ fontSize: '11px', color: '#94a3b8', marginLeft: '4px' }}>(Auto-generated, editable)</span>
-            </div>
+            {formError && <div role="alert" className="error-message">{formError}</div>}
             <div className="form-section">
               <div className="section-heading">
                 <h3>Customer Purchase Order Details</h3>
@@ -789,9 +875,12 @@ const CustomerPurchaseOrderPage = () => {
                   <input
                     type="text"
                     required
-                    placeholder="e.g. CPO-2627-0001"
+                    placeholder="Enter customer's PO number"
                     value={poDetails.customerPoNumber}
-                    onChange={(e) => setPoDetails({ ...poDetails, customerPoNumber: e.target.value })}
+                    onChange={(e) => {
+                      setPoDetails({ ...poDetails, customerPoNumber: e.target.value });
+                      setFormError('');
+                    }}
                   />
                 </div>
                 <div className="field-group">
@@ -814,15 +903,15 @@ const CustomerPurchaseOrderPage = () => {
                       const val = e.target.value;
                       setPoDetails((prev) => ({ ...prev, quotationRef: val }));
                       const match = quotationList.find(
-                        (q) => q.reference?.trim().toLowerCase() === val.trim().toLowerCase()
+                        (q) => String(q.reference || q.payload?.quotationDetails?.quotationNumber).trim().toLowerCase() === val.trim().toLowerCase()
                       );
                       if (match) {
-                        handleSelectQuotation(match.reference);
+                        handleSelectQuotation(match.reference || match.payload?.quotationDetails?.quotationNumber);
                       }
                     }}
                   />
                   <datalist id="quotationOptionsList">
-                    {quotationList.map((q) => (
+                    {quotationList.filter(isEligibleCustomerPOQuotation).map((q) => (
                       <option key={q.reference} value={q.reference}>
                         {q.company} - {q.total}
                       </option>
@@ -841,11 +930,23 @@ const CustomerPurchaseOrderPage = () => {
                   <label>Project ID (Master Auto-link)</label>
                   <ProjectIdAutocomplete
                     value={poDetails.projectId}
-                    onChange={(val) => setPoDetails((prev) => ({ ...prev, projectId: val }))}
+                    onChange={handleProjectIdChange}
                     onSelectProject={(pid, fullData) => handleProjectLookup(pid, fullData)}
                     placeholder="Search or select Project ID (e.g. PE-2627-0001)..."
                     autoLinkMsg={projectAutoLinkMsg}
                   />
+                  {quotationLookupMessage && (
+                    <div
+                      role={quotationLookupMessage.type === 'error' ? 'alert' : 'status'}
+                      style={{
+                        marginTop: '6px',
+                        color: quotationLookupMessage.type === 'error' ? '#b91c1c' : quotationLookupMessage.type === 'success' ? '#15803d' : '#475569',
+                        fontSize: '12px'
+                      }}
+                    >
+                      {quotationLookupMessage.text}
+                    </div>
+                  )}
                 </div>
                 <div className="field-group">
                   <label>Status</label>
@@ -1166,9 +1267,10 @@ const CustomerPurchaseOrderPage = () => {
                       className="button-secondary"
                       onClick={() => {
                         setPoDetails(selectedPO.poDetails);
-                        setCustomerDetails(selectedPO.customerDetails);
+                        setCustomerDetails(normalizeCustomerDetails(selectedPO.customerDetails));
                         setCompanyDetails(selectedPO.companyDetails);
                         setItems(selectedPO.items);
+                        appliedQuotationRef.current = selectedPO.poDetails?.quotationRef || '';
                         setEditingPOVersion(selectedPOVersion);
                         setMode('create');
                       }}

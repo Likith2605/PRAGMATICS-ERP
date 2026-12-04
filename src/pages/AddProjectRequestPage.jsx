@@ -7,13 +7,15 @@ import { viewDrawingFile, getBlobUrlFromDataUrl } from '../utils/fileViewer';
 import { enrichCustomerDetails } from '../utils/customerMaster.js';
 import { isAdmin } from '../utils/auth.js';
 import AddableSelect from '../components/AddableSelect.jsx';
-import { addCustomUnit, DEFAULT_UNITS, getCustomUnits } from '../utils/addableMasters.js';
+import { DEFAULT_UNITS } from '../utils/addableMasters.js';
 import { saveAllDrawings, getDrawing, deleteAllDrawings } from '../utils/drawingStorage.js';
 import CustomerSearchSelect from '../components/CustomerSearchSelect.jsx';
 import CustomerRegistrationModal from '../components/CustomerRegistrationModal.jsx';
 import { loadCustomerDirectory } from '../utils/customerDirectory.js';
 import { createEnquiry, listEnquiries, updateEnquiry } from '../services/enquiryApi.js';
 import { listQuotations } from '../services/quotationApi.js';
+import { validateDrawingFileMetadata } from '../../shared/drawingFileValidation.js';
+import { getStateFromGstin } from '../constants/gstStateCodes.js';
 
 const createEmptyItem = () => ({
   itemName: '',
@@ -47,6 +49,7 @@ const AddProjectRequestPage = () => {
         phone: editProject.phone || '',
         email: editProject.email || '',
         gstin: editProject.gstin || '',
+        state: editProject.state || getStateFromGstin(editProject.gstin),
         requestedDate: editProject.requestedDate || new Date().toISOString().slice(0, 10),
         targetDeliveryDate: editProject.targetDeliveryDate || '',
         address: editProject.address || '',
@@ -62,6 +65,7 @@ const AddProjectRequestPage = () => {
       phone: '',
       email: '',
       gstin: '',
+      state: '',
       requestedDate: new Date().toISOString().slice(0, 10),
       targetDeliveryDate: '',
       address: '',
@@ -101,7 +105,16 @@ const AddProjectRequestPage = () => {
       const customerRecords = await loadCustomerDirectory();
       customerRecords.forEach((customer) => {
         const key = (customer.companyName || customer.customerName || '').trim().toLowerCase();
-        if (key && !customersMap.has(key)) customersMap.set(key, { key, customerName: customer.customerName || '', companyName: customer.companyName || '', phone: customer.phone || '', email: customer.email || '', gstin: customer.gstin || '', address: customer.address || customer.billingAddress || '' });
+        if (key && !customersMap.has(key)) customersMap.set(key, {
+          key,
+          customerName: customer.customerName || '',
+          companyName: customer.companyName || '',
+          phone: customer.phone || '',
+          email: customer.email || '',
+          gstin: customer.gstin || '',
+          state: customer.state || getStateFromGstin(customer.gstin),
+          address: customer.address || customer.billingAddress || ''
+        });
       });
 
       const projects = await listEnquiries();
@@ -117,6 +130,7 @@ const AddProjectRequestPage = () => {
               phone: enriched.phone || p.phone || '',
               email: enriched.email || p.email || '',
               gstin: enriched.gstin || p.gstin || '',
+              state: p.state || getStateFromGstin(enriched.gstin || p.gstin),
               address: enriched.address || p.address || ''
             });
           }
@@ -137,6 +151,7 @@ const AddProjectRequestPage = () => {
               phone: enriched.phone || c.contactNumber || c.phone || '',
               email: enriched.email || c.email || '',
               gstin: enriched.gstin || c.gstNumber || c.gstin || '',
+              state: c.state || getStateFromGstin(enriched.gstin || c.gstNumber || c.gstin),
               address: enriched.address || c.address || ''
             });
           }
@@ -193,6 +208,7 @@ const AddProjectRequestPage = () => {
         phone: match.phone || '',
         email: match.email || '',
         gstin: match.gstin || '',
+        state: match.state || getStateFromGstin(match.gstin),
         address: match.address || ''
       }));
       setLockedCustomerFields({
@@ -201,6 +217,7 @@ const AddProjectRequestPage = () => {
         phone: Boolean(match.phone?.trim()),
         email: Boolean(match.email?.trim()),
         gstin: Boolean(match.gstin?.trim()),
+        state: Boolean(match.state?.trim() || getStateFromGstin(match.gstin)),
         address: Boolean(match.address?.trim())
       });
     }
@@ -212,7 +229,16 @@ const AddProjectRequestPage = () => {
 
   const handleCustomerSaved = (customer) => {
     const key = (customer.companyName || customer.customerName).trim().toLowerCase();
-    const record = { key, customerName: customer.customerName, companyName: customer.companyName, phone: customer.phone, email: customer.email, gstin: customer.gstin, address: customer.address || customer.billingAddress || '' };
+    const record = {
+      key,
+      customerName: customer.customerName,
+      companyName: customer.companyName,
+      phone: customer.phone,
+      email: customer.email,
+      gstin: customer.gstin,
+      state: customer.state || getStateFromGstin(customer.gstin),
+      address: customer.address || customer.billingAddress || ''
+    };
     setExistingCustomers((current) => [record, ...current.filter((entry) => entry.key !== key)]);
     setSelectedCustomerKey(key);
     setCustomerSelectedMode('existing');
@@ -220,10 +246,18 @@ const AddProjectRequestPage = () => {
     setForm((previous) => ({ ...previous, ...record }));
   };
 
-  const [customUnits, setCustomUnits] = useState(getCustomUnits);
 
   const updateField = (field, value) => {
-    setForm((current) => ({ ...current, [field]: value }));
+    setForm((current) => {
+      if (field !== 'gstin') return { ...current, [field]: value };
+      const currentDerivedState = getStateFromGstin(current.gstin);
+      const stateWasDerived = !current.state || current.state === currentDerivedState;
+      return {
+        ...current,
+        gstin: value,
+        ...(stateWasDerived ? { state: getStateFromGstin(value) } : {})
+      };
+    });
   };
 
   const updateItem = (index, field, value) => {
@@ -260,6 +294,14 @@ const AddProjectRequestPage = () => {
     const file = event.target.files?.[0];
     if (!file) return;
 
+    const fileTypeError = validateDrawingFileMetadata(file.name, file.type);
+    if (fileTypeError) {
+      setError(fileTypeError);
+      event.target.value = '';
+      return;
+    }
+
+    setError('');
     const autoDwgNo = extractDrawingNumber(file.name);
 
     const reader = new FileReader();
@@ -286,12 +328,6 @@ const AddProjectRequestPage = () => {
 
   const handleUnitChange = (index, value) => {
     updateItem(index, 'unit', value);
-  };
-
-  const handleCreateUnit = ({ name, symbol }) => {
-    const created = addCustomUnit({ name, symbol });
-    setCustomUnits(getCustomUnits());
-    return created;
   };
 
   const addItem = () => {
@@ -337,6 +373,7 @@ const AddProjectRequestPage = () => {
       phone: form.phone.trim(),
       email: form.email.trim(),
       gstin: form.gstin.trim(),
+      state: form.state.trim() || getStateFromGstin(form.gstin),
       requestedDate: form.requestedDate,
       targetDeliveryDate: form.targetDeliveryDate,
       address: form.address.trim(),
@@ -557,6 +594,18 @@ const AddProjectRequestPage = () => {
                 />
               </label>
               <label className="form-field">
+                <span>State</span>
+                <input
+                  value={form.state}
+                  onChange={(e) => updateField('state', e.target.value)}
+                  readOnly={!isAdmin() && lockedCustomerFields.state}
+                  style={{
+                    background: !isAdmin() && lockedCustomerFields.state ? '#f1f5f9' : '#ffffff',
+                    cursor: !isAdmin() && lockedCustomerFields.state ? 'not-allowed' : 'text'
+                  }}
+                />
+              </label>
+              <label className="form-field">
                 <span>Inquiry / Request Date <b>*</b></span>
                 <input
                   type="date"
@@ -750,8 +799,7 @@ const AddProjectRequestPage = () => {
                   <AddableSelect
                     value={item.unit || 'Nos'}
                     onChange={(event) => handleUnitChange(index, event.target.value)}
-                    options={[...DEFAULT_UNITS, ...customUnits]}
-                    onCreate={handleCreateUnit}
+                    options={DEFAULT_UNITS}
                     masterType="unit"
                     title="Add Unit of Measurement"
                     addLabel="+ Add New Unit"

@@ -28,6 +28,7 @@ import {
   getStoreIssues as getStoreIssuesApi,
   getMaterialReturns as getMaterialReturnsApi,
   updateMaterialRequest as updateMaterialRequestApi,
+  deleteMaterialRequestRecord as deleteMaterialRequestApi,
   rejectMaterialRequest as rejectMaterialRequestApi,
   markRequestPendingStore as markRequestPendingStoreApi,
   closeMaterialRequest as closeMaterialRequestApi,
@@ -52,7 +53,6 @@ import {
 import NotificationsPanel from '../components/NotificationsPanel.jsx';
 import StoreAuditLogView from '../components/StoreAuditLogView.jsx';
 import EmployeeSearchSelect from '../components/EmployeeSearchSelect.jsx';
-import PurchaseRequestMigrationReview from '../components/PurchaseRequestMigrationReview.jsx';
 
 /* ---------------------------------------------------------------------------
    PostgreSQL row adapters + page-local calculations.
@@ -713,7 +713,7 @@ const StoreMaterialRequestsPage = () => {
         salesOrderRef: form.salesOrderRef || editMr.salesOrderRef,
         jobCardNumber: String(form.jobCardNumber || '').trim(),
         excludeMrNumber: editMr.mrNumber
-      });
+      }, ctx);
       setEditBusy(true);
       const info = getCurrentUserInfo();
       const payload = {
@@ -746,11 +746,17 @@ const StoreMaterialRequestsPage = () => {
     }
   };
 
-  const handleDeleteMR = (mr) => {
+  const handleDeleteMR = async (mr) => {
     if (!window.confirm(`Delete ${mr.mrNumber}? This cannot be undone.`)) return;
-    /* INCOMPLETE: server/storeRoutes.js has no delete route for a Material
-       Request. Never write the localStorage business key as a substitute. */
-    window.alert(`INCOMPLETE: Material Request ${mr.mrNumber} cannot be deleted through the PostgreSQL API. Nothing was deleted.`);
+    const reason = window.prompt(`Reason for deleting Material Request ${mr.mrNumber}:`)?.trim();
+    if (!reason) return;
+    try {
+      await deleteMaterialRequestApi(mr.mrNumber, mr.recordVersion, reason);
+      setFlash(`Material Request ${mr.mrNumber} deleted.`);
+      setRefreshTick((tick) => tick + 1);
+    } catch (error) {
+      setFlash(`Could not delete Material Request ${mr.mrNumber}: ${error.message}`);
+    }
   };
 
   /* ------------------- issue form state ------------------- */
@@ -1335,6 +1341,7 @@ const EditView = ({
   removeLine,
   addLine,
   pickMaterial,
+  inventory,
   error,
   busy,
   onSave,
@@ -1586,8 +1593,8 @@ const DetailView = ({
                       setBatchField(s.materialId, 'receiptBatchId', e.target.value);
                       setBatchField(s.materialId, 'batchNo', batch?.supplierBatchNumber || batch?.batchNumber || '');
                       setBatchField(s.materialId, 'lotNumber', batch?.lotNumber || '');
-                    }}>
-                      <option value="">Select receipt batch</option>
+                    }} title="Leave blank to allocate available stock automatically by expiry date.">
+                      <option value="">Automatic allocation (optional)</option>
                       {ctx.lots.filter((batch) => String(batch.itemCode || '').toLowerCase() === String(s.materialId || '').toLowerCase() && Number(batch.availableQty) > 0)
                         .map((batch) => <option key={batch.id} value={batch.id}>{batch.supplierBatchNumber || batch.batchNumber || 'No supplier batch'} / {batch.internalBatchId || batch.id} — {batch.availableQty} available</option>)}
                     </select>
@@ -1720,18 +1727,6 @@ const PurchaseRequestsView = ({ canApprovePR, onApprovePR, onRejectPR, refreshTi
   const [filter, setFilter] = useState('All');
   const [viewPR, setViewPR] = useState(null);
 
-  const reload = async () => {
-    setLoading(true);
-    try {
-      setPrs(await listPurchaseRequestsApi());
-      setLoadError('');
-    } catch (error) {
-      setLoadError(`Purchase Requests could not be loaded from PostgreSQL: ${error.message}`);
-    } finally {
-      setLoading(false);
-    }
-  };
-
   useEffect(() => {
     let active = true;
     setLoading(true);
@@ -1748,7 +1743,6 @@ const PurchaseRequestsView = ({ canApprovePR, onApprovePR, onRejectPR, refreshTi
     const pr = prs.find((p) => p.prNumber === viewPR) || {};
     return (
       <div className="content-block" style={{ marginTop: '16px' }}>
-        <PurchaseRequestMigrationReview onImported={reload} />
         <div className="block-header">
           <div>
             <h3 className="block-title">Purchase Request: {pr.prNumber}</h3>

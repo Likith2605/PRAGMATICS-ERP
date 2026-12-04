@@ -9,7 +9,6 @@ import 'dotenv/config';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { findEmbeddedLegacyDrawing } from '../src/utils/drawingStorage.js';
 
 const databaseUrl = process.env.ERP_TEST_DATABASE_URL;
 if (!databaseUrl) {
@@ -35,7 +34,6 @@ let child;
 let tokenA = '';
 let tokenB = '';
 let createdId = '';
-let importedId = '';
 let referenceRecordId = '';
 let missingChecksumId = '';
 let checksumFixtureProjectId = '';
@@ -104,9 +102,8 @@ try {
     const enquiryClient = await readFile(new URL('../src/services/enquiryApi.js', import.meta.url), 'utf8');
     const addEnquiryPage = await readFile(new URL('../src/pages/AddProjectRequestPage.jsx', import.meta.url), 'utf8');
     const bomPage = await readFile(new URL('../src/pages/BOMPage.jsx', import.meta.url), 'utf8');
-    const projectTracker = await readFile(new URL('../src/utils/projectTracker.js', import.meta.url), 'utf8');
     const fileRoutes = await readFile(new URL('../server/fileRoutes.js', import.meta.url), 'utf8');
-    assert(projectPage.includes('setProjects(authoritative)') && !projectPage.includes('setProjects(local'), 'refresh replaces the active list with PostgreSQL and never activates local cached rows');
+    assert(projectPage.includes('setProjects(records)') && !projectPage.includes('setProjects(local'), 'refresh replaces the active list with PostgreSQL and never activates local cached rows');
     assert(/import\s*\{[^}]*\bExternalLink\b[^}]*\}\s*from\s*['"]lucide-react['"]/.test(projectPage), 'Customer Enquiry PDF preview imports its external-link icon');
     assert(projectPage.includes('target="_blank"') && projectPage.includes('rel="noopener noreferrer"') && projectPage.includes('URL.revokeObjectURL(blobUrl)'), 'PDF preview opens safely in a new tab and releases its Blob URL when closed');
     assert(projectPage.includes('download={previewDrawing.fileName}'), 'Enquiry drawing preview supports authenticated PDF download after PostgreSQL retrieval');
@@ -114,31 +111,16 @@ try {
     assert(!addEnquiryPage.includes('if (item.drawingDataUrl) return item') && addEnquiryPage.includes("drawingSource: 'server'"), 'edit form strips embedded legacy drawing bytes and reloads saved attachments from PostgreSQL');
     assert(projectPage.includes('const handlePreviewDrawing = async (item, projectId)') && !bomPage.includes('item?.drawingDataUrl'), 'normal Enquiry and BOM previews cannot use embedded/local Enquiry drawing fallbacks');
     assert(projectPage.includes('useParams') && projectPage.includes('getEnquiry(routeProjectId)') && projectPage.includes('navigate(`/project-request/${encodeURIComponent(project.projectId)}`)'), 'View navigates to a stable enquiry URL and direct navigation loads its PostgreSQL record by ID');
-    assert(projectPage.includes('const preview = await getEnquiryMigrationPreview()') && projectPage.includes('const authoritative = Array.isArray(preview.records)') && !projectPage.includes('Promise.all([listEnquiries(), getEnquiryMigrationPreview()])'), 'active list and migration review use the same PostgreSQL enquiry snapshot');
-    assert(projectPage.includes('getEnquiryMigrationPreview()\n          .then((preview)') && projectPage.includes('setProjects(Array.isArray(preview.records) ? preview.records : [])'), 'a stale View link refreshes the authoritative list after PostgreSQL returns not found');
-    assert(projectPage.includes('tombstonedEnquiryIds.has(String(project.projectId))'), 'legacy drawing recovery cannot bypass an Enquiry deletion tombstone');
+    assert(projectPage.includes('Promise.all([listEnquiries(), listQuotations()])') && projectPage.includes('setProjects(records)') && !projectPage.includes('getEnquiryMigrationPreview'), 'active list loads current PostgreSQL enquiries without invoking a legacy migration path');
+    assert(projectPage.includes("Enquiry '${routeProjectId}' was not found in PostgreSQL."), 'direct links report missing PostgreSQL enquiries explicitly');
     assert(enquiryClient.includes('export const getEnquiry') && fileRoutes.includes('linkedItem.drawingFileId'), 'enquiry detail API and persisted attachment reference are used for retrieval');
     assert(addEnquiryPage.includes('verifiedDrawings') && addEnquiryPage.includes('drawingFileId: attachment.id'), 'new drawing references are saved only after PostgreSQL read-back verification');
-    assert(!projectTracker.includes("drawingDataUrl: it.drawingDataUrl || ''") && projectPage.includes('migrateLegacyEmbeddedDrawing'), 'embedded legacy bytes are retained only for explicit Admin recovery');
+    assert(!projectPage.includes('migrateLegacyEmbeddedDrawing'), 'legacy browser drawing recovery is not reachable from the active Enquiry page');
     assert(fileRoutes.includes("router.get('/integrity/checksum-review/inventory', requireAdmin") && fileRoutes.includes("router.post('/integrity/checksum-review/:id/verify', requireAdmin"), 'checksum inventory and backfill endpoints enforce Admin authorization');
     assert(fileRoutes.includes('ensureDrawingReference') && fileRoutes.includes("router.get('/', requireAdmin"), 'drawing access is permission-scoped and attachment inventory is Admin-only');
     const drawingStorage = await readFile(new URL('../src/utils/drawingStorage.js', import.meta.url), 'utf8');
-    assert(drawingStorage.indexOf('getFileContentWithMetadata(id)') < drawingStorage.indexOf('const readCachedDrawing'), 'drawing display reads PostgreSQL binary content before any legacy IndexedDB migration helper');
+    assert(drawingStorage.includes('getFileContentWithMetadata(id)') && !drawingStorage.includes('indexedDB') && !drawingStorage.includes('localStorage'), 'drawing storage reads from PostgreSQL without a browser-storage fallback');
     assert(drawingStorage.includes("stored.blob.type.toLowerCase() === 'application/pdf'") && drawingStorage.includes('%%EOF'), 'drawing preview rejects empty or malformed stored PDFs before opening them');
-    const pdfFixture = Buffer.from('%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n');
-    const embeddedCopy = `data:application/pdf;base64,${pdfFixture.toString('base64')}`;
-    const recoveredCopy = findEmbeddedLegacyDrawing([
-        { projectId: 'PE-LEGACY-1', items: [{ drawingNo: 'NA91KD', drawingDataUrl: embeddedCopy, drawingFileName: 'na91kd.pdf' }] },
-        { projectId: 'PE-OTHER', items: [{ drawingNo: 'NA91KD', drawingDataUrl: 'data:application/pdf;base64,other' }] }
-    ], 'PE-LEGACY-1', 'NA91KD');
-    assert(recoveredCopy.status === 'available' && recoveredCopy.fileName === 'na91kd.pdf' && Buffer.from(recoveredCopy.dataUrl.split(',')[1], 'base64').equals(pdfFixture), 'legacy recovery selects actual embedded PDF bytes only for the exact enquiry and drawing');
-    const ambiguousCopy = findEmbeddedLegacyDrawing([
-        { projectId: 'PE-LEGACY-1', items: [{ drawingNo: 'NA91KD', drawingDataUrl: embeddedCopy }] },
-        { id: 'PE-LEGACY-1', items: [{ drawingNo: 'NA91KD', drawingDataUrl: 'data:application/pdf;base64,different' }] }
-    ], 'PE-LEGACY-1', 'NA91KD');
-    assert(ambiguousCopy.status === 'ambiguous', 'conflicting embedded browser copies are not selected for migration');
-    const drawingMigration = drawingStorage.slice(drawingStorage.indexOf('const migrateDrawingBytes'), drawingStorage.indexOf('export const deleteDrawing'));
-    assert(drawingMigration.includes('ifAbsent: true') && drawingMigration.includes('verifyServerAttachment') && drawingMigration.includes('await sha256(blob)'), 'legacy drawing migration is create-only, verifies stored bytes, and retains the local copy');
     const health = await api('/api/health', '');
     assert(health.body?.database?.connected === true, 'isolated PostgreSQL database is connected');
     const untrackedDeletes = await testPool.query(
@@ -222,16 +204,6 @@ try {
     const unauthenticatedDelete = await api(`/api/enquiries/${encodeURIComponent(createdId)}`, '', { method: 'DELETE', body: JSON.stringify({ version: created.body.record.version, reason: 'Unauthorized test attempt' }) });
     assert(unauthenticatedDelete.status === 401, 'delete requires an authenticated Admin session');
 
-    importedId = `PE-TEST-${randomUUID().slice(0, 8)}`;
-    const legacyRecord = { projectId: importedId, customerName: 'Legacy Test Contact', companyName: 'Legacy Test Company', items: [{ itemName: 'Legacy Item', quantity: 2 }] };
-    const imported = await api('/api/enquiries/migration-preview/import-missing', tokenA, { method: 'POST', body: JSON.stringify({ records: [legacyRecord] }) });
-    assert(imported.status === 200 && imported.body.imported.includes(importedId), 'migration imports missing legacy IDs without renumbering');
-    const exactReimport = await api('/api/enquiries/migration-preview/import-missing', tokenA, { method: 'POST', body: JSON.stringify({ records: [legacyRecord] }) });
-    assert(exactReimport.body.alreadyPresent.includes(importedId) && exactReimport.body.imported.length === 0, 'reimport recognizes the same ID without duplication');
-    const conflictingImport = await api('/api/enquiries/migration-preview/import-missing', tokenA, { method: 'POST', body: JSON.stringify({ records: [{...legacyRecord, companyName: 'Do Not Overwrite' }] }) });
-    const importedRow = await testPool.query("SELECT data FROM module_records WHERE storage_key='projectRequests' AND record_id=$1", [importedId]);
-    assert(conflictingImport.body.conflicts.some((entry) => entry.id === importedId) && importedRow.rows[0].data.companyName === legacyRecord.companyName, 'conflicting migration preserves PostgreSQL data');
-
     restrictedEmployeeId = `ENQ-ATTACH-${randomUUID()}`;
     restrictedEmployeeEmail = `${restrictedEmployeeId.toLowerCase()}@example.test`;
     const restrictedAssignments = [{ department: 'Purchase Department', role: 'Purchase Employee', roleKey: 'purchase_employee' }];
@@ -301,10 +273,12 @@ try {
     assert(missingBinaryRead.status === 404, 'missing binary attachment returns a clear not-found response');
     const authorizedRead = await api(`/api/files/${encodeURIComponent(fileId)}`, authorizedToken);
     assert(authorizedRead.status === 200 && Buffer.compare(Buffer.from(authorizedRead.body.contentBase64, 'base64'), drawingBytesV1) === 0, 'authorized Enquiry users can preview the linked PostgreSQL PDF');
-    const binaryRead = await fetch(`${BASE}/api/files/${encodeURIComponent(fileId)}/content`, { headers: { Authorization: `Bearer ${authorizedToken}`, 'X-ERP-Department': 'Sales Department' } });
+    const binaryRead = await fetch(`${BASE}/api/files/${encodeURIComponent(fileId)}/content`, { headers: { Authorization: `Bearer ${authorizedToken}`, 'X-ERP-Department': 'Sales Department', Origin: 'http://localhost:5173' } });
     const binaryBytes = Buffer.from(await binaryRead.arrayBuffer());
     const binaryDisposition = binaryRead.headers.get('content-disposition') || '';
+    const exposedHeaders = (binaryRead.headers.get('access-control-expose-headers') || '').toLowerCase();
     assert(binaryRead.status === 200 && binaryRead.headers.get('content-type') === 'application/pdf' && binaryDisposition.includes('inline') && binaryDisposition.includes("filename*=UTF-8''TEST-001.pdf") && binaryBytes.length === drawingBytesV1.length && createHash('sha256').update(binaryBytes).digest('hex') === createHash('sha256').update(drawingBytesV1).digest('hex'), 'authenticated binary endpoint returns byte-identical PDF, MIME, and filename');
+    assert(['x-file-id', 'x-file-name', 'x-file-mime-type', 'x-file-metadata', 'x-file-checksum-sha256', 'x-file-size-bytes'].every((header) => exposedHeaders.includes(header)), 'cross-origin clients can read all binary file metadata headers');
     const linkedData = {
         ...data,
         items: [{ ...data.items[0], drawingFileId: fileId }, data.items[1]]
@@ -328,14 +302,19 @@ try {
     assert(unrelatedRead.status === 404, 'authorized users cannot retrieve drawing files not linked to an active Enquiry');
     const invalidPdf = await api(`/api/files/${encodeURIComponent(fileId)}`, tokenA, { method: 'PUT', body: JSON.stringify({ fileName: 'TEST-001.pdf', mimeType: 'application/pdf', scope: 'drawing', metadata: { projectId: createdId, drawingNo: 'TEST-001' }, contentBase64: Buffer.from('not a PDF').toString('base64') }) });
     assert(invalidPdf.status === 400, 'PDF upload rejects content without PDF signature markers');
+    const unsupportedDrawing = await api(`/api/files/${encodeURIComponent(fileId)}`, tokenA, { method: 'PUT', body: JSON.stringify({ fileName: 'TEST-001.exe', mimeType: 'application/octet-stream', scope: 'drawing', metadata: { projectId: createdId, drawingNo: 'TEST-001' }, contentBase64: drawingV1 }) });
+    assert(unsupportedDrawing.status === 400, 'drawing upload rejects unsupported file types');
+    const retryAfterDrawingFailure = await api('/api/enquiries', tokenA, { method: 'POST', body: JSON.stringify({ data, createToken, sequenceHint: 0 }) });
+    const retryAfterFailureCount = await testPool.query("SELECT count(*)::integer AS count FROM module_records WHERE storage_key='projectRequests' AND create_token=$1", [createToken]);
+    assert(retryAfterDrawingFailure.status === 200 && retryAfterDrawingFailure.body.idempotentReplay && retryAfterDrawingFailure.body.record.projectId === createdId && retryAfterFailureCount.rows[0].count === 1, 'retry after a drawing failure reuses the saved enquiry without duplication');
     const unrelatedDrawing = await api(`/api/files/${encodeURIComponent(`drawing::${encodeURIComponent(createdId)}::NOT-LINKED`)}`, tokenA, { method: 'PUT', body: JSON.stringify({ fileName: 'unrelated.pdf', mimeType: 'application/pdf', scope: 'drawing', metadata: { projectId: createdId, drawingNo: 'NOT-LINKED' }, contentBase64: drawingV1 }) });
     assert(unrelatedDrawing.status === 404, 'drawing upload cannot attach a file to an Enquiry item that does not exist');
     const drawingSaved2 = await uploadDrawing(drawingV2);
-    assert(drawingSaved2.status === 200 && drawingSaved2.body.file.checksumSha256 !== drawingSaved1.body.file.checksumSha256, 'drawing update returns a new integrity checksum');
-    const legacyOverwrite = await api(`/api/files/${encodeURIComponent(fileId)}`, tokenA, { method: 'PUT', body: JSON.stringify({ fileName: 'legacy.pdf', mimeType: 'application/pdf', scope: 'drawing', metadata: { projectId: createdId, drawingNo: 'TEST-001' }, contentBase64: drawingV1, ifAbsent: true }) });
-    assert(legacyOverwrite.status === 409, 'legacy attachment migration is create-only and cannot overwrite a server copy');
+    assert(drawingSaved2.status === 409, 'drawing upload cannot overwrite existing valid attachment content');
+    const sameContentRetry = await api(`/api/files/${encodeURIComponent(fileId)}`, tokenA, { method: 'PUT', body: JSON.stringify({ fileName: 'legacy.pdf', mimeType: 'application/pdf', scope: 'drawing', metadata: { projectId: createdId, drawingNo: 'TEST-001' }, contentBase64: drawingV1 }) });
+    assert(sameContentRetry.status === 200 && sameContentRetry.body.file.fileName === 'TEST-001.pdf' && sameContentRetry.body.file.checksumSha256 === drawingSaved1.body.file.checksumSha256, 'same-content retry preserves the original valid file and metadata');
     const drawingFetch = await api(`/api/files/${encodeURIComponent(fileId)}`, tokenB);
-    assert(drawingFetch.status === 200 && drawingFetch.body.mimeType === 'application/pdf' && Buffer.compare(Buffer.from(drawingFetch.body.contentBase64, 'base64'), drawingBytesV2) === 0, 'second client reads byte-identical PDF content from PostgreSQL');
+    assert(drawingFetch.status === 200 && drawingFetch.body.mimeType === 'application/pdf' && Buffer.compare(Buffer.from(drawingFetch.body.contentBase64, 'base64'), drawingBytesV1) === 0, 'second client reads the original byte-identical PDF content from PostgreSQL');
 
     const edited = {...linkedData, engineeringNotes: 'Saved by client A' };
     const update = await api(`/api/enquiries/${encodeURIComponent(createdId)}`, tokenA, { method: 'PUT', body: JSON.stringify({ data: edited, version: linkedEnquiry.body.record.version }) });
@@ -372,18 +351,12 @@ try {
     assert(audit.rowCount > 0, 'delete audit entry is preserved');
     const auditHistory = await testPool.query("SELECT action FROM erp_audit_log WHERE module='projectRequests' AND record_id=$1 ORDER BY id", [createdId]);
     assert(['CREATE','UPDATE','DELETE'].every((action) => auditHistory.rows.some((entry) => entry.action === action)), 'create/update/delete audit history remains intact');
-    const blockedImport = await api('/api/enquiries/migration-preview/import-missing', tokenA, { method: 'POST', body: JSON.stringify({ records: [{ ...data, projectId: createdId }] }) });
-    assert(blockedImport.status === 200 && blockedImport.body.deleted.includes(createdId) && blockedImport.body.imported.length === 0, 'legacy import cannot recreate a tombstoned Enquiry ID');
     const blockedRetry = await api('/api/enquiries', tokenA, { method: 'POST', body: JSON.stringify({ data, createToken, sequenceHint: 0 }) });
     assert(blockedRetry.status === 409, 'normal create retry cannot reuse the deleted Enquiry create token');
-    const migrationPreview = await api('/api/enquiries/migration-preview', tokenA);
-    assert(migrationPreview.body.deleted.some((entry) => entry.record_id === createdId) && !migrationPreview.body.eligible.some((entry) => entry.projectId === createdId), 'migration preview distinctly reports tombstoned legacy data as blocked');
     const serverDrawingAfterRestart = await api(`/api/files/${encodeURIComponent(fileId)}`, tokenB);
-    assert(serverDrawingAfterRestart.status === 200 && Buffer.compare(Buffer.from(serverDrawingAfterRestart.body.contentBase64, 'base64'), drawingBytesV2) === 0, 'latest PDF persists after Express restart and is readable by a second client session');
+    assert(serverDrawingAfterRestart.status === 200 && Buffer.compare(Buffer.from(serverDrawingAfterRestart.body.contentBase64, 'base64'), drawingBytesV1) === 0, 'original PDF persists after Express restart and is readable by a second client session');
     const deletedFile = await api(`/api/files/${encodeURIComponent(fileId)}`, tokenA, { method: 'DELETE', body: JSON.stringify({ reason: 'Isolated automated test attachment cleanup' }) });
     assert(deletedFile.status === 200, 'isolated test drawing fixture is removed through its Admin API');
-    const importedDelete = await api(`/api/enquiries/${encodeURIComponent(importedId)}`, tokenA, { method: 'DELETE', body: JSON.stringify({ version: 1, reason: 'Isolated automated test cleanup' }) });
-    assert(importedDelete.status === 200, 'imported fixture is cleaned up through Admin API');
     const checksumFixtureDelete = await api(`/api/files/${encodeURIComponent(missingChecksumId)}`, tokenA, { method: 'DELETE', body: JSON.stringify({ reason: 'Isolated automated checksum fixture cleanup' }) });
     assert(checksumFixtureDelete.status === 200, 'isolated checksum review attachment fixture is cleaned up through Admin API');
     await testPool.query("DELETE FROM module_records WHERE storage_key='projectRequests' AND record_id=$1", [checksumFixtureProjectId]);
@@ -398,7 +371,7 @@ try {
     if (tokenA) {
         try {
             const list = await api('/api/enquiries', tokenA);
-            for (const id of [createdId, importedId].filter(Boolean)) {
+            for (const id of [createdId].filter(Boolean)) {
                 const record = list.body.records?.find((entry) => entry.projectId === id);
                 if (record) await api(`/api/enquiries/${encodeURIComponent(id)}`, tokenA, { method: 'DELETE', body: JSON.stringify({ version: record.version, reason: 'Isolated test failure cleanup' }) });
             }

@@ -32,6 +32,7 @@ import VendorMasterAutocomplete from '../components/VendorMasterAutocomplete.jsx
 import TermsTemplateEditor from '../components/TermsTemplateEditor.jsx';
 import { listPurchaseOrders, getPurchaseOrder, updatePurchaseOrderApi, listProcurementRecords, getSupplierInvoiceApi, importPurchaseOrdersApi } from '../services/procurementIntakeApi.js';
 import { listPurchaseRequestsApi } from '../services/purchaseRequestApi.js';
+import { listInventoryItems } from '../services/inventoryApi.js';
 
 const parseINR = (v) => Number(String(v || '').replace(/[^0-9.-]/g, '')) || 0;
 
@@ -78,10 +79,11 @@ const hasPurchaseOrderForIndent = (indent, purchaseOrders) => {
 /** Maps the PostgreSQL reconciliation block onto the display fields previously
  *  derived from localStorage. No local progress derivation is used for PG rows. */
 const progressOf = (row) => {
-  const p = row?.progress && typeof row.progress === 'object' ? row.progress : null;
+  const p = row?.progress && typeof row.progress === 'object' && !Array.isArray(row.progress) ? row.progress : null;
   if (!p) return { ordered: 0, received: 0, pending: 0, lines: [], status: row?.status || '', fulfillmentStatus: row?.status || '' };
   return {
     ...p,
+    lines: Array.isArray(p.lines) ? p.lines : [],
     originalArrived: p.originalReceived ?? p.originalArrived ?? 0,
     replacementArrived: p.replacementReceived ?? p.replacementArrived ?? 0,
     totalAccepted: p.totalAccepted ?? p.accepted ?? 0,
@@ -151,6 +153,8 @@ const PurchaseOrderPage = () => {
   const [purchaseRequestLoadError, setPurchaseRequestLoadError] = useState('');
   const [poLoadError, setPoLoadError] = useState('');
   const [inventoryList, setInventoryList] = useState([]);
+  const [inventoryLoading, setInventoryLoading] = useState(true);
+  const [inventoryLoadError, setInventoryLoadError] = useState('');
   const [selectedPO, setSelectedPO] = useState(null);
   const [reportTab, setReportTab] = useState('orders'); // 'orders' | 'open'
   const [poSearch, setPoSearch] = useState('');
@@ -170,7 +174,10 @@ const PurchaseOrderPage = () => {
     if (row['Total Amount'] !== '' && row['Total Amount'] != null && Math.abs(Number(row['Total Amount']) - expectedTotal) > 0.02) errors.push('Total Amount does not match line value plus tax');
     const po = String(row['PO Number'] || '').trim().toLowerCase();
     if (po && history.some((entry) => String(entry.reference || '').trim().toLowerCase() === po)) errors.push('Duplicate PO Number');
-    if (row['Item Code'] && !readStoredList('inventoryItems').some((item) => String(item.itemCode).trim().toLowerCase() === String(row['Item Code']).trim().toLowerCase())) errors.push('Invalid Item Code');
+    const itemCode = String(row['Item Code'] || '').trim().toLowerCase();
+    if (itemCode && inventoryLoading) errors.push('Inventory Master is still loading from PostgreSQL.');
+    else if (itemCode && inventoryLoadError) errors.push(`Inventory Master could not be loaded from PostgreSQL: ${inventoryLoadError}`);
+    else if (itemCode && !inventoryList.some((item) => String(item.itemCode).trim().toLowerCase() === itemCode)) errors.push('Invalid Item Code');
     const vendorList = vendorMasterList;
     if (vendorMasterError) errors.push('Vendor Master could not be loaded from PostgreSQL');
     if (row['Vendor Code'] && !vendorList.some((vendor) => String(vendor.code || vendor.vendorCode || vendor.id || '').toLowerCase() === String(row['Vendor Code']).trim().toLowerCase())) errors.push('Vendor Code not found');
@@ -183,7 +190,23 @@ const PurchaseOrderPage = () => {
     const historyRows = [...groups.entries()].map(([number, lines]) => {
       const first = lines[0];
       const vendor = vendorMasterList.find((entry) => (first['Vendor Code'] && String(entry.code || entry.vendorCode || entry.id).toLowerCase() === String(first['Vendor Code']).trim().toLowerCase()) || (first['Vendor Name'] && String(entry.name || entry.companyName).trim().toLowerCase() === String(first['Vendor Name']).trim().toLowerCase()));
-      const items = lines.map((line) => { const quantity = Number(line.Quantity), unitPrice = Number(line.Rate), gst = Number(line.GST) || 0, amount = quantity * unitPrice; return { itemCode: String(line['Item Code']).trim(), itemName: String(line['Item Description'] || '').trim() || readStoredList('inventoryItems').find((item) => String(item.itemCode).toLowerCase() === String(line['Item Code']).trim().toLowerCase())?.itemName || '', quantity, unit: String(line.Unit || 'Nos').trim(), unitPrice, gst: String(gst), amount, gstAmount: amount * gst / 100 }; });
+      const items = lines.map((line) => {
+        const quantity = Number(line.Quantity);
+        const unitPrice = Number(line.Rate);
+        const gst = Number(line.GST) || 0;
+        const amount = quantity * unitPrice;
+        const inventoryItem = inventoryList.find((item) => String(item.itemCode).toLowerCase() === String(line['Item Code']).trim().toLowerCase());
+        return {
+          itemCode: inventoryItem?.itemCode || String(line['Item Code']).trim(),
+          itemName: String(line['Item Description'] || '').trim() || inventoryItem?.itemName || '',
+          quantity,
+          unit: String(line.Unit || inventoryItem?.unit || 'Nos').trim(),
+          unitPrice,
+          gst: String(gst),
+          amount,
+          gstAmount: amount * gst / 100
+        };
+      });
       const importedTotals = calculateTotals(items);
       const total = importedTotals.grandTotal;
       const poDetails = { poNumber: number, poDate: String(first['PO Date']), deliveryDueDate: String(first['Delivery Date'] || ''), projectRef: String(first['Project ID'] || ''), paymentTerms: String(first['Payment Terms'] || ''), notes: String(first.Remarks || ''), poStatus: 'Draft', discount: '' };
@@ -274,13 +297,36 @@ const PurchaseOrderPage = () => {
       setPoLoadError(`Purchase Orders could not be loaded from PostgreSQL: ${error.message}`);
     });
 
-    try {
-      const storedInv = localStorage.getItem('inventoryItems');
-      setInventoryList(storedInv ? JSON.parse(storedInv) : []);
-    } catch {
-      setInventoryList([]);
-    }
-    return () => { active = false; };
+    const loadInventory = () => {
+      setInventoryLoading(true);
+      listInventoryItems()
+        .then((rows) => {
+          if (!active) return;
+          setInventoryList(rows.map((row) => ({
+            ...(row.payload || {}),
+            id: row.item_code,
+            itemCode: row.item_code,
+            itemName: row.material_name,
+            hsnSac: row.hsn_code,
+            unit: row.unit,
+            unitCost: Number(row.unit_price) || 0
+          })));
+          setInventoryLoadError('');
+        })
+        .catch((error) => {
+          if (active) {
+            setInventoryList([]);
+            setInventoryLoadError(error.message || 'Inventory could not be loaded.');
+          }
+        })
+        .finally(() => { if (active) setInventoryLoading(false); });
+    };
+    loadInventory();
+    window.addEventListener('inventory-authority-updated', loadInventory);
+    return () => {
+      active = false;
+      window.removeEventListener('inventory-authority-updated', loadInventory);
+    };
   }, []);
 
   useEffect(() => {

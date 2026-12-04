@@ -1,8 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { UserRound, ClipboardList, CircleCheck, Settings2, ChevronDown, ChevronUp, Clock3 } from 'lucide-react';
-import { useLocation, useNavigate } from 'react-router-dom';
-import { NEUTRAL_LOGO_DATA_URI as defaultLogoUrl } from '../utils/companyBranding.js';
-import { useCompanyBranding } from '../utils/companyBranding.js';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
+import { NEUTRAL_LOGO_DATA_URI as defaultLogoUrl, getCompanyLegalName, useCompanyBranding } from '../utils/companyBranding.js';
 import { generateRouteCardPDF } from '../services/pdfGenerator.js';
 import { getFullProjectData, getProjectNameForId } from '../utils/projectTracker.js';
 import { hasPermission, getMyEmployeeId, isRole, getCurrentUserInfo, isAdmin } from '../utils/permissions.js';
@@ -18,14 +17,18 @@ import { deleteWorkflowDocument, openWorkflowDocument } from '../utils/workflowF
 import VendorMasterAutocomplete from '../components/VendorMasterAutocomplete.jsx';
 import { findMachine, machineDisplay } from '../utils/storeService.js';
 import { listMasters } from '../services/masterApi.js';
-import { listSalesOrders } from '../services/salesOrderApi.js';
-import { getCustomerPurchaseOrders } from '../services/customerPurchaseOrderApi.js';
 import { getMaterialRequests } from '../services/storeApi.js';
-import { listInventoryItems } from '../services/inventoryApi.js';
+import {
+  listProductionCustomerOrderReferences,
+  listProductionInventoryItems,
+  listProductionSalesOrderReferences
+} from '../services/productionApi.js';
 import { listProcurementRecords } from '../services/procurementIntakeApi.js';
 import { normalizeInventoryItem } from '../utils/reportApiData.js';
 import {
   listJobCards,
+  getJobCard,
+  getJobCardItems,
   createJobCard,
   updateJobCard,
   requestJobCardDispatch,
@@ -45,7 +48,7 @@ const useProductionAckSummary = () => {
 
   useEffect(() => {
     let active = true;
-    Promise.all([getMaterialRequests(), listInventoryItems()])
+    Promise.all([getMaterialRequests(), listProductionInventoryItems()])
       .then(async ([requests, inventoryRows]) => {
         if (!active) return;
         const inventory = inventoryRows.map(normalizeInventoryItem);
@@ -376,6 +379,33 @@ const makeInitialFormData = () => ({
   }
 });
 
+const normalizeProductionCard = (record = {}) => {
+  const normalized = normalizeRouteCard(record);
+  const defaults = makeInitialFormData();
+  return {
+    ...defaults,
+    ...normalized,
+    attachments: Array.isArray(normalized.attachments) ? normalized.attachments : [],
+    rawMaterial: { ...defaults.rawMaterial, ...(normalized.rawMaterial || {}) },
+    operations: {
+      ...defaults.operations,
+      ...(normalized.operations || {}),
+      turning: { ...defaults.operations.turning, ...(normalized.operations?.turning || {}) },
+      millingGrinding: { ...defaults.operations.millingGrinding, ...(normalized.operations?.millingGrinding || {}) },
+      setupApproval: { ...defaults.operations.setupApproval, ...(normalized.operations?.setupApproval || {}) },
+      machineProcess: { ...defaults.operations.machineProcess, ...(normalized.operations?.machineProcess || {}) },
+      heatTreatment: { ...defaults.operations.heatTreatment, ...(normalized.operations?.heatTreatment || {}) }
+    },
+    qualityControl: {
+      ...defaults.qualityControl,
+      ...(normalized.qualityControl || {}),
+      inProcessQC: { ...defaults.qualityControl.inProcessQC, ...(normalized.qualityControl?.inProcessQC || {}) },
+      finalQC: { ...defaults.qualityControl.finalQC, ...(normalized.qualityControl?.finalQC || {}) }
+    },
+    finishing: { ...defaults.finishing, ...(normalized.finishing || {}) }
+  };
+};
+
 const INITIAL_JOB_CARDS = [];
 
 const newCreateToken = () =>
@@ -385,8 +415,9 @@ const ProductionPage = () => {
   const { logoUrl, companyName: brandName, company: brandCompany } = useCompanyBranding(defaultLogoUrl);
   const location = useLocation();
   const navigate = useNavigate();
+  const { number: routeJobCardNumber } = useParams();
 
-  const [mode, setMode] = useState('list'); // 'list' | 'create' | 'view'
+  const [mode, setMode] = useState(routeJobCardNumber ? 'view' : 'list'); // 'list' | 'create' | 'view'
   const [jobCards, setJobCards] = useState([]);
   const [dispatchRequests, setDispatchRequests] = useState([]);
   const [htRequests, setHtRequests] = useState([]);
@@ -396,6 +427,9 @@ const ProductionPage = () => {
   const [salesOrders, setSalesOrders] = useState([]);
   const [customerPOs, setCustomerPOs] = useState([]);
   const [selectedJC, setSelectedJC] = useState(null);
+  const [detailLoading, setDetailLoading] = useState(Boolean(routeJobCardNumber));
+  const [detailError, setDetailError] = useState('');
+  const [jobCardItems, setJobCardItems] = useState([]);
   const [activeTab, setActiveTab] = useState('ALL'); // 'ALL' | 'IN_PRODUCTION' | 'QC_INSPECTION' | 'COMPLETED'
   const [projectFilter, setProjectFilter] = useState('All');
   const [dateFrom, setDateFrom] = useState('');
@@ -469,6 +503,24 @@ const ProductionPage = () => {
     return jobCards.filter(isJobCardAssignedToMe);
   }, [jobCards, isEmployeeView, myEmpId, myName]);
 
+  const backToJobCards = () => {
+    if (routeJobCardNumber) {
+      navigate('/production');
+      return;
+    }
+    setSelectedJC(null);
+    setMode('list');
+  };
+
+  const cancelJobCardEdit = () => {
+    if (routeJobCardNumber && selectedJC) {
+      setFormData(normalizeProductionCard(selectedJC));
+      setMode('view');
+      return;
+    }
+    backToJobCards();
+  };
+
   // PostgreSQL is authoritative for production records.
   const loadProductionData = async () => {
     setLoading(true);
@@ -491,6 +543,51 @@ const ProductionPage = () => {
 
   useEffect(() => {
     let active = true;
+    if (!routeJobCardNumber) {
+      setDetailLoading(false);
+      setDetailError('');
+      setJobCardItems([]);
+      if (!location.state?.viewJobCard) {
+        setSelectedJC(null);
+        setMode('list');
+      }
+      return () => { active = false; };
+    }
+
+    setMode('view');
+    setSelectedJC(null);
+    setJobCardItems([]);
+    setDetailError('');
+    setDetailLoading(true);
+    const loadDetail = async () => {
+      try {
+        const record = await getJobCard(routeJobCardNumber);
+        if (!record || record.jobCardNumber !== routeJobCardNumber) {
+          throw new Error(`Job Card ${routeJobCardNumber} was not found.`);
+        }
+        let items = [];
+        try {
+          items = await getJobCardItems(routeJobCardNumber);
+        } catch {
+          // A missing material snapshot or optional read permission must not hide the Job Card.
+        }
+        if (!active) return;
+        setSelectedJC(normalizeProductionCard(record));
+        setJobCardItems(Array.isArray(items) ? items : []);
+      } catch (error) {
+        if (!active) return;
+        setSelectedJC(null);
+        setDetailError(error.message || `Job Card ${routeJobCardNumber} could not be loaded.`);
+      } finally {
+        if (active) setDetailLoading(false);
+      }
+    };
+    void loadDetail();
+    return () => { active = false; };
+  }, [routeJobCardNumber, location.state]);
+
+  useEffect(() => {
+    let active = true;
     listMasters('machines')
       .then(() => { if (active) setMachineMasterError(''); })
       .catch((error) => { if (active) setMachineMasterError(`Machine master could not be loaded from PostgreSQL: ${error.message}`); });
@@ -499,7 +596,7 @@ const ProductionPage = () => {
 
   useEffect(() => {
     let active = true;
-    Promise.all([listSalesOrders(), getCustomerPurchaseOrders()])
+    Promise.all([listProductionSalesOrderReferences(), listProductionCustomerOrderReferences()])
       .then(([orders, pos]) => {
         if (!active) return;
         setSalesOrders(orders);
@@ -574,11 +671,10 @@ const ProductionPage = () => {
         }
       }));
       setMode('create');
-    } else if (location.state?.viewJobCard) {
-      setSelectedJC(normalizeRouteCard(location.state.viewJobCard));
-      setMode('view');
+    } else if (location.state?.viewJobCard?.jobCardNumber && !routeJobCardNumber) {
+      navigate(`/production/job-cards/${encodeURIComponent(location.state.viewJobCard.jobCardNumber)}`, { replace: true });
     }
-  }, [location.state]);
+  }, [location.state, navigate, routeJobCardNumber]);
 
   const [projectAutoLinkMsg, setProjectAutoLinkMsg] = useState('');
 
@@ -707,7 +803,7 @@ const ProductionPage = () => {
         ...prev,
         poNo: p.poDetails?.customerPoNumber || '',
         projectId: inheritedProjectId || prev.projectId,
-        projectName: inheritedProjectId ? getProjectNameForId(inheritedProjectId) || prev.projectName : prev.projectName,
+        projectName: inheritedProjectId ? p.poDetails?.projectName || getProjectNameForId(inheritedProjectId) || prev.projectName : prev.projectName,
         salesOrderRef: `PO: ${p.poDetails?.customerPoNumber || ''}`,
         customerName: p.customerDetails?.companyName || p.customerDetails?.customerName || '',
         partName: firstItem.itemName || '',
@@ -736,7 +832,7 @@ const ProductionPage = () => {
         ...prev,
         salesOrderRef: soRef,
         projectId: inheritedProjectId || prev.projectId,
-        projectName: inheritedProjectId ? getProjectNameForId(inheritedProjectId) || prev.projectName : prev.projectName,
+        projectName: inheritedProjectId ? p.soDetails?.projectName || getProjectNameForId(inheritedProjectId) || prev.projectName : prev.projectName,
         customerName: p.customerDetails?.companyName || p.customerDetails?.customerName || '',
         partName: firstItem.itemName || '',
         drawingNumber: firstItem.drawingNo || '',
@@ -1032,8 +1128,8 @@ const ProductionPage = () => {
         ? await updateJobCard(existing.jobCardNumber, Number(existing.version) || 1, record)
         : await createJobCard(record, newCreateToken());
       await loadProductionData();
-      setSelectedJC(normalizeRouteCard(result.record));
-      setFormData(normalizeRouteCard(result.record));
+      setSelectedJC(normalizeProductionCard(result.record));
+      setFormData(normalizeProductionCard(result.record));
       setMode('view');
     } catch (err) {
       alert(err.message || 'Could not save the Job Card to PostgreSQL.');
@@ -1194,14 +1290,14 @@ const ProductionPage = () => {
             {mode === 'create'
               ? 'Issue Production Job Card'
               : mode === 'view'
-              ? `Job Card: ${selectedJC?.jobCardNumber || ''}`
+              ? `Job Card: ${selectedJC?.jobCardNumber || routeJobCardNumber || ''}`
               : 'Production & Quality Control (QC)'}
           </h1>
         </div>
         <div className="header-actions no-print">
           <img className="page-header-logo" src={logoUrl} alt={`${brandName} logo`} />
           {mode !== 'list' ? (
-            <button className="button-secondary" onClick={() => setMode('list')}>
+            <button className="button-secondary" onClick={backToJobCards}>
               Back to Job Cards
             </button>
           ) : (
@@ -1236,6 +1332,15 @@ const ProductionPage = () => {
 
       {loading && <div className="form-error" style={{ marginBottom: '12px' }}>Loading production data from PostgreSQL…</div>}
       {loadError && <div className="form-error" style={{ marginBottom: '12px' }}>{loadError}</div>}
+      {routeJobCardNumber && detailLoading && <div role="status" style={{ marginBottom: '12px' }}>Loading Job Card {routeJobCardNumber} from PostgreSQL…</div>}
+      {routeJobCardNumber && detailError && (
+        <div role="alert" className="form-error" data-testid="job-card-detail-error" style={{ marginBottom: '12px' }}>
+          <div>Could not load Job Card {routeJobCardNumber}: {detailError}</div>
+          <button type="button" className="button-secondary" onClick={() => navigate('/production')} style={{ marginTop: '10px' }}>
+            Back to Production
+          </button>
+        </div>
+      )}
       {machineMasterError && <div role="alert" className="form-error" style={{ marginBottom: '12px' }}>{machineMasterError}</div>}
 
       {(mode !== 'list' || selectedJC?.drawingNumber || formData?.drawingNumber) && (
@@ -1615,17 +1720,14 @@ const ProductionPage = () => {
                             <div style={{ display: 'flex', gap: '6px' }}>
                               <button
                                 className="button-small"
-                                onClick={() => {
-                                  setSelectedJC(normalizeRouteCard(jc));
-                                  setMode('view');
-                                }}
+                                onClick={() => navigate(`/production/job-cards/${encodeURIComponent(jc.jobCardNumber)}`)}
                               >
                                     View Job Card
                               </button>
                               <button
                                 className="button-small"
                                 onClick={() => {
-                                  setFormData(normalizeRouteCard(jc));
+                                  setFormData(normalizeProductionCard(jc));
                                   setMode('create');
                                 }}
                               >
@@ -2948,7 +3050,7 @@ const ProductionPage = () => {
             </div>
 
             <div className="form-actions">
-              <button type="button" className="button-secondary" onClick={() => setMode('list')}>
+              <button type="button" className="button-secondary" onClick={cancelJobCardEdit}>
                 Cancel
               </button>
               <button type="submit" className="button-primary">
@@ -2959,7 +3061,7 @@ const ProductionPage = () => {
         )}
 
         {mode === 'view' && selectedJC && (
-          <div>
+          <div data-testid="job-card-detail">
             <div className="no-print" style={{ display: 'flex', gap: '10px', marginBottom: '20px', justifyContent: 'flex-end', alignItems: 'center', flexWrap: 'wrap' }}>
               {canRequestDispatch && selectedJC.status === 'Completed' && String(selectedJC.qualityControl?.finalQC?.disposition || '').toLowerCase() === 'pass' && !dispatchRequests.some((request) => request.jobCardNumber === selectedJC.jobCardNumber) && (
                 <button
@@ -3004,6 +3106,7 @@ const ProductionPage = () => {
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: '14px', fontSize: '12.5px', color: '#334155' }}>
                     <span><strong>Project:</strong> {selectedJC.projectId ? `${selectedJC.projectId}${selectedJC.projectName ? ` — ${selectedJC.projectName}` : ''}` : '-'}</span>
                     <span><strong>Customer:</strong> {selectedJC.customer || selectedJC.customerName || '-'}</span>
+                    <span><strong>Sales Order:</strong> {selectedJC.salesOrderRef || selectedJC.soNumber || '-'}</span>
                     <span><strong>Part:</strong> {selectedJC.partName || '-'}</span>
                     <span>
                       <strong>Drawing No:</strong> {selectedJC.drawingNumber || '-'}{' '}
@@ -3020,11 +3123,14 @@ const ProductionPage = () => {
                       )}
                     </span>
                     <span><strong>Qty:</strong> {selectedJC.orderQuantity} Nos</span>
+                    <span><strong>Status:</strong> {selectedJC.status || '-'}</span>
+                    <span><strong>Assigned To:</strong> {selectedJC.assignedEmployeeName || selectedJC.assignedTo || '-'}</span>
+                    <span><strong>Produced / Accepted / Rejected:</strong> {selectedJC.producedQuantity ?? 0} / {selectedJC.acceptedQuantity ?? 0} / {selectedJC.rejectedQuantity ?? 0} Nos</span>
                   </div>
-                  {(selectedJC.attachments || []).length > 0 && (
+                  {(Array.isArray(selectedJC.attachments) ? selectedJC.attachments : []).length > 0 && (
                     <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center', marginTop: '8px' }}>
                       <span style={{ fontSize: '11.5px', color: '#64748b', fontWeight: 600 }}>ATTACHMENTS</span>
-                      {selectedJC.attachments.map((a) => (
+                      {(Array.isArray(selectedJC.attachments) ? selectedJC.attachments : []).map((a) => (
                         <button
                           key={a.id}
                           type="button"
@@ -3038,6 +3144,25 @@ const ProductionPage = () => {
                       ))}
                     </div>
                   )}
+                </div>
+
+                <div style={{ marginBottom: '14px' }}>
+                  <h4 style={{ margin: '0 0 8px', fontSize: '13px', color: '#1e293b' }}>BOM &amp; Material Snapshot</h4>
+                  <div style={{ fontSize: '12.5px', color: '#334155', marginBottom: '8px' }}>
+                    <strong>BOM:</strong> {selectedJC.bomNumber || 'Not linked'}{selectedJC.bomVersion ? ` · Version ${selectedJC.bomVersion}` : ''}
+                  </div>
+                  {jobCardItems.length > 0 ? (
+                    <table className="route-process-table">
+                      <thead><tr><th>Material</th><th>Required Qty</th><th>Unit</th></tr></thead>
+                      <tbody>{jobCardItems.map((item, index) => (
+                        <tr key={item.id || item.lineNumber || index}>
+                          <td>{item.material_name || item.materialName || item.itemName || item.material_code || item.materialCode || '-'}</td>
+                          <td>{item.required_qty ?? item.requiredQty ?? item.quantity ?? '-'}</td>
+                          <td>{item.unit || '-'}</td>
+                        </tr>
+                      ))}</tbody>
+                    </table>
+                  ) : <span className="muted-text">No material snapshot is available for this Job Card.</span>}
                 </div>
 
                 {/* Step 1 — Turning */}

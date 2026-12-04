@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { getAllProjectsSummary, getFullProjectData } from '../utils/projectTracker.js';
+import { listEnquiries } from '../services/enquiryApi.js';
+import { buildEnquiryProjectOptions, searchEnquiryProjectOptions } from '../utils/enquiryProjectOptions.js';
 
 const ProjectIdAutocomplete = ({
   value = '',
@@ -8,26 +10,54 @@ const ProjectIdAutocomplete = ({
   placeholder = 'Type to search Project ID, Customer or PO...',
   autoLinkMsg = '',
   disabled = false,
-  excludeLegacy = true
+  excludeLegacy = true,
+  source = 'projectLifecycle'
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [allProjects, setAllProjects] = useState([]);
+  const [projectLoading, setProjectLoading] = useState(source === 'customerEnquiries');
+  const [projectLoadError, setProjectLoadError] = useState('');
   const [activeIndex, setActiveIndex] = useState(-1);
   const containerRef = useRef(null);
   const inputRef = useRef(null);
+  const enquirySource = source === 'customerEnquiries';
 
-  // Load master project summary list
+  // The quotation form uses PostgreSQL Customer Enquiries directly; other
+  // workflows retain the existing cross-module project directory.
   useEffect(() => {
-    try {
-      const list = getAllProjectsSummary();
-      setAllProjects(list || []);
-    } catch (err) {
-      console.error('Failed to load project summary list', err);
+    let active = true;
+    if (enquirySource) {
+      setProjectLoading(true);
+      setProjectLoadError('');
+      listEnquiries()
+        .then((records) => {
+          if (active) setAllProjects(buildEnquiryProjectOptions(records));
+        })
+        .catch((error) => {
+          if (!active) return;
+          setAllProjects([]);
+          setProjectLoadError(error?.message || 'Customer Enquiry Project IDs could not be loaded.');
+        })
+        .finally(() => {
+          if (active) setProjectLoading(false);
+        });
+    } else {
+      setProjectLoading(false);
+      setProjectLoadError('');
+      try {
+        const list = getAllProjectsSummary();
+        setAllProjects(list || []);
+      } catch (err) {
+        console.error('Failed to load project summary list', err);
+      }
     }
-  }, []);
+    return () => { active = false; };
+  }, [enquirySource]);
 
   // Filter projects based on input query
   const filteredProjects = useMemo(() => {
+    if (enquirySource) return searchEnquiryProjectOptions(allProjects, value);
+
     let list = allProjects;
     if (excludeLegacy) {
       list = list.filter((p) => !p.isLegacy);
@@ -48,7 +78,7 @@ const ProjectIdAutocomplete = ({
         return matchId || matchCustomer || matchCompany || matchPo || matchQuote || matchStatus || matchFy;
       })
       .slice(0, 50);
-  }, [allProjects, value, excludeLegacy]);
+  }, [allProjects, value, excludeLegacy, enquirySource]);
 
   // Handle click outside to close dropdown
   useEffect(() => {
@@ -66,7 +96,9 @@ const ProjectIdAutocomplete = ({
     const pid = project.projectId;
     if (onChange) onChange(pid);
 
-    const fullData = getFullProjectData(pid);
+    const fullData = enquirySource
+      ? { customerDetails: project.customerDetails, items: project.items }
+      : getFullProjectData(pid);
     if (onSelectProject) {
       onSelectProject(pid, fullData, project);
     }
@@ -84,10 +116,12 @@ const ProjectIdAutocomplete = ({
     if (val && val.trim()) {
       const match = allProjects.find((p) => {
         if (excludeLegacy && p.isLegacy) return false;
-        return p.projectId?.toLowerCase() === val.trim().toLowerCase();
+        return String(p.projectId || '').toLowerCase() === val.trim().toLowerCase();
       });
       if (match) {
-        const fullData = getFullProjectData(match.projectId);
+        const fullData = enquirySource
+          ? { customerDetails: match.customerDetails, items: match.items }
+          : getFullProjectData(match.projectId);
         if (onSelectProject) {
           onSelectProject(match.projectId, fullData, match);
         }
@@ -248,11 +282,21 @@ const ProjectIdAutocomplete = ({
               alignItems: 'center'
             }}
           >
-            <span>Master Projects Directory ({filteredProjects.length} matches)</span>
-            <span style={{ fontSize: '10px', color: '#94a3b8' }}>Click or Press Enter to link</span>
+            <span>{enquirySource ? 'Customer Enquiry Project IDs' : 'Master Projects Directory'} ({filteredProjects.length} matches)</span>
+            <span style={{ fontSize: '10px', color: '#94a3b8' }}>
+              Click or Press Enter to {enquirySource ? 'select' : 'link'}
+            </span>
           </div>
 
-          {filteredProjects.length > 0 ? (
+          {enquirySource && projectLoading ? (
+            <div role="status" style={{ padding: '16px 12px', textAlign: 'center', fontSize: '12px', color: '#64748b' }}>
+              Loading Customer Enquiry Project IDs...
+            </div>
+          ) : enquirySource && projectLoadError ? (
+            <div role="alert" style={{ padding: '16px 12px', textAlign: 'center', fontSize: '12px', color: '#b91c1c' }}>
+              Could not load Customer Enquiry Project IDs: {projectLoadError}
+            </div>
+          ) : filteredProjects.length > 0 ? (
             filteredProjects.map((proj, idx) => {
               const isSelected = value?.trim().toUpperCase() === proj.projectId?.toUpperCase();
               const isHighlighted = idx === activeIndex;
@@ -280,19 +324,21 @@ const ProjectIdAutocomplete = ({
                       <strong style={{ fontSize: '13px', color: proj.isLegacy ? '#b45309' : '#1e40af' }}>
                         {proj.projectId}
                       </strong>
-                      <span
-                        style={{
-                          fontSize: '10.5px',
-                          padding: '2px 7px',
-                          borderRadius: '12px',
-                          fontWeight: '700',
-                          background: proj.isLegacy ? '#fef3c7' : '#dcfce7',
-                          color: proj.isLegacy ? '#92400e' : '#166534',
-                          border: `1px solid ${proj.isLegacy ? '#fde68a' : '#bbf7d0'}`
-                        }}
-                      >
-                        {proj.isLegacy ? `📜 ${proj.fyLabel || 'Pre-ERP'}` : '⚡ Live ERP'}
-                      </span>
+                      {!enquirySource && (
+                        <span
+                          style={{
+                            fontSize: '10.5px',
+                            padding: '2px 7px',
+                            borderRadius: '12px',
+                            fontWeight: '700',
+                            background: proj.isLegacy ? '#fef3c7' : '#dcfce7',
+                            color: proj.isLegacy ? '#92400e' : '#166534',
+                            border: `1px solid ${proj.isLegacy ? '#fde68a' : '#bbf7d0'}`
+                          }}
+                        >
+                          {proj.isLegacy ? `📜 ${proj.fyLabel || 'Pre-ERP'}` : '⚡ Live ERP'}
+                        </span>
+                      )}
                     </div>
 
                     <span style={{ fontSize: '11px', color: '#64748b', fontWeight: '500' }}>
@@ -319,7 +365,9 @@ const ProjectIdAutocomplete = ({
             })
           ) : (
             <div style={{ padding: '16px 12px', textAlign: 'center', fontSize: '12px', color: '#64748b' }}>
-              No projects found matching "<strong>{value}</strong>". You can continue typing a custom Project ID.
+              {enquirySource && allProjects.length === 0
+                ? 'No Customer Enquiry Project IDs available'
+                : <>No projects found matching "<strong>{value}</strong>". You can continue typing a custom Project ID.</>}
             </div>
           )}
         </div>

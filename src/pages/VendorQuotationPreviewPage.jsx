@@ -2,7 +2,9 @@ import React, { useEffect, useState } from 'react';
 import { getCompanyLegalName, getCompanyProfile } from '../utils/companyBranding.js';
 import { useNavigate, useParams } from 'react-router-dom';
 import { generateQuotationPDF } from '../services/pdfGenerator.js';
-import { getProcurementRecord } from '../services/procurementIntakeApi.js';
+import { getProcurementRecord, getVendorQuotationRevisionHistory } from '../services/procurementIntakeApi.js';
+import { hasPermission } from '../utils/permissions.js';
+import { listProcurementDocuments, openProcurementDocument, uploadProcurementDocument } from '../services/procurementDocumentApi.js';
 import VendorQuotationPreview from '../components/VendorQuotationPreview.jsx';
 
 const PdfDownloadIcon = () => (
@@ -50,6 +52,12 @@ const VendorQuotationPreviewPage = () => {
   const [downloading, setDownloading] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
+  const [revisionHistory, setRevisionHistory] = useState({ revisions: [], activeRevisionNumber: 0 });
+  const [documents, setDocuments] = useState([]);
+  const [documentCategory, setDocumentCategory] = useState('original_vendor_quotation');
+  const [documentFile, setDocumentFile] = useState(null);
+  const [documentBusy, setDocumentBusy] = useState(false);
+  const [documentError, setDocumentError] = useState('');
   const requestedQuotationNumber = routeQuotationNumber || '';
 
   useEffect(() => {
@@ -63,10 +71,19 @@ const VendorQuotationPreviewPage = () => {
     }
     setLoading(true);
     getProcurementRecord('vendorQuotation', requestedQuotationNumber)
-      .then((record) => {
+      .then(async (record) => {
         if (!active) return;
         if (!record) throw new Error('Quotation not found.');
         setVqData(record);
+        const [historyResult, documentsResult] = await Promise.allSettled([
+          getVendorQuotationRevisionHistory(record.quotationNumber),
+          listProcurementDocuments({ quotationNumber: record.quotationNumber })
+        ]);
+        if (!active) return;
+        if (historyResult.status === 'fulfilled') setRevisionHistory(historyResult.value);
+        else setDocumentError(`Revision history could not be loaded: ${historyResult.reason.message}`);
+        if (documentsResult.status === 'fulfilled') setDocuments(documentsResult.value);
+        else setDocumentError(`Procurement documents could not be loaded: ${documentsResult.reason.message}`);
       })
       .catch((error) => {
         if (!active) return;
@@ -75,6 +92,27 @@ const VendorQuotationPreviewPage = () => {
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [requestedQuotationNumber]);
+
+  const handleUploadDocument = async () => {
+    if (!documentFile || !vqData) return;
+    try {
+      setDocumentBusy(true);
+      setDocumentError('');
+      await uploadProcurementDocument({
+        file: documentFile,
+        category: documentCategory,
+        enquiryNumber: vqData.enquiryNumber,
+        quotationNumber: vqData.quotationNumber,
+        revisionNumber: Number(vqData.activeRevisionNumber || 0)
+      });
+      setDocuments(await listProcurementDocuments({ quotationNumber: vqData.quotationNumber }));
+      setDocumentFile(null);
+    } catch (error) {
+      setDocumentError(error.message);
+    } finally {
+      setDocumentBusy(false);
+    }
+  };
 
   const handleDownloadPDF = async () => {
     if (!vqData) return;
@@ -212,6 +250,77 @@ ${getCompanyProfile().email}`;
       <div className="content-block printable">
         <VendorQuotationPreview vendorQuotation={vqData} />
       </div>
+
+      <section className="content-block no-print" aria-labelledby="vq-preview-history-title">
+        <div className="block-header">
+          <div>
+            <h2 id="vq-preview-history-title">Revision History</h2>
+            <p className="section-description">Original quotation and every submitted revision are retained as immutable snapshots.</p>
+          </div>
+          <span className="count-badge">Active: Revision {String(revisionHistory.activeRevisionNumber || 0).padStart(2, '0')}</span>
+        </div>
+        {revisionHistory.revisions.length ? (
+          <div className="history-table-wrapper vq-table-wrapper">
+            <table className="history-table">
+              <thead><tr><th>Revision</th><th>Status</th><th>Submitted By</th><th>Submitted At</th><th>Items</th><th>Total</th><th>History</th></tr></thead>
+              <tbody>
+                {revisionHistory.revisions.slice().sort((a, b) => a.revisionNumber - b.revisionNumber).map((revision) => {
+                  const lastEvent = revision.events?.[revision.events.length - 1];
+                  const snapshot = revision.snapshot || {};
+                  return (
+                    <tr key={revision.revisionNumber}>
+                      <td><strong>Revision {String(revision.revisionNumber).padStart(2, '0')}</strong>{revision.revisionNumber === revisionHistory.activeRevisionNumber ? ' · Active' : ''}</td>
+                      <td>{lastEvent?.type || 'Saved'}</td>
+                      <td>{revision.submittedBy || '—'}</td>
+                      <td>{revision.submittedAt ? new Date(revision.submittedAt).toLocaleString() : '—'}</td>
+                      <td>{snapshot.items?.length || 0}</td>
+                      <td>₹ {Number(snapshot.totalWithTax ?? snapshot.totalAmount ?? 0).toFixed(2)}</td>
+                      <td>{revision.events?.filter((event) => ['REQUESTED', 'REJECTED', 'APPROVED'].includes(event.type)).map((event) => `${event.type}${event.reason ? `: ${event.reason}` : ''}`).join(' · ') || '—'}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : <p>No revision snapshots are available.</p>}
+      </section>
+
+      <section className="content-block no-print" aria-labelledby="vq-preview-documents-title">
+        <div className="block-header"><h2 id="vq-preview-documents-title">Procurement Documents</h2></div>
+        {documentError && <p className="form-error" role="alert">{documentError}</p>}
+        {hasPermission('procurement.document.upload') && (
+          <div className="section-grid" style={{ alignItems: 'end', marginBottom: '14px' }}>
+            <div className="field-group">
+              <label htmlFor="vq-document-category">Document Category</label>
+              <select id="vq-document-category" className="action-select" value={documentCategory} onChange={(event) => setDocumentCategory(event.target.value)}>
+                <option value="original_vendor_quotation">Original vendor quotation</option>
+                <option value="revised_vendor_quotation">Revised vendor quotation</option>
+                <option value="vendor_communication">Vendor email / communication</option>
+                <option value="technical_specification">Technical specification</option>
+                <option value="rfq">RFQ document</option>
+                <option value="rejection">Rejection-related document</option>
+                <option value="price_comparison">Price comparison</option>
+                <option value="approval">Approval-related document</option>
+              </select>
+            </div>
+            <div className="field-group">
+              <label htmlFor="vq-document-file">File</label>
+              <input id="vq-document-file" type="file" onChange={(event) => setDocumentFile(event.target.files?.[0] || null)} />
+            </div>
+            <button type="button" className="button-primary" onClick={handleUploadDocument} disabled={!documentFile || documentBusy}>{documentBusy ? 'Uploading...' : 'Upload Document'}</button>
+          </div>
+        )}
+        {documents.length ? (
+          <ul>
+            {documents.map((document) => (
+              <li key={document.id}>
+                <button type="button" className="button-secondary button-small" onClick={() => openProcurementDocument(document.id).catch((error) => setDocumentError(error.message))}>{document.fileName}</button>
+                {' '}· {document.category.replaceAll('_', ' ')} · Revision {document.revisionNumber ?? '—'} · {document.sizeBytes.toLocaleString()} bytes · {document.uploadedBy} · {new Date(document.uploadedAt).toLocaleString()}
+              </li>
+            ))}
+          </ul>
+        ) : <p>No procurement documents uploaded.</p>}
+      </section>
 
       <div className="preview-actions no-print" style={{ marginTop: '20px' }}>
         <button className="button-primary" onClick={handleDownloadPDF} disabled={downloading} style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>

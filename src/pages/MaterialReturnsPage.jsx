@@ -377,6 +377,13 @@ const MaterialReturnsPage = () => {
   const [loading, setLoading] = useState(true);
 
   const canCreate = hasPermission('material_return.create');
+  const canViewSalesReturns = hasPermission('invoice.view');
+  const canViewPurchaseReturns = hasPermission('purchase.supplier_invoice');
+
+  useEffect(() => {
+    if (tab === 'sales' && !canViewSalesReturns) setTab('returns');
+    if (tab === 'purchase' && !canViewPurchaseReturns) setTab('returns');
+  }, [tab, canViewSalesReturns, canViewPurchaseReturns]);
 
   useEffect(() => {
     let active = true;
@@ -386,10 +393,10 @@ const MaterialReturnsPage = () => {
     Promise.allSettled([
       getMaterialReturns(),
       getStoreIssues(),
-      listSalesReturns(),
-      listPurchaseReturns(),
-      listCustomerInvoices(),
-      listSupplierInvoicesFromPostgres()
+      canViewSalesReturns ? listSalesReturns() : Promise.resolve([]),
+      canViewPurchaseReturns ? listPurchaseReturns() : Promise.resolve([]),
+      canViewSalesReturns ? listCustomerInvoices() : Promise.resolve([]),
+      canViewPurchaseReturns ? listSupplierInvoicesFromPostgres() : Promise.resolve([])
     ])
       .then((results) => {
         if (!active) return;
@@ -409,7 +416,7 @@ const MaterialReturnsPage = () => {
       })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [refreshTick]);
+  }, [refreshTick, canViewSalesReturns, canViewPurchaseReturns]);
 
   const filtered = useMemo(() => {
     const q = search.toLowerCase().trim();
@@ -482,8 +489,8 @@ const MaterialReturnsPage = () => {
 
       <div className="tab-nav">
         <button type="button" className={`tab-link ${tab === 'returns' ? 'active' : ''}`} onClick={() => { setTab('returns'); setMode('list'); setViewNumber(null); }}>Store Returns</button>
-        <button type="button" className={`tab-link ${tab === 'sales' ? 'active' : ''}`} onClick={() => { setTab('sales'); setMode('list'); setViewNumber(null); }}>Sales Returns</button>
-        <button type="button" className={`tab-link ${tab === 'purchase' ? 'active' : ''}`} onClick={() => { setTab('purchase'); setMode('list'); setViewNumber(null); }}>Purchase Returns</button>
+        {canViewSalesReturns && <button type="button" className={`tab-link ${tab === 'sales' ? 'active' : ''}`} onClick={() => { setTab('sales'); setMode('list'); setViewNumber(null); }}>Sales Returns</button>}
+        {canViewPurchaseReturns && <button type="button" className={`tab-link ${tab === 'purchase' ? 'active' : ''}`} onClick={() => { setTab('purchase'); setMode('list'); setViewNumber(null); }}>Purchase Returns</button>}
         <button type="button" className={`tab-link ${tab === 'audit' ? 'active' : ''}`} onClick={() => { setTab('audit'); setMode('list'); setViewNumber(null); }}>Audit Trail</button>
       </div>
 

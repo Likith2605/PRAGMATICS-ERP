@@ -1,17 +1,18 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  Archive, ArrowDownLeft, Building2, Boxes, CircleAlert, ClipboardCheck, ClipboardList, FileCheck2,
-  FileClock, FileText, Package, PackageCheck, PackageOpen, ReceiptText, RotateCcw,
-  ShoppingCart, Truck, Users
+  Archive, ArrowDownLeft, Building2, CircleAlert, ClipboardList, FileCheck2,
+  FileClock, FileText, PackageCheck, PackageOpen, ReceiptText, RotateCcw,
+  ShoppingCart, Users
 } from 'lucide-react';
 import NotificationsPanel from '../components/NotificationsPanel.jsx';
-import { getCurrentUserInfo } from '../utils/permissions.js';
-import { listProcurementRecords, listPurchaseOrders, listPurchaseIndentQualityChecks } from '../services/procurementIntakeApi.js';
+import { getCurrentUserInfo, hasPermission } from '../utils/permissions.js';
+import { listProcurementRecords, listPurchaseOrders } from '../services/procurementIntakeApi.js';
 import { listMaterialReceiptQualityChecksApi, listMaterialReceiptsApi } from '../services/materialReceiptApi.js';
 import { getWorkflowDashboard, getSalesOrdersWithMaterialStatus } from '../utils/workflowService.js';
 import { getRequirementsAwaitingStoreReview, getRequirementSummary } from '../utils/productionRequirementService.js';
 import { listInventoryItems, listAllStockLedger } from '../services/inventoryApi.js';
+import { listProductionInventoryItems, listProductionSalesOrderReferences } from '../services/productionApi.js';
 import { getStoreIssues } from '../services/storeApi.js';
 import { listSalesOrders } from '../services/salesOrderApi.js';
 import { listModuleRecords } from '../services/moduleRecordsApi.js';
@@ -257,17 +258,18 @@ const PurchaseDashboardContent = ({ dash, indents, recentTransactions, supplierC
   );
 };
 
-const StoreMetric = ({ icon: Icon, label, value, note, tone = 'default', onClick }) => (
-  <button type="button" className={`store-metric store-metric--${tone}`} onClick={onClick}>
-    <span className="store-metric-heading">{label}<Icon size={17} strokeWidth={1.75} aria-hidden="true" /></span>
-    <strong className="store-metric-value">{value}</strong>
-    <span className="store-metric-note">{note}</span>
-  </button>
+const StoreSummary = ({ items }) => (
+  <section className="content-block store-summary" aria-label="Store workflow summary">
+    {items.map(({ label, value }) => (
+      <span className="store-summary-item" key={label}>{label}: <strong>{value}</strong></span>
+    ))}
+  </section>
 );
 
-const StorePanel = ({ icon: Icon, title, note, children }) => (
-  <section className="content-block store-panel">
-    <div className="store-panel-heading"><div><Icon size={18} strokeWidth={1.75} aria-hidden="true" /><div><h2>{title}</h2>{note && <p>{note}</p>}</div></div></div>
+const StoreSection = ({ title, note, children }) => (
+  <section className="content-block store-section">
+    <h2>{title}</h2>
+    {note && <p>{note}</p>}
     {children}
   </section>
 );
@@ -279,90 +281,138 @@ const StoreDataTable = ({ columns, rows, empty, children }) => (
   </table></div>
 );
 
-const StoreDashboardContent = ({ dash, receipts, inventory, issues, transactions, navigate }) => {
-  const pendingMRNs = dash.store.sections.receiptsAwaitingQC || [];
+const StoreDashboardContent = ({ dash, awaitingReqs, indents, receipts, inventory, issues, transactions, navigate }) => {
   const pendingQC = dash.quality.awaitingCheck || [];
   const acceptedUnposted = dash.store.sections.acceptedAwaitingPosting || [];
+  const rejectedRows = dash.store.sections.rejectedMaterials || [];
+  const replacementRows = dash.store.sections.replacementAwaitingReceipt || [];
   const dateRank = (date) => { const parsed = Date.parse(date || ''); return Number.isFinite(parsed) ? parsed : 0; };
-  const recentReceipts = [...receipts].sort((a, b) => dateRank(b.receiptDate) - dateRank(a.receiptDate)).slice(0, 8);
-  const supplierRows = [...receipts.reduce((map, receipt) => {
-    const supplier = receipt.vendor || receipt.vendorName || 'Supplier not recorded';
-    const row = map.get(supplier) || { supplier, receipts: 0, lines: 0, latest: '' };
-    row.receipts += 1;
-    row.lines += (receipt.items || []).length;
-    if (dateRank(receipt.receiptDate) > dateRank(row.latest)) row.latest = receipt.receiptDate || '';
-    map.set(supplier, row);
-    return map;
-  }, new Map()).values()].sort((a, b) => b.receipts - a.receipts).slice(0, 8);
-  const stockValue = inventory.reduce((sum, item) => sum + (Number(item.currentQty) || 0) * (Number(item.unitCost) || 0), 0);
-  const stockedItems = inventory.filter((item) => (Number(item.currentQty) || 0) > 0).length;
-  const reorderItems = inventory.filter((item) => (Number(item.currentQty) || 0) <= (Number(item.minReorderLevel) || 0)).length;
-  const recentIssues = [...issues].sort((a, b) => String(b.issueDate || '').localeCompare(String(a.issueDate || ''))).slice(0, 6);
-  const recentTransactions = transactions.slice(0, 8);
+  const sortedReceipts = [...receipts].sort((a, b) => dateRank(b.receiptDate || b.dateReceived) - dateRank(a.receiptDate || a.dateReceived));
+  const sortedIssues = [...issues].sort((a, b) => String(b.issueDate || '').localeCompare(String(a.issueDate || '')));
+  const totalQty = (items, field) => (items || []).reduce((sum, item) => sum + (Number(item[field]) || 0), 0);
+  const summaryItems = [
+    { label: 'Pending Item Requirements', value: awaitingReqs.length },
+    { label: 'Pending Purchase Indents', value: dash.store.indentsSubmitted },
+    { label: 'Material Receipts', value: dash.store.receipts },
+    { label: 'Pending Quality Inspection', value: dash.store.pendingQC },
+    { label: 'Inventory Posting Pending', value: dash.store.acceptedAwaitingPosting },
+    { label: 'Rejected Materials', value: dash.store.rejectedMaterials }
+  ];
+  const exceptionRows = [
+    ...rejectedRows.map((row) => ({
+      key: `rejection:${row.rejectionNumber}`,
+      type: 'Rejected Material',
+      reference: row.rejectionNumber,
+      po: row.poNumber || '—',
+      projectId: row.projectId || '—',
+      party: row.vendor || '—',
+      quantity: row.rejectedQty,
+      status: row.status,
+      route: '/material-receipts',
+      state: { rejectionNumber: row.rejectionNumber },
+      action: 'Open Rejection'
+    })),
+    ...replacementRows.map((row) => ({
+      key: `replacement:${row.indentNumber}`,
+      type: 'Replacement Indent',
+      reference: row.indentNumber,
+      po: row.poNumber || '—',
+      projectId: row.projectId || '—',
+      party: '—',
+      quantity: row.purchaseQty,
+      status: row.status,
+      route: '/purchase-indents',
+      state: { openIndent: row.indentNumber },
+      action: 'Open Indent'
+    }))
+  ];
 
   return (
     <div className="store-dashboard-content">
-      <section className="store-metric-section" aria-labelledby="store-position-title">
-        <div className="store-section-heading"><div><h2 id="store-position-title">Material position</h2><p>Current inventory, receipts, inspection and issue status</p></div></div>
-        <div className="store-metric-grid">
-          <StoreMetric icon={Boxes} label="Material records" value={inventory.length} note="Items in inventory" onClick={() => navigate('/store/inventory')} />
-          <StoreMetric icon={Package} label="Materials in stock" value={stockedItems} note="Records with available quantity" onClick={() => navigate('/store/inventory')} />
-          <StoreMetric icon={CircleAlert} label="At or below reorder level" value={reorderItems} note="Materials requiring stock review" tone={reorderItems ? 'attention' : 'default'} onClick={() => navigate('/store/inventory')} />
-          <StoreMetric icon={ReceiptText} label="Inventory value" value={`₹${stockValue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`} note="Current quantity × unit cost" onClick={() => navigate('/store/inventory')} />
-          <StoreMetric icon={PackageOpen} label="Pending MRN / receipt QC" value={pendingMRNs.length} note="Receipts waiting for inspection" tone={pendingMRNs.length ? 'attention' : 'default'} onClick={() => navigate('/material-receipts')} />
-          <StoreMetric icon={ClipboardCheck} label="Pending quality inspection" value={pendingQC.length} note="Receipt and indent inspections" tone={pendingQC.length ? 'attention' : 'default'} onClick={() => navigate('/quality-checks')} />
-          <StoreMetric icon={PackageCheck} label="Approved, awaiting stock posting" value={acceptedUnposted.length} note="Quality approved material" tone={acceptedUnposted.length ? 'attention' : 'default'} onClick={() => navigate('/quality-checks')} />
-          <StoreMetric icon={Truck} label="Material receipts" value={dash.store.receipts} note="Receipts recorded" onClick={() => navigate('/material-receipts')} />
-          <StoreMetric icon={ArrowDownLeft} label="Material issues" value={issues.length} note="Issue records on file" onClick={() => navigate('/store/issues')} />
-        </div>
-      </section>
+      <StoreSummary items={summaryItems} />
 
-      <StorePanel icon={PackageOpen} title="Pending Material Receipt Notes" note="Receipts held for quality inspection; inventory changes only after QC approval and posting">
-        <StoreDataTable columns={['MRN / Receipt', 'Date', 'PO', 'Supplier', 'Received Qty', 'Status', 'Action']} rows={pendingMRNs} empty="No material receipt is waiting for quality inspection.">
+      <StoreSection title="A. Item Requirements" note="Production requirements waiting for Store stock review">
+        <StoreDataTable columns={['Requirement', 'Project ID', 'Production Job', 'Customer', 'Date', 'Items', 'Status', 'Action']} rows={awaitingReqs} empty="No Item Requirement is awaiting Store review.">
+          {(rows) => rows.map((row) => <tr key={row.requirementNumber}>
+            <td><strong>{row.requirementNumber}</strong></td><td>{row.projectId || '—'}</td><td>{row.productionJob || '—'}</td><td>{row.customer || '—'}</td><td>{row.requirementDate || '—'}</td><td>{row.items?.length || 0}</td><td><span className={badgeClass(row.status)}>{row.status}</span></td>
+            <td><button className="button-small button-secondary" onClick={() => navigate('/store/item-requirements', { state: { requirementNumber: row.requirementNumber } })}>Open</button></td>
+          </tr>)}
+        </StoreDataTable>
+      </StoreSection>
+
+      <StoreSection title="B. Purchase Indents" note="Indents raised from Store shortages and their procurement status">
+        <StoreDataTable columns={['Indent', 'Date', 'SO', 'Project ID', 'Customer', 'Materials', 'Status', 'PO', 'Action']} rows={indents} empty="No purchase indents are on record.">
+          {(rows) => rows.map((row) => <tr key={row.indentNumber}>
+            <td><strong>{row.indentNumber}</strong></td><td>{row.indentDate || '—'}</td><td>{row.soNumber || '—'}</td><td>{row.projectId || '—'}</td><td>{row.customer || '—'}</td><td>{row.items?.length || 0}</td><td><span className={badgeClass(row.status)}>{row.status}</span></td><td>{row.poNumber || '—'}</td>
+            <td><button className="button-small button-secondary" onClick={() => navigate('/purchase-indents', { state: { openIndent: row.indentNumber } })}>Open</button></td>
+          </tr>)}
+        </StoreDataTable>
+      </StoreSection>
+
+      <StoreSection title="C. Material Receipts" note="Receipts recorded against purchase orders and their inspection / posting status">
+        <StoreDataTable columns={['Receipt', 'Date', 'PO', 'Project ID', 'Supplier', 'Received Qty', 'QC / Inventory', 'Action']} rows={sortedReceipts} empty="No material receipts are on record.">
           {(rows) => rows.map((row) => <tr key={row.receiptNumber}>
-            <td><strong>{row.receiptNumber}</strong></td><td>{row.dateReceived || '—'}</td><td>{row.poNumber || '—'}</td><td>{row.vendor || '—'}</td><td>{row.receivedQty}</td><td><span className={badgeClass(row.status)}>{row.status}</span></td>
+            <td><strong>{row.receiptNumber}</strong></td><td>{row.receiptDate || row.dateReceived || '—'}</td><td>{row.poNumber || '—'}</td><td>{row.projectId || '—'}</td><td>{row.vendor || row.vendorName || '—'}</td><td>{totalQty(row.items, 'receivedQty')}</td><td><span className={badgeClass(row.postedToInventory ? 'Posted' : row.qcStatus || 'Pending QC')}>{row.postedToInventory ? 'Posted' : row.qcStatus || 'Pending QC'}</span></td>
             <td><button className="button-small button-secondary" onClick={() => navigate('/material-receipts', { state: { openReceipt: row.receiptNumber } })}>Open MRN</button></td>
           </tr>)}
         </StoreDataTable>
-      </StorePanel>
+      </StoreSection>
 
-      <StorePanel icon={ClipboardCheck} title="Pending Quality Inspection" note="Incoming receipts and purchase indent inspections">
-        <StoreDataTable columns={['Source', 'Receipt / Indent', 'PO', 'Project ID', 'Supplier', 'Quantity', 'Status', 'Action']} rows={pendingQC} empty="No material is awaiting quality inspection.">
+      <StoreSection title="D. Quality Inspection" note="Incoming receipts waiting for inspection">
+        <StoreDataTable columns={['Source', 'Receipt', 'PO', 'Project ID', 'Supplier', 'Quantity', 'Status', 'Action']} rows={pendingQC} empty="No material is awaiting quality inspection.">
           {(rows) => rows.map((row, index) => <tr key={`${row.reference}-${index}`}>
             <td>{row.source}</td><td><strong>{row.reference}</strong></td><td>{row.poNumber || '—'}</td><td>{row.projectId || '—'}</td><td>{row.vendor || '—'}</td><td>{row.quantity}</td><td><span className={badgeClass(row.status)}>{row.status}</span></td>
             <td><button className="button-small button-secondary" onClick={() => row.source === 'Material Receipt' && row.reference ? navigate(`/quality-checks?receipt=${encodeURIComponent(row.reference)}`) : navigate('/quality-checks')}>Open QC</button></td>
           </tr>)}
         </StoreDataTable>
-      </StorePanel>
+      </StoreSection>
 
-      <div className="store-dashboard-columns">
-        <StorePanel icon={ReceiptText} title="Recent material receipts" note="Latest supplier deliveries and stock posting status">
-          <StoreDataTable columns={['Receipt', 'Date', 'PO', 'Supplier', 'Quantity', 'QC / Inventory']} rows={recentReceipts} empty="No material receipts are on record.">
-            {(rows) => rows.map((receipt) => <tr key={receipt.receiptNumber}>
-              <td><button className="store-table-link" onClick={() => navigate('/material-receipts', { state: { openReceipt: receipt.receiptNumber } })}>{receipt.receiptNumber}</button></td><td>{receipt.receiptDate || '—'}</td><td>{receipt.poNumber || '—'}</td><td>{receipt.vendor || '—'}</td><td>{(receipt.items || []).reduce((sum, item) => sum + (Number(item.receivedQty) || 0), 0)}</td>
-              <td><span className={badgeClass(receipt.postedToInventory ? 'Posted' : receipt.qcStatus || 'Pending QC')}>{receipt.postedToInventory ? 'Posted' : receipt.qcStatus || 'Pending QC'}</span></td>
-            </tr>)}
-          </StoreDataTable>
-        </StorePanel>
-        <StorePanel icon={Building2} title="Supplier and receipt summary" note="Receipt volume grouped by recorded supplier">
-          <StoreDataTable columns={['Supplier', 'Receipts', 'Receipt Lines', 'Latest Receipt']} rows={supplierRows} empty="Supplier receipt information will appear when receipts are recorded.">
-            {(rows) => rows.map((row) => <tr key={row.supplier}><td>{row.supplier}</td><td>{row.receipts}</td><td>{row.lines}</td><td>{row.latest || '—'}</td></tr>)}
-          </StoreDataTable>
-        </StorePanel>
-      </div>
+      <StoreSection title="E. Inventory Posting" note="Quality-approved material still awaiting stock posting">
+        <StoreDataTable columns={['QC No', 'PO', 'Project ID', 'Accepted Qty', 'Status', 'Action']} rows={acceptedUnposted} empty="All approved material has been posted to Inventory.">
+          {(rows) => rows.map((row) => <tr key={row.qcNumber}>
+            <td><strong>{row.qcNumber}</strong></td><td>{row.poNumber || '—'}</td><td>{row.projectId || '—'}</td><td>{row.acceptedQty}</td><td><span className={badgeClass(row.status)}>{row.status}</span></td>
+            <td><button className="button-small button-secondary" onClick={() => navigate('/quality-checks', { state: { qcNumber: row.qcNumber } })}>Open QC</button></td>
+          </tr>)}
+        </StoreDataTable>
+      </StoreSection>
 
-      <div className="store-dashboard-columns">
-        <StorePanel icon={ArrowDownLeft} title="Recent material issues" note="Issues linked to production material requests">
-          <StoreDataTable columns={['Issue', 'Date', 'Material Request', 'Project ID', 'Lines', 'Receiver']} rows={recentIssues} empty="No material issues are on record.">
-            {(rows) => rows.map((issue) => <tr key={issue.issueNumber}><td><button className="store-table-link" onClick={() => navigate('/store/issues', { state: { viewIssue: issue.issueNumber } })}>{issue.issueNumber}</button></td><td>{issue.issueDate || '—'}</td><td>{issue.mrNumber || '—'}</td><td>{issue.projectId || '—'}</td><td>{issue.items?.length || 0}</td><td>{issue.receivedBy || '—'}</td></tr>)}
-          </StoreDataTable>
-        </StorePanel>
-        <StorePanel icon={ClipboardList} title="Recent inventory movements" note="Latest posted stock transactions">
-          <StoreDataTable columns={['Date', 'Material', 'Movement', 'Quantity', 'Reference']} rows={recentTransactions} empty="No inventory movement is on record.">
-            {(rows) => rows.map((transaction, index) => <tr key={`${transaction.transactionNumber || transaction.reference}-${index}`}><td>{transaction.date || transaction.createdAt || '—'}</td><td>{transaction.itemName || transaction.itemCode || '—'}</td><td>{transactionTypeLabel(transaction)}</td><td><span className={badgeClass(transaction.type)}>{transaction.type} {transaction.quantity}</span></td><td>{transaction.reference || transaction.transactionNumber || '—'}</td></tr>)}
-          </StoreDataTable>
-        </StorePanel>
-      </div>
+      <StoreSection title="F. Rejected Materials and Replacements" note="Rejection reports and replacement indents awaiting Store follow-up">
+        <StoreDataTable columns={['Type', 'Reference', 'PO', 'Project ID', 'Supplier', 'Quantity', 'Status', 'Action']} rows={exceptionRows} empty="No rejected material or replacement is pending action.">
+          {(rows) => rows.map((row) => <tr key={row.key}>
+            <td>{row.type}</td><td><strong>{row.reference}</strong></td><td>{row.po}</td><td>{row.projectId}</td><td>{row.party}</td><td>{row.quantity}</td><td><span className={badgeClass(row.status)}>{row.status}</span></td>
+            <td><button className="button-small button-secondary" onClick={() => navigate(row.route, { state: row.state })}>{row.action}</button></td>
+          </tr>)}
+        </StoreDataTable>
+      </StoreSection>
+
+      <StoreSection title="G. Store Operations" note="Material issues, posted stock movements, and current inventory records">
+        <h3 className="store-subheading">Material issues</h3>
+        <StoreDataTable columns={['Issue', 'Date', 'Material Request', 'Project ID', 'Lines', 'Receiver', 'Action']} rows={sortedIssues} empty="No material issues are on record.">
+          {(rows) => rows.map((row) => <tr key={row.issueNumber}>
+            <td><strong>{row.issueNumber}</strong></td><td>{row.issueDate || '—'}</td><td>{row.mrNumber || '—'}</td><td>{row.projectId || '—'}</td><td>{row.items?.length || 0}</td><td>{row.receivedBy || '—'}</td>
+            <td><button className="button-small button-secondary" onClick={() => navigate('/store/issues', { state: { viewIssue: row.issueNumber } })}>Open</button></td>
+          </tr>)}
+        </StoreDataTable>
+
+        <h3 className="store-subheading">Inventory movements</h3>
+        <StoreDataTable columns={['Date', 'Material', 'Movement', 'Quantity', 'Reference']} rows={transactions} empty="No inventory movement is on record.">
+          {(rows) => rows.map((row, index) => <tr key={`${row.transactionNumber || row.reference}-${index}`}>
+            <td>{row.date || row.createdAt || '—'}</td><td>{row.itemName || row.itemCode || '—'}</td><td>{transactionTypeLabel(row)}</td><td><span className={badgeClass(row.type)}>{row.type} {row.quantity}</span></td><td>{row.reference || row.transactionNumber || '—'}</td>
+          </tr>)}
+        </StoreDataTable>
+
+        <h3 className="store-subheading">Inventory items</h3>
+        <StoreDataTable columns={['Item Code', 'Item', 'Current Qty', 'Reorder Level', 'Unit Cost', 'Status']} rows={inventory} empty="No inventory items are on record.">
+          {(rows) => rows.map((row) => {
+            const currentQty = Number(row.currentQty) || 0;
+            const reorderLevel = Number(row.minReorderLevel) || 0;
+            return <tr key={row.id || row.itemCode}>
+              <td>{row.itemCode || '—'}</td><td>{row.itemName || '—'}</td><td>{currentQty}</td><td>{reorderLevel}</td><td>{row.unitCost ?? '—'}</td>
+              <td><span className={badgeClass(currentQty <= reorderLevel ? 'Reorder' : 'In Stock')}>{currentQty <= reorderLevel ? 'Reorder' : 'In Stock'}</span></td>
+            </tr>;
+          })}
+        </StoreDataTable>
+      </StoreSection>
     </div>
   );
 };
@@ -370,38 +420,57 @@ const StoreDashboardContent = ({ dash, receipts, inventory, issues, transactions
 const EMPTY_WORKFLOW_DATA = {
   indents: [], enquiries: [], quotations: [], purchaseOrders: [], receipts: [],
   salesOrders: [], availabilityChecks: [], qualityChecks: [], rejections: [],
-  inventoryItems: [], stockTransactions: [], storeIssues: [], requirements: []
+  inventoryItems: [], stockTransactions: [], storeIssues: [], requirements: [], loadErrors: []
+};
+
+const loadDashboardSource = async (label, allowed, load, errors) => {
+  if (!allowed) return [];
+  try {
+    return await load();
+  } catch (error) {
+    errors.push(`${label}: ${error.message || 'request failed'}`);
+    return [];
+  }
 };
 
 const loadWorkflowDashboardData = async () => {
+  const canRead = (...permissions) => permissions.some((permission) => hasPermission(permission));
+  const errors = [];
+  const canReadInventory = canRead('store.module', 'inventory.view', 'inventory.transaction.view', 'inventory.adjust');
+  const canReadProductionInventory = !canReadInventory && hasPermission('production.view');
   const [indents, enquiries, quotations, purchaseOrders, receipts, salesOrders,
-    availabilityChecks, recordChecks, receiptChecks, indentChecks, rejections,
+    availabilityChecks, recordChecks, receiptChecks, rejections,
     inventoryRows, ledgerRows, storeIssues, requirements] = await Promise.all([
-    listProcurementRecords('purchaseIndent'),
-    listProcurementRecords('vendorEnquiry'),
-    listProcurementRecords('vendorQuotation'),
-    listPurchaseOrders(),
-    listMaterialReceiptsApi(),
-    listSalesOrders(),
-    listAvailabilityChecks(),
-    listModuleRecords('qualityChecks'),
-    listMaterialReceiptQualityChecksApi(),
-    listPurchaseIndentQualityChecks(),
-    listModuleRecords('rejectionReports'),
-    listInventoryItems(),
-    listAllStockLedger(),
-    getStoreIssues(),
-    listRequirements()
+    loadDashboardSource('Purchase Indents', hasPermission('indent.view'), () => listProcurementRecords('purchaseIndent'), errors),
+    loadDashboardSource('Vendor Enquiries', hasPermission('purchase_request.view'), () => listProcurementRecords('vendorEnquiry'), errors),
+    loadDashboardSource('Vendor Quotations', hasPermission('purchase_request.view'), () => listProcurementRecords('vendorQuotation'), errors),
+    loadDashboardSource('Purchase Orders', canRead('purchase.order', 'purchase.order.receipt.view'), listPurchaseOrders, errors),
+    loadDashboardSource('Material Receipts', hasPermission('receipt.view'), listMaterialReceiptsApi, errors),
+    loadDashboardSource('Sales Order references', hasPermission('sales_order.view'), listSalesOrders, errors)
+      .then(async (records) => records.length || !hasPermission('production.view')
+        ? records
+        : loadDashboardSource('Production Sales Order references', true, listProductionSalesOrderReferences, errors)),
+    loadDashboardSource('Availability Checks', canRead('sales_order.view', 'store.module'), listAvailabilityChecks, errors),
+    loadDashboardSource('Quality Checks', canRead('production.qc.view', 'receipt.view'), () => listModuleRecords('qualityChecks'), errors),
+    loadDashboardSource('Receipt Quality Checks', canRead('production.qc.view', 'receipt.view'), listMaterialReceiptQualityChecksApi, errors),
+    loadDashboardSource('Rejection Reports', canRead('rejection.view', 'receipt.view'), () => listModuleRecords('rejectionReports'), errors),
+    loadDashboardSource('Inventory Items', canReadInventory, listInventoryItems, errors)
+      .then(async (records) => canReadProductionInventory
+        ? loadDashboardSource('Production Inventory Availability', true, listProductionInventoryItems, errors)
+        : records),
+    loadDashboardSource('Inventory Movements', canRead('inventory.transaction.view', 'material_issue.view'), listAllStockLedger, errors),
+    loadDashboardSource('Store Issues', canRead('store.module', 'material_issue.view', 'production.view'), getStoreIssues, errors),
+    loadDashboardSource('Production Requirements', canRead('production.view', 'job_card.view', 'store.module'), listRequirements, errors)
   ]);
   return {
     indents, enquiries, quotations, purchaseOrders, receipts, salesOrders,
     availabilityChecks: Array.isArray(availabilityChecks) ? availabilityChecks : [],
-    qualityChecks: [...new Map([...recordChecks, ...receiptChecks, ...indentChecks]
+    qualityChecks: [...new Map([...recordChecks, ...receiptChecks]
       .map((record) => [String(record.qcNumber || record.id || ''), record])).values()],
     rejections,
     inventoryItems: inventoryRows.map(normalizeInventoryItem),
     stockTransactions: ledgerRows.map(normalizeStockLedgerEntry),
-    storeIssues, requirements
+    storeIssues, requirements, loadErrors: errors
   };
 };
 
@@ -416,7 +485,13 @@ const WorkflowDashboardPage = () => {
     setLoading(true);
     setDashboardLoadError('');
     loadWorkflowDashboardData()
-      .then((data) => { if (active) setSourceData(data); })
+      .then((data) => {
+        if (!active) return;
+        setSourceData(data);
+        setDashboardLoadError(data.loadErrors.length
+          ? `Some dashboard data could not be loaded from PostgreSQL: ${data.loadErrors.join('; ')}`
+          : '');
+      })
       .catch((error) => {
         if (!active) return;
         setSourceData(EMPTY_WORKFLOW_DATA);
@@ -559,8 +634,8 @@ const WorkflowDashboardPage = () => {
       </div>
 
       {loading ? <div role="status" className="content-block">Loading dashboard data from PostgreSQL...</div>
-        : dashboardLoadError ? <div role="alert" className="form-error">{dashboardLoadError}</div>
-          : <>
+        : <>
+      {dashboardLoadError && <div role="alert" className="form-error">{dashboardLoadError}</div>}
 
       {isAdmin && (
         <>
@@ -713,7 +788,7 @@ const WorkflowDashboardPage = () => {
         </>
       )}
 
-      {isStore && <StoreDashboardContent dash={dash} receipts={receipts} inventory={storeInventory} issues={storeIssues} transactions={stockTransactions} navigate={navigate} />}
+      {isStore && <StoreDashboardContent dash={dash} awaitingReqs={awaitingReqs} indents={indents} receipts={receipts} inventory={storeInventory} issues={storeIssues} transactions={stockTransactions} navigate={navigate} />}
 
       {isPurchase && <PurchaseDashboardContent dash={dash} indents={indents} recentTransactions={purchaseActivity} supplierCount={supplierCount} navigate={navigate} />}
 

@@ -1,5 +1,6 @@
 import express from 'express';
 import cors from 'cors';
+import { createCorsOptions } from './server/corsConfig.js';
 import nodemailer from 'nodemailer';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
@@ -34,6 +35,7 @@ import advanceRouter from './server/advanceRoutes.js';
 import availabilityCheckRouter from './server/availabilityCheckRoutes.js';
 import employeeRouter from './server/employeeRoutes.js';
 import departmentRoleCatalogRouter from './server/departmentRoleCatalogRoutes.js';
+import notificationRouter from './server/notificationRoutes.js';
 import { checkDatabase, closeDatabase, runMigrations, getMigrationStatus, hasDatabaseConfiguration } from './server/database.js';
 import { startQualityPullSync } from './server/qualityPullSync.js';
 import { validateEmail } from './shared/fieldValidation.js';
@@ -43,8 +45,27 @@ const __filename = fileURLToPath(
     import.meta.url);
 const __dirname = dirname(__filename);
 
+// Public health capabilities let the dev orchestrator distinguish a current API
+// process from an older process that still answers /api/health. Node does not
+// hot-reload Express routers, so a stale process can otherwise serve a new
+// frontend with missing routes and return misleading 404s.
+const hasGetRoute = (router, path) => router.stack.some((layer) =>
+  layer.route?.path === path && Boolean(layer.route.methods?.get));
+const hasPostRoute = (router, path) => router.stack.some((layer) =>
+  layer.route?.path === path && Boolean(layer.route.methods?.post));
+const apiCapabilities = Object.freeze({
+  customerPurchaseOrders: hasGetRoute(customerPurchaseOrderRouter, '/'),
+  salesOrders: hasGetRoute(salesOrderRouter, '/'),
+  inventoryCategoriesMaster: hasGetRoute(masterRouter, '/inventoryCategories'),
+  productionInventoryAvailability: hasGetRoute(productionRouter, '/inventory-availability'),
+  productionSalesOrderReferences: hasGetRoute(productionRouter, '/sales-order-references'),
+  postgresNotifications: hasGetRoute(notificationRouter, '/') && hasPostRoute(notificationRouter, '/read'),
+  ballooningDrawingFilesPostgres: hasPostRoute(ballooningRouter, '/projects/:id/drawing') &&
+    hasGetRoute(ballooningRouter, '/drawings/:id/file')
+});
+
 const app = express();
-app.use(cors());
+app.use(cors(createCorsOptions()));
 let databaseReady = !hasDatabaseConfiguration();
 // Base64 file payloads inflate ~33%; the limit must fit MAX_FILE_BYTES (50 MB)
 // uploads for /api/files alongside the existing ERP state records.
@@ -148,13 +169,15 @@ app.get('/api/health', async (_req, res) => {
         smtp: Boolean(process.env.SMTP_HOST),
         database,
         ready: databaseReady && (!database.configured || database.connected),
-        version: '1.1.0'
+        version: '1.1.0',
+        capabilities: apiCapabilities
     });
 });
 
 // All ERP data routes require a server issued identity. UI role checks are
 // only for presentation; sensitive mutations also use requireAdmin at routes.
 app.use('/api', authenticateRequest);
+app.use('/api/notifications', notificationRouter);
 app.use('/api/employees', employeeRouter);
 app.use('/api/organization-catalogs', departmentRoleCatalogRouter);
 app.use('/api/ballooning', requireDepartmentPermission('ballooning.view', 'ballooning.manage'), ballooningRouter);
@@ -219,9 +242,15 @@ app.use((req, res, next) => {
 });
 
 app.use((error, _req, res, _next) => {
-    const status = Number(error.status) >= 400 && Number(error.status) < 500 ? Number(error.status) : 500;
-    if (status >= 500) console.error('API error:', error.message);
-    res.status(status).json({ error: status === 500 ? 'Internal server error' : error.message, ...(error.current ? { current: error.current } : {}) });
+    const explicitStatus = Number(error.status);
+    const status = explicitStatus >= 400 && explicitStatus < 600 ? explicitStatus : 500;
+    // 4xx messages and explicitly exposed operational errors (for example an
+    // unconfigured backup directory) are safe to return. Unexpected 5xx errors
+    // remain generic so internal details are never leaked to clients.
+    const exposed = error.expose === true || status < 500;
+    const message = exposed ? error.message : 'Internal server error';
+    if (!exposed) console.error('API error:', error.message);
+    res.status(status).json({ error: message, ...(error.code ? { code: error.code } : {}), ...(error.current ? { current: error.current } : {}) });
 });
 
 const HOST = process.env.HOST || '0.0.0.0';

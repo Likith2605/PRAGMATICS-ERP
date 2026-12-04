@@ -2,6 +2,7 @@ import 'dotenv/config';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import pg from 'pg';
+import { calculateGSTAmount, calculateLineAmount, calculateTotals } from '../src/utils/calculations.js';
 
 const testDatabaseUrl = process.env.ERP_TEST_DATABASE_URL;
 if (!testDatabaseUrl) throw new Error('ERP_TEST_DATABASE_URL is required; refusing to use DATABASE_URL.');
@@ -22,7 +23,10 @@ const port = 3347;
 const vitePort = 5174;
 const base = `http://127.0.0.1:${port}`;
 const viteBase = `http://127.0.0.1:${vitePort}`;
-const prefix = `TEST-CPO-${Date.now()}-`;
+const prefix = `TEST-CUSTOMER-ISSUED-${Date.now()}-`;
+const projectId = `PE-CPO-${Date.now()}`;
+const quotationNumber = `QT-${prefix}PRICE`;
+const quotationPoNumber = `TEST-CUSTOMER-QUOTE-FLOW-${Date.now()}-PO`;
 let server;
 let vite;
 let adminToken = '';
@@ -59,8 +63,13 @@ const historical = (number, items, values = {}) => ({
   customerName: values.customerName ?? 'Fixture Customer', poBalanceValue: 123.5, items
 });
 const cleanup = async () => {
+  await getPool().query('DELETE FROM customer_purchase_orders WHERE po_number=$1', [quotationPoNumber]);
+  await getPool().query("DELETE FROM erp_audit_log WHERE module='Customer Purchase Orders' AND record_id=$1", [quotationPoNumber]);
   await getPool().query('DELETE FROM customer_purchase_orders WHERE po_number LIKE $1', [`${prefix}%`]);
   await getPool().query("DELETE FROM erp_audit_log WHERE module='Customer Purchase Orders' AND record_id LIKE $1", [`${prefix}%`]);
+  await getPool().query('DELETE FROM quotation_items WHERE quotation_number=$1', [quotationNumber]);
+  await getPool().query('DELETE FROM quotations WHERE quotation_number=$1', [quotationNumber]);
+  await getPool().query("DELETE FROM erp_audit_log WHERE module='quotations' AND record_id=$1", [quotationNumber]);
 };
 
 try {
@@ -103,6 +112,127 @@ try {
   const legacyMirror = await request('/api/state/customerPOHistory', { method: 'PUT', body: JSON.stringify({ data: [] }) });
   check(legacyMirror.status === 400, 'generic ERP state API rejects Customer PO transaction history after conversion');
 
+  const quoteItem = {
+    itemName: 'Quotation-priced rotor',
+    drawingNo: 'DWG-ROTOR-01',
+    hsnSac: '8483',
+    quantity: 2,
+    unit: 'Nos',
+    unitPrice: 125.55,
+    gst: '18'
+  };
+  quoteItem.amount = calculateLineAmount(quoteItem.quantity, quoteItem.unitPrice);
+  quoteItem.gstAmount = calculateGSTAmount(quoteItem.amount, quoteItem.gst);
+  const quoteTotals = calculateTotals([quoteItem], 10, 'intra');
+  const quotationPayload = {
+    customerDetails: { customerName: 'Quotation PO Fixture Customer', companyName: 'Quotation PO Fixture Ltd' },
+    companyDetails: {},
+    quotationDetails: {
+      quotationNumber,
+      projectId,
+      quotationDate: '2026-06-01',
+      currency: 'INR',
+      discount: 10,
+      taxMode: 'intra',
+      exchangeRate: ''
+    },
+    items: [quoteItem],
+    totals: quoteTotals,
+    balanceStatus: 'Pending'
+  };
+  const createdQuotation = await request('/api/quotations', {
+    method: 'POST',
+    body: JSON.stringify({ data: quotationPayload, createToken: `${prefix}QUOTE-CREATE` })
+  });
+  check(createdQuotation.status === 201, 'Sales Quotation with agreed pricing is saved through the PostgreSQL API');
+
+  const quotationItemsInDatabase = await getPool().query(
+    'SELECT quantity,unit_price,line_amount,payload FROM quotation_items WHERE quotation_number=$1',
+    [quotationNumber]
+  );
+  check(
+    quotationItemsInDatabase.rowCount === 1 &&
+      Number(quotationItemsInDatabase.rows[0].quantity) === 2 &&
+      Number(quotationItemsInDatabase.rows[0].unit_price) === 125.55 &&
+      Number(quotationItemsInDatabase.rows[0].line_amount) === 251.1 &&
+      quotationItemsInDatabase.rows[0].payload.gst === '18',
+    'Quotation PostgreSQL item row retains quantity, unit price, line amount, and GST'
+  );
+
+  const quotationListResponse = await request('/api/quotations');
+  const savedQuotation = quotationListResponse.body.records.find((record) => record.reference === quotationNumber);
+  check(
+    savedQuotation?.payload?.items?.[0]?.unitPrice === 125.55 &&
+      savedQuotation.payload.items[0].amount === 251.1 &&
+      savedQuotation.payload.items[0].gst === '18',
+    'Existing quotation list API returns the persisted priced line items'
+  );
+
+  const quotedPoPayload = {
+    poDetails: {
+      customerPoNumber: quotationPoNumber,
+      customerPoDate: '2026-06-02',
+      projectId,
+      quotationRef: quotationNumber,
+      discount: quotationPayload.quotationDetails.discount,
+      currency: quotationPayload.quotationDetails.currency,
+      taxMode: quotationPayload.quotationDetails.taxMode
+    },
+    customerDetails: quotationPayload.customerDetails,
+    companyDetails: quotationPayload.companyDetails,
+    items: savedQuotation.payload.items,
+    totals: savedQuotation.payload.totals,
+    amountInWords: 'fixture',
+    currency: savedQuotation.payload.quotationDetails.currency
+  };
+  const createdQuotedPO = await request('/api/customer-purchase-orders', {
+    method: 'POST',
+    body: JSON.stringify({
+      createToken: `${prefix}QUOTE-PO-CREATE`,
+      record: {
+        reference: quotationPoNumber,
+        date: '2026-06-02',
+        company: quotationPayload.customerDetails.companyName,
+        payload: quotedPoPayload
+      }
+    })
+  });
+  check(
+    createdQuotedPO.status === 201 &&
+      createdQuotedPO.body.record.payload.items[0].unitPrice === 125.55 &&
+      createdQuotedPO.body.record.payload.items[0].amount === 251.1,
+    'Customer PO save preserves quotation unit price and line amount'
+  );
+
+  const poPricingInDatabase = await getPool().query(
+    `SELECT item.unit_price,item.amount,item.item_data,header.header_data
+       FROM customer_purchase_order_items item
+       JOIN customer_purchase_orders header ON header.id=item.customer_po_id
+      WHERE header.po_number=$1`,
+    [quotationPoNumber]
+  );
+  check(
+    poPricingInDatabase.rowCount === 1 &&
+      Number(poPricingInDatabase.rows[0].unit_price) === 125.55 &&
+      Number(poPricingInDatabase.rows[0].amount) === 251.1 &&
+      poPricingInDatabase.rows[0].item_data.gst === '18' &&
+      Number(poPricingInDatabase.rows[0].header_data.totals.subtotal) === quoteTotals.subtotal &&
+      Number(poPricingInDatabase.rows[0].header_data.totals.taxableAmount) === quoteTotals.taxableAmount &&
+      Number(poPricingInDatabase.rows[0].header_data.totals.totalGST) === quoteTotals.totalGST &&
+      Number(poPricingInDatabase.rows[0].header_data.totals.grandTotal) === quoteTotals.grandTotal,
+    'Customer PO PostgreSQL rows retain quotation prices, GST, discount, and totals'
+  );
+  const reopenedQuotedPO = await request(`/api/customer-purchase-orders/${encodeURIComponent(quotationPoNumber)}`);
+  check(
+    reopenedQuotedPO.status === 200 &&
+      reopenedQuotedPO.body.record.payload.items[0].unitPrice === 125.55 &&
+      reopenedQuotedPO.body.record.payload.items[0].amount === 251.1 &&
+      reopenedQuotedPO.body.record.payload.items[0].gst === '18' &&
+      reopenedQuotedPO.body.record.payload.totals.totalGST === quoteTotals.totalGST &&
+      reopenedQuotedPO.body.record.payload.totals.grandTotal === quoteTotals.grandTotal,
+    'Reopening Customer PO retrieves the saved quotation pricing and totals from PostgreSQL'
+  );
+
   const one = historical('SINGLE', [item('Single item', 3, 1, 50, 150, '01')]);
   const multiple = historical('MULTI', [item('Part A', 2, 1, 10, 20, '001'), item('Part B', 5, 2, 12.5, 62.5, '002')]);
   const secondPO = historical('SECOND', [item('Second PO item', 1, 0, 44, 44, '1')], { poDate: '2024-04-01' });
@@ -141,27 +271,30 @@ try {
   check(multiDetail.body.record.payload.items[0].balanceQty === 1 && multiDetail.body.record.payload.poDetails.poBalanceValue === 123.5, 'balance quantities and PO balance value are retained');
   check(multiDetail.body.record.payload.items[0].gst === null && multiDetail.body.record.payload.totals.totalGST === null, 'unprovided GST remains unprovided');
 
+  const livePoNumber = `${prefix}ACME/PO-2026-01`;
   const livePayload = {
-    poDetails: { customerPoNumber: `${prefix}LIVE`, customerPoDate: '2024-06-01', poStatus: 'Received' },
+    poDetails: { customerPoNumber: livePoNumber, customerPoDate: '2024-06-01', poStatus: 'Received' },
     customerDetails: { customerName: 'Live Fixture Customer', companyName: 'Live Fixture Customer' },
     items: [{ itemName: 'Live created item', quantity: 2, deliveredQty: 0, unitPrice: 8, amount: 16, gst: '18', unit: 'Nos' }],
     totals: { subtotal: 16, grandTotal: 18.88, totalGST: 2.88 }, amountInWords: 'fixture', currency: 'INR'
   };
-  const createdLive = await request('/api/customer-purchase-orders', { method: 'POST', body: JSON.stringify({ createToken: prefix + 'TOKEN-LIVE', record: { reference: `${prefix}LIVE`, date: '2024-06-01', company: 'Live Fixture Customer', payload: livePayload } }) });
-  check(createdLive.status === 201 && createdLive.body.record.recordType === 'Live', 'normal Customer PO creation also writes to PostgreSQL');
-  const retriedLive = await request('/api/customer-purchase-orders', { method: 'POST', body: JSON.stringify({ createToken: prefix + 'TOKEN-LIVE', record: { reference: `${prefix}LIVE`, date: '2024-06-01', company: 'Live Fixture Customer', payload: livePayload } }) });
+  const createdLive = await request('/api/customer-purchase-orders', { method: 'POST', body: JSON.stringify({ createToken: prefix + 'TOKEN-LIVE', record: { reference: livePoNumber, date: '2024-06-01', company: 'Live Fixture Customer', payload: livePayload } }) });
+  check(createdLive.status === 201 && createdLive.body.record.recordType === 'Live' && createdLive.body.record.reference === livePoNumber, 'manually supplied customer PO number is saved unchanged in PostgreSQL');
+  const retriedLive = await request('/api/customer-purchase-orders', { method: 'POST', body: JSON.stringify({ createToken: prefix + 'TOKEN-LIVE', record: { reference: livePoNumber, date: '2024-06-01', company: 'Live Fixture Customer', payload: livePayload } }) });
   check(retriedLive.status === 200 && retriedLive.body.duplicate === true, 'retry with the same idempotency token returns the existing Customer PO');
+  const duplicateLive = await request('/api/customer-purchase-orders', { method: 'POST', body: JSON.stringify({ createToken: prefix + 'TOKEN-OTHER', record: { reference: livePoNumber, date: '2024-06-01', company: 'Live Fixture Customer', payload: livePayload } }) });
+  check(duplicateLive.status === 409 && duplicateLive.body.error === `Customer PO ${livePoNumber} already exists.`, 'a duplicate manually supplied customer PO number returns the explicit 409 message');
   const editedPayload = { ...livePayload, poDetails: { ...livePayload.poDetails, notes: 'Version 2' } };
-  const editedLive = await request(`/api/customer-purchase-orders/${encodeURIComponent(`${prefix}LIVE`)}`, { method: 'PUT', body: JSON.stringify({ version: createdLive.body.record.version, record: { reference: `${prefix}LIVE`, date: '2024-06-01', company: 'Live Fixture Customer', payload: editedPayload } }) });
+  const editedLive = await request(`/api/customer-purchase-orders/${encodeURIComponent(livePoNumber)}`, { method: 'PUT', body: JSON.stringify({ version: createdLive.body.record.version, record: { reference: livePoNumber, date: '2024-06-01', company: 'Live Fixture Customer', payload: editedPayload } }) });
   check(editedLive.status === 200 && editedLive.body.record.version === 2, 'edit is committed in PostgreSQL and increments the version');
-  const staleEdit = await request(`/api/customer-purchase-orders/${encodeURIComponent(`${prefix}LIVE`)}`, { method: 'PUT', body: JSON.stringify({ version: createdLive.body.record.version, record: { reference: `${prefix}LIVE`, date: '2024-06-01', company: 'Live Fixture Customer', payload: livePayload } }) });
+  const staleEdit = await request(`/api/customer-purchase-orders/${encodeURIComponent(livePoNumber)}`, { method: 'PUT', body: JSON.stringify({ version: createdLive.body.record.version, record: { reference: livePoNumber, date: '2024-06-01', company: 'Live Fixture Customer', payload: livePayload } }) });
   check(staleEdit.status === 409, 'stale Customer PO edit is rejected');
-  const deletedLive = await request(`/api/customer-purchase-orders/${encodeURIComponent(`${prefix}LIVE`)}`, { method: 'DELETE', body: JSON.stringify({ version: editedLive.body.record.version, reason: 'isolated integration test' }) });
+  const deletedLive = await request(`/api/customer-purchase-orders/${encodeURIComponent(livePoNumber)}`, { method: 'DELETE', body: JSON.stringify({ version: editedLive.body.record.version, reason: 'isolated integration test' }) });
   check(deletedLive.status === 200, 'Admin soft-delete of Customer PO is confirmed');
-  const deletedRow = await getPool().query('SELECT deleted_at,deleted_by,version FROM customer_purchase_orders WHERE po_number=$1', [`${prefix}LIVE`]);
+  const deletedRow = await getPool().query('SELECT deleted_at,deleted_by,version FROM customer_purchase_orders WHERE po_number=$1', [livePoNumber]);
   check(deletedRow.rowCount === 1 && deletedRow.rows[0].deleted_at && deletedRow.rows[0].deleted_by, 'Customer PO deletion metadata persists in PostgreSQL');
-  check((await request(`/api/customer-purchase-orders/${encodeURIComponent(`${prefix}LIVE`)}`)).status === 404, 'soft-deleted Customer PO is absent from active reads');
-  const deletedImport = await request('/api/customer-purchase-orders/import', { method: 'POST', body: JSON.stringify({ records: [historical('LIVE', [item('Should not restore', 1, 0, 1, 1, 'X')])] }) });
+  check((await request(`/api/customer-purchase-orders/${encodeURIComponent(livePoNumber)}`)).status === 404, 'soft-deleted Customer PO is absent from active reads');
+  const deletedImport = await request('/api/customer-purchase-orders/import', { method: 'POST', body: JSON.stringify({ records: [historical('ACME/PO-2026-01', [item('Should not restore', 1, 0, 1, 1, 'X')])] }) });
   check(deletedImport.body.outcomes[0]?.status === 'review', 'legacy import cannot restore a soft-deleted Customer PO number');
 
   const repeated = await request('/api/customer-purchase-orders/import', { method: 'POST', body: JSON.stringify({ records: [one, multiple, secondPO] }) });

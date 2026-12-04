@@ -6,5 +6,3 @@ export const reserveNextCustomerInvoiceNumber=(date)=>request('/customer-invoice
 export const createCustomerInvoice=(data,createToken)=>request('/customer-invoices',{method:'POST',body:JSON.stringify({data,createToken})});
 export const updateCustomerInvoice=(number,data,version)=>request(`/customer-invoices/${encodeURIComponent(number)}`,{method:'PUT',body:JSON.stringify({data,version})});
 export const deleteCustomerInvoice=(number,version,reason='')=>request(`/customer-invoices/${encodeURIComponent(number)}`,{method:'DELETE',body:JSON.stringify({version,reason})});
-export const getCustomerInvoiceMigrationPreview=()=>request('/customer-invoices/migration-preview');
-export const importMissingCustomerInvoices=(records)=>request('/customer-invoices/migration-preview/import-missing',{method:'POST',body:JSON.stringify({records})});

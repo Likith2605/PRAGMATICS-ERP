@@ -4,11 +4,12 @@ import { getPool } from './database.js';
 import { findChangedContactValidationError } from '../shared/fieldValidation.js';
 import { requireAdmin, safeAuditValues } from './auth.js';
 import { canAccessStateKey } from '../shared/stateAccess.js';
-import { hasPermissionForRole, validateEmployeeAssignments, normalizeEmployeeAssignments, DEPARTMENT_ROLE_OPTIONS, normalizeDepartment } from './departmentAccess.js';
-import { getEmployeeRecordsForAssignmentChecks } from './employeeStore.js';
-import { readDepartmentRoleCatalogs, resolveRolePermission, validateEmployeeCatalogAssignments } from './departmentRoleCatalogStore.js';
+import { hasPermissionForRole, validateEmployeeAssignments, DEPARTMENT_ROLE_OPTIONS, normalizeDepartment } from './departmentAccess.js';
+import { readDepartmentRoleCatalogs, validateEmployeeCatalogAssignments } from './departmentRoleCatalogStore.js';
+import { requireCurrentResetEpoch } from './dataResetEpoch.js';
 
 const router = express.Router();
+router.use('/state', requireCurrentResetEpoch);
 const MAX_RECORD_BYTES = Number(process.env.MAX_ERP_STATE_BYTES || 25 * 1024 * 1024);
 // Modules that have moved to per-record storage (/api/records -> module_records)
 // are rejected here so exactly ONE authority exists per module.
@@ -17,8 +18,21 @@ const moduleOwnedKeys = new Set([
     'materialArrivals', 'qualityChecks', 'rejectionReports',
     'soMaterialAvailabilityChecks'
 ]);
-const excludedKeys = new Set(['employees','erp_auth','departmentCatalog','roleCatalog','rolePermissions','currentQuotation','quotationHistory','quotationSequence','customerPOHistory','salesOrderHistory','deliveryChallanHistory','customerInvoiceHistory','customerInvoiceSequence','exportInvoiceHistory','exportInvoiceSequence','currentVendorEnquiry','currentVendorQuotation','vendorEnquiries','vendorQuotations','purchaseIndents','storePurchaseRequests','supplierInvoiceHistory','customerAdvanceHistory','supplierAdvanceHistory','companySettings','customerDirectory','customerMaster','vendorMaster','vendorMasterSequence','supplierMaster','machines','productionRequirements','productionRequirementSequence','productionRequirementsSequence','productionJobCards','jobCards','boms','bomMasterList','debitNotes','debitNoteSequence','materialReceipts','supplierPOHistory','projectRequests','projectRequestSequence', ...moduleOwnedKeys]);
+const excludedKeys = new Set(['employees','erp_auth','departmentCatalog','roleCatalog','rolePermissions','currentQuotation','quotationHistory','quotationSequence','customerPOHistory','salesOrderHistory','deliveryChallanHistory','customerInvoiceHistory','customerInvoiceSequence','exportInvoiceHistory','exportInvoiceSequence','currentVendorEnquiry','currentVendorQuotation','vendorEnquiries','vendorQuotations','purchaseIndents','storePurchaseRequests','supplierInvoiceHistory','customerAdvanceHistory','supplierAdvanceHistory','companySettings','customerDirectory','customerMaster','vendorMaster','vendorMasterSequence','supplierMaster','machines','customUnits','deletedDefaultUnits','customInventoryCategories','deletedDefaultInventoryCategories','productionRequirements','productionRequirementSequence','productionRequirementsSequence','productionJobCards','jobCards','boms','bomMasterList','debitNotes','debitNoteSequence','materialReceipts','supplierPOHistory','projectRequests','projectRequestSequence','ballooning_projects','ballooning_drawings','ballooning_balloons','ballooning_characteristics','ballooning_inspections','ballooning_approvals','qc_server_settings','qc_server_session','qc_server_snapshot','erp_state_versions','erp_state_conflict_archive','__erp_state_last_snapshot__', ...moduleOwnedKeys]);
 const RETIRED_INDENT_SOURCE = 'storeDirect';
+
+const stateConflict = (key, row) => Object.assign(
+    new Error(`ERP state key '${key}' changed on the server before this save; the current server copy was applied.`),
+    {
+        status: 409,
+        current: {
+            key,
+            data: row?.data ?? null,
+            version: Number(row?.version ?? 0),
+            updatedAt: row?.updated_at?.toISOString() || null
+        }
+    }
+);
 
 const withStableCatalogIds = (key, value) => {
     if (!['departmentCatalog', 'roleCatalog'].includes(key) || !Array.isArray(value)) return value;
@@ -45,7 +59,11 @@ const catalogIdsChanged = (before, after) => JSON.stringify(before) !== JSON.str
 
 const isSyncableKey = (key) => {
     const value = String(key || '');
-    return value && !excludedKeys.has(value) && !value.startsWith('erpDailySnapshots') && !value.startsWith('erpBackupAuditLogs');
+    return value
+        && !value.startsWith('ballooning_')
+        && !excludedKeys.has(value)
+        && !value.startsWith('erpDailySnapshots')
+        && !value.startsWith('erpBackupAuditLogs');
 };
 
 const recordIdentity = (value) => {
@@ -98,30 +116,6 @@ const enforceAndAuditRemovals = async (req, key, previous, next, reasons = {}) =
     }
     if (['employees','machines'].includes(key)) {
         const error = new Error(`${key} records must be deactivated; permanent deletion is not permitted.`); error.status = 409; throw error;
-    }
-    if (['vendorMaster','customerDirectory','customerMaster'].includes(key)) {
-        const pool = getPool();
-        const [state, moduleRecords] = await Promise.all([
-            pool.query('SELECT storage_key,data FROM erp_state WHERE storage_key<>$1', [key]),
-            pool.query('SELECT storage_key,data FROM module_records')
-        ]);
-        const relatedValues = [
-            ...state.rows.filter((row) => !/settings|master|catalog|sequence|employees|notifications/i.test(row.storage_key)),
-            ...moduleRecords.rows
-        ].map((row) => row.data);
-        for (const record of removed) {
-            const values = [record.id, record.seq, record.name, record.companyName, record.customerName, record.customerCode, record.vendorCode].filter(Boolean).map((value) => String(value).toLowerCase());
-            const isVendor = key === 'vendorMaster';
-            const fields = isVendor ? /vendor|supplier/ : /customer|buyer|party|client|company/;
-            const inUse = (value, field = '') => {
-                if (Array.isArray(value)) return value.some((item) => inUse(item, field));
-                if (!value || typeof value !== 'object') return fields.test(field) && values.includes(String(value).toLowerCase());
-                return Object.entries(value).some(([childKey, child]) => inUse(child, childKey));
-            };
-            if (relatedValues.some((value) => inUse(value))) {
-                const error = new Error('This master record is referenced by business history and cannot be deleted. Deactivate it instead.'); error.status = 409; throw error;
-            }
-        }
     }
     const entries = removed.map((record) => {
         const recordId = recordIdentity(record).replace(/^[^:]+:/, '');
@@ -211,78 +205,6 @@ const validateMasterCatalog = (key, value) => {
     return null;
 };
 
-router.get('/state/rolePermissions/:departmentId/:roleId', requireAdmin, async (req, res) => {
-    const catalogs = await readDepartmentRoleCatalogs();
-    const entry = resolveRolePermission(catalogs, req.params.departmentId, req.params.roleId);
-    const version = await getPool().query(
-        'SELECT version FROM role_permission_catalog WHERE department_id=$1 AND role_id=$2',
-        [req.params.departmentId, req.params.roleId]
-    );
-    return res.json({
-        departmentId: req.params.departmentId,
-        roleId: req.params.roleId,
-        permissions: entry?.permissions || null,
-        version: Number(version.rows[0]?.version || 0),
-        legacy: Boolean(entry?.legacy)
-    });
-});
-
-router.put('/state/rolePermissions/:departmentId/:roleId', requireAdmin, async (req, res) => {
-    return res.status(409).json({ error: 'Scoped role permissions use the versioned /api/organization-catalogs API.' });
-});
-const validateReferencedMasterRemovals = async (key, previous, next, executor = getPool(), { allowPermissionCleanup = false } = {}) => {
-    if (!['departmentCatalog','roleCatalog'].includes(key) || !Array.isArray(previous) || !Array.isArray(next)) return null;
-    const nextById = new Map(next.map((item) => [String(item.id || ''), item]));
-    const removed = previous.filter((item) => {
-        const replacement = nextById.get(String(item.id || ''));
-        return !replacement || replacement.name !== item.name || (key === 'roleCatalog' && (replacement.department !== item.department || replacement.roleKey !== item.roleKey));
-    });
-    if (!removed.length) return null;
-    const [result, employees] = await Promise.all([
-        executor.query("SELECT storage_key,data FROM erp_state WHERE storage_key IN ('roleCatalog','rolePermissions')"),
-        getEmployeeRecordsForAssignmentChecks(executor)
-    ]);
-    const recordsByKey = new Map(result.rows.map((row) => [row.storage_key, row.data]));
-    const roles = Array.isArray(recordsByKey.get('roleCatalog')) ? recordsByKey.get('roleCatalog') : [];
-    const rolePermissions = Array.isArray(recordsByKey.get('rolePermissions')) ? recordsByKey.get('rolePermissions') : [];
-    const departmentRecords = key === 'departmentCatalog'
-        ? await executor.query("SELECT storage_key,data FROM erp_state WHERE storage_key NOT IN ('employees','roleCatalog','departmentCatalog','rolePermissions')")
-        : { rows: [] };
-    const hasDepartmentReference = (value, target) => {
-        if (!value || typeof value !== 'object') return false;
-        if (Array.isArray(value)) return value.some((item) => hasDepartmentReference(item, target));
-        return Object.entries(value).some(([field, item]) => {
-            const normalizedField = field.toLowerCase().replace(/[^a-z]/g, '');
-            const isDepartmentField = ['department','departmentname','dept','deptname','receivedbydept'].includes(normalizedField);
-            return (isDepartmentField && typeof item === 'string' && normalizeDepartment(item) === target) || hasDepartmentReference(item, target);
-        });
-    };
-    for (const master of removed) {
-        if (key === 'departmentCatalog' && new Set(['Admin', ...Object.keys(DEPARTMENT_ROLE_OPTIONS)]).has(normalizeDepartment(master.name))) return `Built-in department '${master.name}' cannot be deleted.`;
-        if (key === 'roleCatalog' && (DEPARTMENT_ROLE_OPTIONS[master.department] || []).some((builtin) => builtin.roleKey === master.roleKey || builtin.role.toLowerCase() === String(master.name).toLowerCase())) return `Built-in role '${master.name}' cannot be deleted.`;
-        const users = employees.filter((employee) => normalizeEmployeeAssignments(employee).some((assignment) =>
-            key === 'departmentCatalog'
-                ? assignment.department === master.name
-                : assignment.department === master.department && (assignment.roleKey === master.roleKey || assignment.role === master.name)
-        ));
-        if (users.length) return key === 'departmentCatalog'
-            ? `Cannot delete department '${master.name}': it is currently assigned to ${users.map((employee) => employee.name || employee.employeeId || 'an employee').join(', ')}.`
-            : `Cannot delete role '${master.name}': it is currently in use by ${users.map((employee) => employee.name || employee.employeeId || 'an employee').join(', ')}.`;
-        if (key === 'departmentCatalog') {
-            const permissionReferences = rolePermissions.filter((entry) => String(entry.departmentId) === String(master.id));
-            if (permissionReferences.length && !allowPermissionCleanup) return `Cannot delete department '${master.name}' while role permission records exist.`;
-            const scopedRoles = roles.filter((role) => normalizeDepartment(role.department) === normalizeDepartment(master.name));
-            if (scopedRoles.length) return `Cannot delete department '${master.name}' while custom roles exist in it: ${scopedRoles.map((role) => role.name).join(', ')}.`;
-            const references = departmentRecords.rows.filter((row) => hasDepartmentReference(row.data, normalizeDepartment(master.name))).map((row) => row.storage_key);
-            if (references.length) return `Cannot delete department '${master.name}': it is referenced by existing ERP records (${references.join(', ')}).`;
-        }
-        if (key === 'roleCatalog') {
-            const permissionReferences = rolePermissions.filter((entry) => String(entry.roleId) === String(master.id));
-            if (permissionReferences.length && !allowPermissionCleanup) return `Cannot delete role '${master.name}' while its permission record exists.`;
-        }
-    }
-    return null;
-};
 const auditStateChanges = async (client, req, key, before, after, reason = '') => {
     const changes = [];
     if (Array.isArray(before) && Array.isArray(after)) {
@@ -342,14 +264,23 @@ const preserveRetiredIndentHistory = (value, previousValue) => {
 };
 
 router.get('/state', async(req, res) => {
-    const result = await getPool().query('SELECT storage_key, data, updated_at FROM erp_state ORDER BY storage_key');
-    const records = Object.fromEntries(result.rows.filter((row) => isSyncableKey(row.storage_key) && stateKeyAllowed(req, row.storage_key, 'read')).map((row) => [row.storage_key, row.data]));
-    res.json({ records: withoutEmployeePasswords(records), updatedAt: result.rows.at(-1)?.updated_at?.toISOString() || null });
+    const result = await getPool().query('SELECT storage_key, data, updated_at, version FROM erp_state ORDER BY storage_key');
+    const visible = result.rows.filter((row) => isSyncableKey(row.storage_key) && stateKeyAllowed(req, row.storage_key, 'read'));
+    const records = Object.fromEntries(visible.map((row) => [row.storage_key, row.data]));
+    const versions = Object.fromEntries(visible.map((row) => [row.storage_key, Number(row.version)]));
+    res.json({
+        records: withoutEmployeePasswords(records),
+        versions,
+        updatedAt: visible.at(-1)?.updated_at?.toISOString() || null
+    });
 });
 
 const upsertState = async(req, res) => {
     const records = validateRecords(req.body?.records);
+    const versions = req.body?.versions && typeof req.body.versions === 'object' ? req.body.versions : {};
     const keys = Object.keys(records);
+    const invalidVersion = keys.find((key) => versions[key] !== undefined && !Number.isFinite(Number(versions[key])));
+    if (invalidVersion) return res.status(400).json({ error: `Invalid version for ERP state key '${invalidVersion}'.` });
     for (const key of keys) records[key] = withStableCatalogIds(key, records[key]);
     const forbidden = keys.find((key) => !stateKeyAllowed(req, key, 'write'));
     if (forbidden) return res.status(403).json({ error: `Your selected department role cannot access '${forbidden}'.` });
@@ -362,8 +293,6 @@ const upsertState = async(req, res) => {
     for (const [key, value] of Object.entries(records)) {
         const masterError = validateMasterCatalog(key, value);
         if (masterError) return res.status(400).json({ error: masterError });
-        const removalError = await validateReferencedMasterRemovals(key, previousByKey.get(key), value);
-        if (removalError) return res.status(409).json({ error: removalError });
         if (key === 'employees' && JSON.stringify(previousByKey.get(key) ?? null) !== JSON.stringify(value) && req.user?.roleKey !== 'admin' && req.user?.role !== 'Administrator') return res.status(403).json({ error: 'Only an Administrator can manage Employee records.' });
         if (key === 'employees') {
             const employeeError = validateEmployeeList(value);
@@ -387,18 +316,31 @@ const upsertState = async(req, res) => {
     const client = await getPool().connect();
     try {
         await client.query('BEGIN');
+        for (const key of keys) {
+            if (versions[key] === undefined) continue;
+            const locked = await client.query('SELECT data, version, updated_at FROM erp_state WHERE storage_key=$1 FOR UPDATE', [key]);
+            const currentVersion = Number(locked.rows[0]?.version ?? 0);
+            if (currentVersion !== Number(versions[key])) throw stateConflict(key, locked.rows[0]);
+        }
         for (const [key, value] of Object.entries(records)) {
             await auditRemovedRecords(client, req, key, removalsByKey.get(key));
             await auditStateChanges(client, req, key, previousByKey.get(key), value, statusReasonsByKey.get(key));
             await revokeDeactivatedEmployeeSessions(client, key, previousByKey.get(key), value);
             await client.query(
-                `INSERT INTO erp_state (storage_key, data, updated_at)
-         VALUES ($1, $2::jsonb, now())
-         ON CONFLICT (storage_key) DO UPDATE SET data = EXCLUDED.data, updated_at = now()`, [key, JSON.stringify(value)]
+                `INSERT INTO erp_state (storage_key, data, updated_at, version)
+         VALUES ($1, $2::jsonb, now(), 1)
+         ON CONFLICT (storage_key) DO UPDATE SET data = EXCLUDED.data, updated_at = now(), version = erp_state.version + 1`, [key, JSON.stringify(value)]
             );
         }
         await client.query('COMMIT');
-        res.json({ success: true, savedKeys: Object.keys(records).length });
+        const savedVersions = keys.length
+            ? await getPool().query('SELECT storage_key, version FROM erp_state WHERE storage_key = ANY($1::text[])', [keys])
+            : { rows: [] };
+        res.json({
+            success: true,
+            savedKeys: keys.length,
+            versions: Object.fromEntries(savedVersions.rows.map((row) => [row.storage_key, Number(row.version)]))
+        });
     } catch (error) {
         await client.query('ROLLBACK');
         throw error;
@@ -420,7 +362,7 @@ router.get('/state/:key', async(req, res) => {
     }
     if (!isSyncableKey(key)) return res.status(400).json({ error: 'Invalid or excluded ERP state key' });
     if (!stateKeyAllowed(req, key, 'read')) return res.status(403).json({ error: 'Your selected department role cannot access this ERP data.' });
-    let result = await getPool().query('SELECT storage_key, data, updated_at FROM erp_state WHERE storage_key = $1', [key]);
+    let result = await getPool().query('SELECT storage_key, data, updated_at, version FROM erp_state WHERE storage_key = $1', [key]);
     if (!result.rowCount) return res.status(404).json({ error: `Record '${key}' not found` });
     let data = result.rows[0].data;
     if (['departmentCatalog', 'roleCatalog'].includes(key)) {
@@ -438,7 +380,7 @@ router.get('/state/:key', async(req, res) => {
             finally { client.release(); }
         }
     }
-    res.json({ key: result.rows[0].storage_key, data: key === 'employees' && Array.isArray(data) ? data.map(({ password, ...employee }) => employee) : data, updatedAt: result.rows[0].updated_at?.toISOString() });
+    res.json({ key: result.rows[0].storage_key, data: key === 'employees' && Array.isArray(data) ? data.map(({ password, ...employee }) => employee) : data, version: Number(result.rows[0].version), updatedAt: result.rows[0].updated_at?.toISOString() });
 });
 
 router.put('/state/:key', async(req, res) => {
@@ -449,11 +391,13 @@ router.put('/state/:key', async(req, res) => {
     }
     if (!isSyncableKey(key)) return res.status(400).json({ error: 'Invalid or excluded ERP state key' });
     if (!stateKeyAllowed(req, key, 'write')) return res.status(403).json({ error: 'Your selected department role cannot modify this ERP data.' });
+    const expectedVersion = req.body?.version;
+    if (expectedVersion !== undefined && !Number.isFinite(Number(expectedVersion))) {
+        return res.status(400).json({ error: `Invalid version for ERP state key '${key}'.` });
+    }
     let value = req.body?.data !== undefined ? req.body.data : req.body;
     value = withStableCatalogIds(key, value);
     const previousResult = await getPool().query('SELECT data FROM erp_state WHERE storage_key = $1', [key]);
-    const removalError = await validateReferencedMasterRemovals(key, previousResult.rows[0]?.data, value);
-    if (removalError) return res.status(409).json({ error: removalError });
     if (key === 'employees' && JSON.stringify(previousResult.rows[0]?.data ?? null) !== JSON.stringify(value) && req.user?.roleKey !== 'admin' && req.user?.role !== 'Administrator') return res.status(403).json({ error: 'Only an Administrator can manage Employee records.' });
     if (key === 'employees') {
         const employeeError = validateEmployeeList(value);
@@ -481,17 +425,20 @@ router.put('/state/:key', async(req, res) => {
     const client = await getPool().connect();
     try {
         await client.query('BEGIN');
+        const locked = await client.query('SELECT data, version, updated_at FROM erp_state WHERE storage_key=$1 FOR UPDATE', [key]);
+        const currentVersion = Number(locked.rows[0]?.version ?? 0);
+        if (expectedVersion !== undefined && currentVersion !== Number(expectedVersion)) throw stateConflict(key, locked.rows[0]);
         await auditRemovedRecords(client, req, key, removals);
         await auditStateChanges(client, req, key, previousResult.rows[0]?.data, value, statusReason);
         await revokeDeactivatedEmployeeSessions(client, key, previousResult.rows[0]?.data, value);
         const result = await client.query(
-            `INSERT INTO erp_state (storage_key, data, updated_at)
-             VALUES ($1, $2::jsonb, now())
-             ON CONFLICT (storage_key) DO UPDATE SET data = EXCLUDED.data, updated_at = now()
-             RETURNING storage_key, updated_at`, [key, serialized]
+            `INSERT INTO erp_state (storage_key, data, updated_at, version)
+             VALUES ($1, $2::jsonb, now(), 1)
+             ON CONFLICT (storage_key) DO UPDATE SET data = EXCLUDED.data, updated_at = now(), version = erp_state.version + 1
+             RETURNING storage_key, updated_at, version`, [key, serialized]
         );
         await client.query('COMMIT');
-        res.json({ success: true, key: result.rows[0].storage_key, updatedAt: result.rows[0].updated_at?.toISOString() });
+        res.json({ success: true, key: result.rows[0].storage_key, version: Number(result.rows[0].version), updatedAt: result.rows[0].updated_at?.toISOString() });
     } catch (error) { await client.query('ROLLBACK'); throw error; }
     finally { client.release(); }
 });
@@ -499,140 +446,6 @@ router.put('/state/:key', async(req, res) => {
 router.delete('/state/employees/:employeeId', requireAdmin, async(_req, res) =>
     res.status(409).json({ error: 'Employee records are managed through the versioned /api/employees API.' })
 );
-
-router.delete('/state/customerDirectory/:customerId', requireAdmin, async(req, res) => {
-    const id = String(req.params.customerId || '').trim();
-    if (!id || ['undefined', 'null'].includes(id.toLowerCase())) return res.status(400).json({ error: 'A valid customer ID is required.' });
-    const client = await getPool().connect();
-    try {
-        await client.query('BEGIN');
-        const locked = await client.query("SELECT data FROM erp_state WHERE storage_key='customerDirectory' FOR UPDATE");
-        const before = Array.isArray(locked.rows[0]?.data) ? locked.rows[0].data : [];
-        const customer = before.find((record) => String(record?.id || '') === id);
-        if (!customer) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Customer not found.' }); }
-        const after = before.filter((record) => String(record?.id || '') !== id);
-        const reason = 'Administrator confirmed deletion from the Customers page.';
-        const removals = await enforceAndAuditRemovals(req, 'customerDirectory', before, after, { [id]: reason });
-        await auditRemovedRecords(client, req, 'customerDirectory', removals);
-        await client.query("UPDATE erp_state SET data=$1::jsonb,updated_at=now() WHERE storage_key='customerDirectory'", [JSON.stringify(after)]);
-        await client.query('COMMIT');
-        return res.json({ success: true, deleted: { id, companyName: customer.companyName || customer.customerName || '' } });
-    } catch (error) {
-        await client.query('ROLLBACK');
-        if (error.status) return res.status(error.status).json({ error: error.message });
-        throw error;
-    } finally { client.release(); }
-});
-
-router.use('/state/departmentCatalog', requireAdmin, (req, res, next) => {
-    if (['PUT', 'POST', 'DELETE', 'PATCH'].includes(req.method)) {
-        return res.status(409).json({ error: 'Department catalog mutations use the versioned /api/organization-catalogs API.' });
-    }
-    return next();
-});
-router.use('/state/roleCatalog', requireAdmin, (req, res, next) => {
-    if (['PUT', 'POST', 'DELETE', 'PATCH'].includes(req.method)) {
-        return res.status(409).json({ error: 'Role catalog mutations use the versioned /api/organization-catalogs API.' });
-    }
-    return next();
-});
-
-router.delete('/state/departmentCatalog/:id', requireAdmin, async(req, res) => {
-    const id = String(req.params.id || '').trim();
-    if (!id || ['undefined', 'null'].includes(id.toLowerCase())) return res.status(400).json({ error: 'A valid department ID is required.' });
-    const client = await getPool().connect();
-    try {
-        await client.query('BEGIN');
-        await client.query("SELECT pg_advisory_xact_lock(hashtext('employee-assignment-catalog'))");
-        const locked = await client.query("SELECT storage_key,data FROM erp_state WHERE storage_key IN ('departmentCatalog','roleCatalog','rolePermissions') ORDER BY storage_key FOR UPDATE");
-        const before = locked.rows.find((row) => row.storage_key === 'departmentCatalog')?.data || [];
-        const department = before.find((item) => String(item.id) === id);
-        if (!department) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Custom department not found.' }); }
-        const builtInDepartments = new Set(['Admin', ...Object.keys(DEPARTMENT_ROLE_OPTIONS)]);
-        if (builtInDepartments.has(normalizeDepartment(department.name))) {
-            await client.query('ROLLBACK');
-            return res.status(409).json({ error: `Built-in department '${department.name}' cannot be deleted.` });
-        }
-        const next = before.filter((item) => String(item.id) !== id);
-        const inUseError = await validateReferencedMasterRemovals('departmentCatalog', before, next, client, { allowPermissionCleanup: true });
-        if (inUseError) { await client.query('ROLLBACK'); return res.status(409).json({ error: inUseError }); }
-        const permissionsBefore = Array.isArray(locked.rows.find((row) => row.storage_key === 'rolePermissions')?.data) ? locked.rows.find((row) => row.storage_key === 'rolePermissions').data : [];
-        const permissionsAfter = permissionsBefore.filter((entry) => String(entry.departmentId) !== id);
-        if (permissionsAfter.length !== permissionsBefore.length) {
-            await auditStateChanges(client, req, 'rolePermissions', permissionsBefore, permissionsAfter, 'Scoped role permission entries removed with their deleted test/custom department.');
-            await client.query("UPDATE erp_state SET data=$1::jsonb,updated_at=now() WHERE storage_key='rolePermissions'", [JSON.stringify(permissionsAfter)]);
-        }
-        await auditRemovedRecords(client, req, 'departmentCatalog', [{ recordId: id, record: department, reason: '' }]);
-        await auditStateChanges(client, req, 'departmentCatalog', before, next);
-        const saved = await client.query("INSERT INTO erp_state (storage_key,data,updated_at) VALUES ('departmentCatalog',$1::jsonb,now()) ON CONFLICT (storage_key) DO UPDATE SET data=EXCLUDED.data, updated_at=now() RETURNING updated_at", [JSON.stringify(next)]);
-        await client.query('COMMIT');
-        return res.json({ success: true, updatedAt: saved.rows[0]?.updated_at?.toISOString() });
-    } catch (error) {
-        await client.query('ROLLBACK');
-        throw error;
-    } finally { client.release(); }
-});
-
-router.post('/state/departmentCatalog/:id/deactivate', requireAdmin, async(req, res) => {
-    const id = String(req.params.id || '').trim();
-    if (!id || ['undefined', 'null'].includes(id.toLowerCase())) return res.status(400).json({ error: 'A valid department ID is required.' });
-    const client = await getPool().connect();
-    try {
-        await client.query('BEGIN');
-        const result = await client.query("SELECT data FROM erp_state WHERE storage_key='departmentCatalog' FOR UPDATE");
-        const before = Array.isArray(result.rows[0]?.data) ? result.rows[0].data : [];
-        const current = before.find((item) => String(item.id) === id);
-        if (!current) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Custom department not found.' }); }
-        const builtInDepartments = new Set(['Admin', ...Object.keys(DEPARTMENT_ROLE_OPTIONS)]);
-        if (builtInDepartments.has(normalizeDepartment(current.name))) {
-            await client.query('ROLLBACK');
-            return res.status(409).json({ error: `Built-in department '${current.name}' cannot be deactivated.` });
-        }
-        const next = before.map((item) => String(item.id) === id ? { ...item, active: false } : item);
-        await auditStateChanges(client, req, 'departmentCatalog', before, next, 'Department deactivated; assignments and historical records retained.');
-        const saved = await client.query("UPDATE erp_state SET data=$1::jsonb,updated_at=now() WHERE storage_key='departmentCatalog' RETURNING updated_at", [JSON.stringify(next)]);
-        await client.query('COMMIT');
-        return res.json({ success: true, active: false, updatedAt: saved.rows[0]?.updated_at?.toISOString() });
-    } catch (error) {
-        await client.query('ROLLBACK');
-        throw error;
-    } finally { client.release(); }
-});
-
-router.delete('/state/roleCatalog/:id', requireAdmin, async(req, res) => {
-    const id = String(req.params.id || '').trim();
-    if (!id || ['undefined', 'null'].includes(id.toLowerCase())) return res.status(400).json({ error: 'A valid role ID is required.' });
-    const client = await getPool().connect();
-    try {
-        await client.query('BEGIN');
-        await client.query("SELECT pg_advisory_xact_lock(hashtext('employee-assignment-catalog'))");
-        const locked = await client.query("SELECT storage_key, data FROM erp_state WHERE storage_key IN ('roleCatalog','rolePermissions') ORDER BY storage_key FOR UPDATE");
-        const before = locked.rows.find((row) => row.storage_key === 'roleCatalog')?.data || [];
-        const role = before.find((item) => String(item.id) === id);
-        if (!role) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Custom role not found.' }); }
-        if ((DEPARTMENT_ROLE_OPTIONS[role.department] || []).some((builtin) => builtin.roleKey === role.roleKey || builtin.role.toLowerCase() === String(role.name).toLowerCase())) {
-            await client.query('ROLLBACK');
-            return res.status(409).json({ error: `Built-in role '${role.name}' cannot be deleted.` });
-        }
-        const next = before.filter((item) => String(item.id) !== id);
-        const inUseError = await validateReferencedMasterRemovals('roleCatalog', before, next, client, { allowPermissionCleanup: true });
-        if (inUseError) { await client.query('ROLLBACK'); return res.status(409).json({ error: inUseError }); }
-        const permissionsBefore = Array.isArray(locked.rows.find((row) => row.storage_key === 'rolePermissions')?.data) ? locked.rows.find((row) => row.storage_key === 'rolePermissions').data : [];
-        const permissionsAfter = permissionsBefore.filter((entry) => String(entry.roleId) !== id);
-        if (permissionsAfter.length !== permissionsBefore.length) {
-            await auditStateChanges(client, req, 'rolePermissions', permissionsBefore, permissionsAfter, 'Scoped role permission entry removed with its deleted custom role.');
-            await client.query("UPDATE erp_state SET data=$1::jsonb,updated_at=now() WHERE storage_key='rolePermissions'", [JSON.stringify(permissionsAfter)]);
-        }
-        await auditRemovedRecords(client, req, 'roleCatalog', [{ recordId: id, record: role, reason: '' }]);
-        await auditStateChanges(client, req, 'roleCatalog', before, next);
-        const saved = await client.query("INSERT INTO erp_state (storage_key,data,updated_at) VALUES ('roleCatalog',$1::jsonb,now()) ON CONFLICT (storage_key) DO UPDATE SET data=EXCLUDED.data, updated_at=now() RETURNING updated_at", [JSON.stringify(next)]);
-        await client.query('COMMIT');
-        return res.json({ success: true, updatedAt: saved.rows[0]?.updated_at?.toISOString() });
-    } catch (error) {
-        await client.query('ROLLBACK');
-        throw error;
-    } finally { client.release(); }
-});
 
 router.delete('/state/:key', requireAdmin, async(req, res) => {
     const { key } = req.params;

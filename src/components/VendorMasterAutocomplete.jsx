@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { searchMaster } from '../services/masterApi.js';
 
 const norm = (v) => String(v || '').trim().toLowerCase();
+const searchVendorMaster = (query) => searchMaster('vendors', query);
 
 /**
  * Vendor picker backed by the authoritative PostgreSQL vendor master.
@@ -12,6 +13,7 @@ const VendorMasterAutocomplete = ({
   value = '',
   onChange,
   onSelect,
+  searchRecords = searchVendorMaster,
   placeholder = 'Search vendor from master...',
   className = '',
   id,
@@ -28,12 +30,12 @@ const VendorMasterAutocomplete = ({
     let active = true;
     setLoading(true);
     setError('');
-    searchMaster('vendors', value)
+    searchRecords(value)
       .then((records) => { if (active) setMatches(records.slice(0, 50)); })
       .catch((err) => { if (active) { setMatches([]); setError(err.message || 'Vendor Master could not be loaded.'); } })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [open, value]);
+  }, [open, value, searchRecords]);
 
   const inMaster = useMemo(() => {
     const q = norm(value);

@@ -51,3 +51,8 @@ export const restoreDatabaseBackup = (id, payload) => request(`/${encodeURICompo
   method: 'POST',
   body: JSON.stringify(payload)
 });
+
+export const deleteDatabaseBackup = (id, reason) => request(`/${encodeURIComponent(id)}/delete`, {
+  method: 'POST',
+  body: JSON.stringify({ confirmation: `DELETE ${id}`, reason })
+});

@@ -776,8 +776,8 @@ const IssueForm = ({ mr, inventory, inventoryBatches, busy, error, canSubmit, on
                   )}
                 </td>
                 <td>
-                  <select className="issue-qty-input" disabled={!canSubmit || busy} value={batchInfo[s.materialId]?.receiptBatchId || ''} onChange={(e) => selectReceiptBatch(s.materialId, e.target.value)}>
-                    <option value="">Select receipt batch</option>
+                  <select className="issue-qty-input" disabled={!canSubmit || busy} value={batchInfo[s.materialId]?.receiptBatchId || ''} onChange={(e) => selectReceiptBatch(s.materialId, e.target.value)} title="Leave blank to allocate available stock automatically by expiry date.">
+                    <option value="">Automatic allocation (optional)</option>
                     {inventoryBatches.filter((batch) => String(batch.itemCode || '').toLowerCase() === String(s.materialId || '').toLowerCase() && Number(batch.availableQty) > 0)
                       .map((batch) => <option key={batch.id} value={batch.id}>{batch.supplierBatchNumber || batch.batchNumber || 'No supplier batch'} / {batch.internalBatchId || batch.id} — {batch.availableQty} available</option>)}
                   </select>

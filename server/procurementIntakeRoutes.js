@@ -1,23 +1,24 @@
 import express from 'express';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { getPool } from './database.js';
 import { hasPermissionForRole } from './departmentAccess.js';
 import { requireAdmin, safeAuditValues } from './auth.js';
-import { reconcilePurchaseOrderProgress } from './purchaseOrderReconciliation.js';
+import { measurePurchaseOrder, reconcilePurchaseOrderProgress } from './purchaseOrderReconciliation.js';
+import { postStockMovement } from './stockLedger.js';
 import { writeAudit } from './productionSupport.js';
 
 const router = express.Router();
 const definitions = {
-  purchaseIndent: { table: 'purchase_indents', id: 'indent_number', legacy: 'purchaseIndents', key: 'indentNumber', sequence: 'purchaseIndent', prefix: 'IND', permissions: ['indent.view', 'indent.create', 'indent.edit', 'indent.submit', 'indent.review', 'indent.admin_approve'] },
-  vendorEnquiry: { table: 'vendor_enquiries', id: 'enquiry_number', legacy: 'vendorEnquiries', key: 'enquiryNumber', sequence: 'vendorEnquiry', prefix: 'VE', permissions: ['purchase_request.view', 'purchase_request.create', 'purchase_request.approve'] },
-  vendorQuotation: { table: 'vendor_quotations', id: 'quotation_number', legacy: 'vendorQuotations', key: 'quotationNumber', sequence: 'vendorQuotation', prefix: 'VQ', permissions: ['purchase_request.view', 'purchase_request.create', 'purchase_request.approve'] }
+  purchaseIndent: { table: 'purchase_indents', id: 'indent_number', key: 'indentNumber', sequence: 'purchaseIndent', prefix: 'IND', permissions: ['indent.view', 'indent.create', 'indent.edit', 'indent.submit', 'indent.review', 'indent.admin_approve'] },
+  vendorEnquiry: { table: 'vendor_enquiries', id: 'enquiry_number', key: 'enquiryNumber', sequence: 'vendorEnquiry', prefix: 'VE', permissions: ['purchase_request.view'], writePermissions: ['vendor_enquiry.create'] },
+  vendorQuotation: { table: 'vendor_quotations', id: 'quotation_number', key: 'quotationNumber', sequence: 'vendorQuotation', prefix: 'VQ', permissions: ['purchase_request.view', 'purchase_request.create', 'purchase_request.approve'] }
 };
 const bad = (message) => Object.assign(new Error(message), { status: 400 });
 const conflict = (message, current = null) => Object.assign(new Error(message), { status: 409, current });
 const isAdmin = (req) => req.user?.roleKey === 'admin' || req.user?.role === 'Administrator';
 const authorize = (req, permissions) => {
   if (!isAdmin(req) && !hasPermissionForRole(req.user?.roleKey, permissions, req.user?.rolePermissions)) {
-    throw Object.assign(new Error('Your selected department role does not allow this operation.'), { status: 403 });
+    throw Object.assign(new Error(`Requires one of these permissions: ${permissions.join(', ')}.`), { status: 403 });
   }
 };
 const definition = (kind) => {
@@ -29,6 +30,14 @@ const idOf = (d, payload) => String(payload?.[d.key] || '').trim();
 const canonical = (value) => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
   : value && typeof value === 'object' ? `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`
     : JSON.stringify(value);
+const withoutIndentDeliveryDate = (payload) => {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  const remaining = { ...payload };
+  delete remaining.deliveryDate;
+  return remaining;
+};
+const sanitizePayload = (kind, payload) =>
+  kind === 'purchaseIndent' ? withoutIndentDeliveryDate(payload) : payload;
 const validate = (kind, payload) => {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw bad(`${kind} data is required.`);
   const d = definition(kind); const id = idOf(d, payload);
@@ -42,7 +51,255 @@ const validate = (kind, payload) => {
   if (kind === 'vendorQuotation' && (!String(payload.enquiryNumber || '').trim() || !String(payload.vendorName || '').trim() || !Array.isArray(payload.items) || !payload.items.length)) throw bad('Vendor Quotation requires an enquiry, vendor and item lines.');
   return id;
 };
-const view = (row, d) => ({ ...row.payload, recordVersion: Number(row.version), version: Number(row.version), updatedAt: row.updated_at?.toISOString?.() || row.payload.updatedAt });
+const itemIdentityMatches = (candidate, item) => {
+  const candidateCode = String(candidate?.materialCode || candidate?.itemCode || '').trim().toLowerCase();
+  const itemCode = String(item?.materialCode || item?.itemCode || '').trim().toLowerCase();
+  if (candidateCode && itemCode) return candidateCode === itemCode;
+  const candidateName = String(candidate?.materialName || candidate?.partName || '').trim().toLowerCase();
+  const itemName = String(item?.materialName || item?.partName || '').trim().toLowerCase();
+  return Boolean(candidateName && itemName && candidateName === itemName);
+};
+const sourceLineForItem = (item, itemIndex, sourceItems) => {
+  const explicit = Number(item?.sourceLineNumber || item?.indentLineNumber || 0);
+  if (Number.isInteger(explicit) && explicit > 0 && explicit <= sourceItems.length) {
+    const source = sourceItems[explicit - 1].payload || sourceItems[explicit - 1];
+    return itemIdentityMatches(source, item) ? explicit : 0;
+  }
+  if (sourceItems[itemIndex] && itemIdentityMatches(sourceItems[itemIndex].payload || sourceItems[itemIndex], item)) return itemIndex + 1;
+  const matches = sourceItems
+    .map((source, index) => ({ source, index }))
+    .filter(({ source }) => itemIdentityMatches(source.payload || source, item));
+  return matches.length === 1 ? matches[0].index + 1 : 0;
+};
+const enquiryLineForItem = (item, itemIndex, enquiryItems) => {
+  const sourceLine = Number(item?.sourceLineNumber || item?.indentLineNumber || 0);
+  if (Number.isInteger(sourceLine) && sourceLine > 0) {
+    const matchIndex = enquiryItems.findIndex((entry) =>
+      Number(entry?.sourceLineNumber || entry?.indentLineNumber || 0) === sourceLine
+      && itemIdentityMatches(entry, item)
+    );
+    if (matchIndex >= 0) return matchIndex + 1;
+  }
+  return sourceLineForItem(item, itemIndex, enquiryItems);
+};
+const allocationQuantity = (item) => {
+  for (const candidate of [item?.allocatedQty, item?.shortageQty, item?.requiredQty, item?.purchaseQty]) {
+    const quantity = Number(candidate);
+    if (Number.isFinite(quantity) && quantity > 0) return quantity;
+  }
+  return 0;
+};
+const syncPurchaseIndentItems = async (client, indentNumber, items) => {
+  const sourceItems = Array.isArray(items) ? items : [];
+  const current = await client.query(
+    'SELECT line_number,payload FROM purchase_indent_items WHERE indent_number=$1 ORDER BY line_number FOR UPDATE',
+    [indentNumber]
+  );
+  const unchanged = current.rowCount === sourceItems.length && current.rows.every((row, index) =>
+    Number(row.line_number) === index + 1 && canonical(row.payload) === canonical(sourceItems[index]));
+  if (unchanged) return;
+  if (current.rowCount) {
+    const linked = await client.query('SELECT 1 FROM vendor_enquiries WHERE indent_number=$1 LIMIT 1', [indentNumber]);
+    if (linked.rowCount) throw conflict('Purchase Indent material lines cannot be changed after a Vendor Enquiry has been created.');
+  }
+  await client.query('DELETE FROM purchase_indent_items WHERE indent_number=$1', [indentNumber]);
+  for (let index = 0; index < sourceItems.length; index += 1) {
+    const item = sourceItems[index] || {};
+    const quantity = Number(item.purchaseQty);
+    await client.query(
+      `INSERT INTO purchase_indent_items(indent_number,line_number,material_code,material_name,unit,required_qty,payload)
+       VALUES($1,$2,$3,$4,$5,$6,$7::jsonb)`,
+      [indentNumber, index + 1, String(item.materialCode || item.itemCode || ''), String(item.materialName || item.partName || ''),
+        String(item.unit || ''), Number.isFinite(quantity) && quantity > 0 ? quantity : 0, JSON.stringify(item)]
+    );
+  }
+};
+const loadPurchaseIndentItems = async (client, indent) => {
+  await syncPurchaseIndentItems(client, indent.indent_number, indent.payload?.items || []);
+  const result = await client.query(
+    'SELECT indent_number,line_number,material_code,material_name,unit,required_qty,payload FROM purchase_indent_items WHERE indent_number=$1 ORDER BY line_number FOR UPDATE',
+    [indent.indent_number]
+  );
+  return result.rows;
+};
+const existingIndentAllocationTotals = async (client, indentNumber, sourceItems, excludedEnquiryNumber = null) => {
+  const enquiries = await client.query(
+    `SELECT enquiry_number,status,payload FROM vendor_enquiries
+     WHERE indent_number=$1 AND deleted_at IS NULL AND status <> 'Cancelled'
+       AND ($2::text IS NULL OR enquiry_number<>$2)
+     ORDER BY created_at,enquiry_number`,
+    [indentNumber, excludedEnquiryNumber]
+  );
+  const outgoingTransfers = await client.query(
+    `SELECT transfer.source_enquiry_number,transfer.source_line_number,
+            SUM(transfer.transferred_qty)::numeric AS transferred_qty
+     FROM vendor_enquiry_allocation_transfers transfer
+     JOIN vendor_enquiries followup
+       ON followup.enquiry_number=transfer.followup_enquiry_number
+     WHERE transfer.indent_number=$1
+       AND followup.deleted_at IS NULL
+       AND followup.status <> 'Cancelled'
+     GROUP BY transfer.source_enquiry_number,transfer.source_line_number`,
+    [indentNumber]
+  );
+  const transferByEnquiryLine = new Map(outgoingTransfers.rows.map((row) => [
+    `${row.source_enquiry_number}:${row.source_line_number}`,
+    Number(row.transferred_qty) || 0
+  ]));
+  const totals = new Array(sourceItems.length).fill(0);
+  for (const enquiry of enquiries.rows) {
+    const lines = Array.isArray(enquiry.payload?.items) ? enquiry.payload.items : [];
+    for (let index = 0; index < lines.length; index += 1) {
+      const quantity = allocationQuantity(lines[index]);
+      if (quantity <= 0) continue;
+      const lineNumber = sourceLineForItem(lines[index], index, sourceItems);
+      if (!lineNumber) {
+        throw conflict(`Existing Vendor Enquiry ${enquiry.enquiry_number} has a material that cannot be matched safely to Purchase Indent ${indentNumber}; reconcile it before allocating more.`);
+      }
+      const transferred = transferByEnquiryLine.get(`${enquiry.enquiry_number}:${lineNumber}`) || 0;
+      if (transferred > quantity + 0.00005) {
+        throw conflict(`Follow-up Vendor Enquiry transfers exceed the allocation on ${enquiry.enquiry_number}, line ${lineNumber}.`);
+      }
+      totals[lineNumber - 1] += Math.max(0, quantity - transferred);
+    }
+  }
+  return totals;
+};
+const enquiryItemFromAllocation = (source, allocatedQty) => {
+  const sourcePayload = source.payload || {};
+  const materialName = source.material_name || sourcePayload.materialName || sourcePayload.partName || '';
+  const materialCode = source.material_code || sourcePayload.materialCode || sourcePayload.itemCode || '';
+  const sourceRequiredQty = Number(source.required_qty || sourcePayload.purchaseQty || 0);
+  return {
+    ...sourcePayload,
+    materialCode,
+    materialName,
+    unit: source.unit || sourcePayload.unit || '',
+    sourceLineNumber: Number(source.line_number),
+    sourceRequiredQty,
+    allocatedQty,
+    purchaseQty: allocatedQty,
+    requiredQty: allocatedQty,
+    shortageQty: allocatedQty
+  };
+};
+const reserveProcurementNumber = async (client, kind) => {
+  const d = definition(kind);
+  await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`procurement-sequence:${d.sequence}`]);
+  const stored = await client.query('SELECT last_number FROM procurement_sequences WHERE sequence_key=$1 FOR UPDATE', [d.sequence]);
+  const maximum = await client.query(`SELECT COALESCE(max((regexp_match(${d.id},'([0-9]+)$'))[1]::bigint),0) AS n FROM ${d.table}`);
+  const next = Math.max(Number(stored.rows[0]?.last_number || 0), Number(maximum.rows[0]?.n || 0)) + 1;
+  await client.query(
+    'INSERT INTO procurement_sequences(sequence_key,last_number,updated_at) VALUES($1,$2,now()) ON CONFLICT(sequence_key) DO UPDATE SET last_number=EXCLUDED.last_number,updated_at=now()',
+    [d.sequence, next]
+  );
+  return `${d.prefix}-${String(next).padStart(6, '0')}`;
+};
+const prepareAllocationGroups = (groups, sourceItems, existingTotals) => {
+  if (!Array.isArray(groups) || groups.length === 0 || groups.length > 100) throw bad('Allocate materials to at least one vendor.');
+  const usedVendors = new Set();
+  const plannedTotals = new Array(sourceItems.length).fill(0);
+  const prepared = groups.map((group) => {
+    const vendor = group?.vendor || {};
+    const vendorName = String(vendor.name || vendor.vendorName || '').trim();
+    const vendorId = String(vendor.vendorId || vendor.vendorMasterId || vendor.seq || '').trim();
+    if (!vendorName) throw bad('Every allocated Vendor Enquiry requires a vendor name.');
+    const vendorKey = vendorId ? `id:${vendorId.toLowerCase()}` : `name:${vendorName.toLowerCase()}`;
+    if (usedVendors.has(vendorKey)) throw bad(`Vendor ${vendorName} appears more than once in this allocation batch.`);
+    usedVendors.add(vendorKey);
+    if (!Array.isArray(group.allocations) || !group.allocations.length) throw bad(`Vendor ${vendorName} has no allocated materials.`);
+    const seenLines = new Set();
+    const allocations = group.allocations.map((allocation) => {
+      const sourceLineNumber = Number(allocation?.sourceLineNumber);
+      const allocatedQty = Number(allocation?.allocatedQty);
+      if (!Number.isInteger(sourceLineNumber) || sourceLineNumber < 1 || sourceLineNumber > sourceItems.length) {
+        throw bad('Every material allocation must reference a valid Purchase Indent line.');
+      }
+      if (!Number.isFinite(allocatedQty) || allocatedQty <= 0) throw bad('Every material allocation quantity must be greater than zero.');
+      if (seenLines.has(sourceLineNumber)) throw bad(`Vendor ${vendorName} has duplicate allocations for Purchase Indent line ${sourceLineNumber}.`);
+      seenLines.add(sourceLineNumber);
+      plannedTotals[sourceLineNumber - 1] += allocatedQty;
+      const source = sourceItems[sourceLineNumber - 1];
+      return { sourceLineNumber, allocatedQty, item: enquiryItemFromAllocation(source, allocatedQty) };
+    });
+    return {
+      vendor: {
+        vendorId,
+        name: vendorName,
+        contact: String(vendor.contact || vendor.contactPerson || '').trim(),
+        email: String(vendor.email || '').trim(),
+        phone: String(vendor.phone || '').trim(),
+        status: 'Invited'
+      },
+      allocations,
+      termsAndConditions: String(group.termsAndConditions || '').trim(),
+      remarks: String(group.remarks || '').trim(),
+      validUntil: String(group.validUntil || '').trim()
+    };
+  });
+  let hasAllocations = false;
+  for (let index = 0; index < plannedTotals.length; index += 1) {
+    const requested = plannedTotals[index];
+    if (requested <= 0) continue;
+    hasAllocations = true;
+    const sourceQty = Number(sourceItems[index].required_qty);
+    const remaining = sourceQty - existingTotals[index];
+    if (existingTotals[index] > sourceQty + 0.00005) {
+      throw conflict(`Existing Vendor Enquiries already exceed Purchase Indent line ${index + 1}; reconcile the allocations before continuing.`);
+    }
+    if (requested > remaining + 0.00005) {
+      throw conflict(`Allocation for Purchase Indent line ${index + 1} exceeds the remaining quantity (${Math.max(0, remaining)}).`);
+    }
+  }
+  if (!hasAllocations) throw bad('Assign a positive quantity to at least one vendor before creating enquiries.');
+  return prepared;
+};
+const validateVendorEnquiryQuotation = (enquiry, quote) => {
+  const enquiryItems = Array.isArray(enquiry.payload?.items) ? enquiry.payload.items : [];
+  const quoteItems = Array.isArray(quote.items) ? quote.items : [];
+  if (!enquiryItems.length || !quoteItems.length) throw bad('Vendor Quotation must contain items from its Vendor Enquiry.');
+  const enquiryVendors = Array.isArray(enquiry.payload?.vendors) ? enquiry.payload.vendors : [];
+  if (enquiryVendors.length) {
+    const vendorId = String(quote.vendorId || '').trim().toLowerCase();
+    const vendorName = String(quote.vendorName || '').trim().toLowerCase();
+    const permitted = enquiryVendors.some((entry) => {
+      const expectedId = String(entry?.vendorId || entry?.vendorMasterId || entry?.seq || '').trim().toLowerCase();
+      const expectedName = String(entry?.name || entry?.vendorName || entry || '').trim().toLowerCase();
+      if (vendorId && expectedId) return vendorId === expectedId;
+      return Boolean(vendorName && expectedName === vendorName);
+    });
+    if (!permitted) throw bad('Vendor Quotation vendor must match a vendor invited on this Vendor Enquiry.');
+  }
+  const seenLines = new Set();
+  for (let index = 0; index < quoteItems.length; index += 1) {
+    const item = quoteItems[index];
+    const sourceLineNumber = enquiryLineForItem(item, index, enquiryItems);
+    const quantity = Number(item.quotedQty ?? item.requiredQty);
+    if (!sourceLineNumber || !Number.isFinite(quantity) || quantity <= 0) {
+      throw bad(`Vendor Quotation item ${index + 1} must match an allocated Vendor Enquiry material and have a positive quantity.`);
+    }
+    if (seenLines.has(sourceLineNumber)) throw bad(`Vendor Quotation contains a duplicate material from Vendor Enquiry line ${sourceLineNumber}.`);
+    seenLines.add(sourceLineNumber);
+    const allocatedQty = allocationQuantity(enquiryItems[sourceLineNumber - 1]);
+    if (quantity > allocatedQty + 0.00005) {
+      throw conflict(`Vendor Quotation line ${index + 1} exceeds the quantity allocated on Vendor Enquiry line ${sourceLineNumber}.`);
+    }
+  }
+};
+const view = (row, d) => ({
+  ...(d.table === 'purchase_indents' ? withoutIndentDeliveryDate(row.payload) : row.payload),
+  ...(d.table === 'vendor_quotations' ? {
+    activeRevisionNumber: Number(row.active_revision_number || 0),
+    submittedAt: row.created_at?.toISOString?.() || row.created_at || row.payload.createdAt || '',
+    createdBy: row.created_by || ''
+  } : {}),
+  ...(d.table === 'purchase_orders' ? {
+    quotationRevisionNumber: Number(row.quotation_revision_number || 0)
+  } : {}),
+  recordVersion: Number(row.version),
+  version: Number(row.version),
+  updatedAt: row.updated_at?.toISOString?.() || row.payload.updatedAt
+});
 const readRecord = async (db, d, id, lock = false) => {
   const result = await db.query(`SELECT * FROM ${d.table} WHERE ${d.id}=$1${lock ? ' FOR UPDATE' : ''}`, [id]);
   return result.rows[0] || null;
@@ -52,6 +309,71 @@ const audit = (client, req, kind, id, action, before, after, reason = '') => cli
    VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb)`,
   [kind, id, req.user?.id || null, req.user?.email || '', req.user?.role || req.user?.roleKey || '', action, reason,
     before == null ? null : JSON.stringify(safeAuditValues(before)), after == null ? null : JSON.stringify(safeAuditValues(after))]
+);
+const writeVendorQuotationNotification = (client, req, quotation, event, revisionNumber = Number(quotation.activeRevisionNumber || quotation.revisionNumber || 0)) => {
+  const submitted = event === 'submitted';
+  const revisionSubmitted = event === 'revision_submitted';
+  const purchaseReceived = event === 'purchase_received';
+  const approved = event === 'approved';
+  const targetDepartment = submitted || revisionSubmitted ? 'Admin' : 'Purchase Department';
+  const statusLabel = approved ? 'approved' : 'rejected';
+  const title = submitted
+    ? 'Vendor Quotation Awaiting Approval'
+    : revisionSubmitted
+      ? 'Vendor Quotation Revision Awaiting Approval'
+      : purchaseReceived
+        ? 'New Vendor Quotation Received'
+        : `Vendor Quotation ${approved ? 'Approved' : 'Rejected'}`;
+  const detail = submitted || revisionSubmitted || purchaseReceived
+    ? `Vendor ${quotation.vendorName} submitted Vendor Quotation ${quotation.quotationNumber}${revisionNumber ? ` Revision ${String(revisionNumber).padStart(2, '0')}` : ''}. Admin approval is required. Enquiry ${quotation.enquiryNumber || ''}; Purchase Indent ${quotation.indentNumber || ''}.`
+    : `Vendor Quotation ${quotation.quotationNumber}${revisionNumber ? ` Revision ${String(revisionNumber).padStart(2, '0')}` : ''} for ${quotation.vendorName} was ${statusLabel}. Enquiry ${quotation.enquiryNumber || ''}; Purchase Indent ${quotation.indentNumber || ''}.${quotation.rejectionReason ? ` Reason: ${quotation.rejectionReason}` : ''}`;
+  const navigationPath = submitted || revisionSubmitted
+    ? `/vendor-quotations/review/${encodeURIComponent(quotation.quotationNumber)}${revisionNumber ? `?revision=${revisionNumber}` : ''}`
+    : `/vendor-quotations?quotation=${encodeURIComponent(quotation.quotationNumber)}`;
+  const decisionNotificationType = revisionNumber > 0
+    ? `vendor_quotation_revision_${event}`
+    : `vendor_quotation_${event}`;
+  return client.query(
+    `INSERT INTO erp_notifications
+       (id, event_key, target_department, notification_type, title, message, reference_id, navigation_path, created_by)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+     ON CONFLICT (event_key) DO NOTHING`,
+    [
+      randomUUID(),
+      `vendor-quotation-${event}:${quotation.quotationNumber}:${revisionNumber}`,
+      targetDepartment,
+      submitted ? 'vendor_quotation_pending_approval' :
+        revisionSubmitted ? 'vendor_quotation_revision_pending_approval' :
+        purchaseReceived ? 'vendor_quotation_received' : decisionNotificationType,
+      title,
+      detail,
+      quotation.quotationNumber,
+      navigationPath,
+      req.user?.email || ''
+    ]
+  );
+};
+const writeQuotationRevisionEvent = (client, req, {
+  quotationNumber,
+  revisionNumber,
+  eventType,
+  reason = '',
+  eventKey
+}) => client.query(
+  `INSERT INTO vendor_quotation_revision_events
+     (quotation_number,revision_number,event_type,actor_id,actor_email,actor_name,reason,event_key)
+   VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+   ON CONFLICT (event_key) DO NOTHING`,
+  [
+    quotationNumber,
+    revisionNumber,
+    eventType,
+    req.user?.id || null,
+    req.user?.email || '',
+    req.user?.name || req.user?.username || req.user?.email || '',
+    reason,
+    eventKey
+  ]
 );
 const linkProductionRequirementIndent = async (client, req, indent) => {
   if (indent.sourceType !== 'productionRequirement') return;
@@ -148,12 +470,79 @@ const linkProductionRequirementIndent = async (client, req, indent) => {
   });
 };
 const authorizePurchaseOrder = (req) => authorize(req, ['purchase.order']);
+const authorizePurchaseOrderRead = (req) => authorize(req, ['purchase.order', 'purchase.order.receipt.view']);
 const poView = (row) => ({
   ...row.payload,
+  quotationRevisionNumber: Number(row.quotation_revision_number || 0),
   version: Number(row.version),
   recordVersion: Number(row.version),
-  updatedAt: row.updated_at?.toISOString?.() || row.payload.updatedAt
+  updatedAt: row.updated_at?.toISOString?.() || row.payload?.updatedAt
 });
+const zeroedPurchaseOrderProgress = (row) => {
+  const payload = row.payload || {};
+  const items = Array.isArray(payload.payload?.items) ? payload.payload.items
+    : Array.isArray(payload.items) ? payload.items : [];
+  const lines = items.map((item) => {
+    const rawOrdered = Number(item.quantity ?? item.orderedQty ?? item.qty);
+    const orderedQty = Number.isFinite(rawOrdered) ? Math.max(0, rawOrdered) : 0;
+    return {
+      materialCode: String(item.itemCode || item.materialCode || ''),
+      materialName: String(item.itemName || item.materialName || '-'),
+      unit: String(item.unit || 'Nos'),
+      orderedQty,
+      receivedQty: 0,
+      originalReceivedQty: 0,
+      replacementReceivedQty: 0,
+      inspectedQty: 0,
+      acceptedQty: 0,
+      creditedAcceptedQty: 0,
+      rejectedQty: 0,
+      inventoryPostedQty: 0,
+      invoicedQty: 0,
+      pendingQty: orderedQty,
+      qcPendingQty: 0,
+      openRejectedQty: 0,
+      pendingReplacementQty: 0,
+      pendingAcceptedQty: 0,
+      pendingInvoiceQty: 0
+    };
+  });
+  const ordered = lines.reduce((total, line) => total + line.orderedQty, 0);
+  const status = String(row.status || payload.status || '');
+  return {
+    ordered,
+    received: 0,
+    pending: ordered,
+    inspected: 0,
+    qcPending: 0,
+    accepted: 0,
+    rejected: 0,
+    inventoryPosted: 0,
+    invoiced: 0,
+    receiptCount: 0,
+    inspectionCount: 0,
+    invoiceCount: 0,
+    computedStatus: status || (ordered > 0 ? 'Awaiting Delivery' : 'Draft'),
+    status,
+    fulfillmentStatus: status || (ordered > 0 ? 'Awaiting Delivery' : 'Draft'),
+    lines
+  };
+};
+const poViewWithProgress = async (row, db) => {
+  let progress;
+  try {
+    const measured = await measurePurchaseOrder(db, row);
+    progress = {
+      ...measured.progress,
+      computedStatus: measured.status || measured.progress.status || row.status || ''
+    };
+  } catch (error) {
+    console.warn(`Could not reconcile Purchase Order ${row.po_number} for its API response:`, error);
+    progress = zeroedPurchaseOrderProgress(row);
+  }
+  if (!Array.isArray(progress.lines)) progress.lines = zeroedPurchaseOrderProgress(row).lines;
+  return { ...poView(row), progress };
+};
 const poAudit = (client, req, poNumber, action, before, after, reason = '') => client.query(
   `INSERT INTO purchase_order_audit(po_number,actor_id,actor_email,actor_role,action,reason,before_values,after_values)
    VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb)`,
@@ -188,20 +577,6 @@ const supplierInvoiceView = (row) => ({
   recordVersion: Number(row.version),
   updatedAt: row.updated_at?.toISOString?.() || row.payload.updatedAt
 });
-const supplierInvoiceComparable = (value) => {
-  const {
-    version, recordVersion, advanceAdjusted, advanceAdjustedINR, balanceDue, ...stable
-  } = value || {};
-  const payload = { ...(stable.payload || {}) };
-  delete payload.advanceAdjustedINR;
-  delete payload.balanceINR;
-  const invoiceDetails = { ...(payload.invoiceDetails || {}) };
-  delete invoiceDetails.advanceAdjusted;
-  delete invoiceDetails.advanceAdjustedINR;
-  delete invoiceDetails.balanceDue;
-  delete invoiceDetails.paymentStatus;
-  return canonical({ ...stable, payload: { ...payload, invoiceDetails } });
-};
 const optionalReference = (value) => {
   const text = String(value || '').trim();
   return ['', '-', '—'].includes(text) ? '' : text;
@@ -221,73 +596,6 @@ const validateSupplierInvoice = (record) => {
   if (Number(record.payload.invoiceDetails.amountPaid || 0) < 0 || Number(record.payload.invoiceDetails.amountPaid || 0) > Number(record.payload.totals?.grandTotal || 0) + 0.00005) throw bad('Supplier Invoice payments cannot exceed its total.');
   return String(record.reference).trim();
 };
-
-router.get('/supplier-invoices/migration-preview', requireAdmin, async (req, res) => {
-  const legacy = await getPool().query("SELECT data FROM erp_state WHERE storage_key='supplierInvoiceHistory'");
-  const rows = Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : [];
-  const current = await getPool().query('SELECT invoice_number,payload FROM supplier_invoices');
-  const byId = new Map(current.rows.map((row) => [row.invoice_number, row.payload]));
-  const result = { eligible: [], existing: [], conflicts: [], invalid: [] };
-  for (const row of rows) {
-    const id = String(row?.reference || '').trim();
-    if (!id || !row?.payload || !Array.isArray(row.payload.items)) { result.invalid.push({ record: row, reason: 'Missing invoice number or required payload.' }); continue; }
-    if (!byId.has(id)) { result.eligible.push(row); continue; }
-    if (supplierInvoiceComparable(byId.get(id)) === supplierInvoiceComparable(row)) result.existing.push(row);
-    else result.conflicts.push({ record: row, databaseRecord: byId.get(id) });
-  }
-  res.json({ counts: Object.fromEntries(Object.entries(result).map(([key, value]) => [key, value.length])), ...result });
-});
-router.post('/supplier-invoices/migration-preview/import-missing', requireAdmin, async (req, res) => {
-  const requested = req.body?.records;
-  if (!Array.isArray(requested) || !requested.length || requested.length > 1000) throw bad('Select one or more Supplier Invoice records from the preview to import.');
-  const client = await getPool().connect();
-  try {
-    await client.query('BEGIN');
-    const legacy = await client.query("SELECT data FROM erp_state WHERE storage_key='supplierInvoiceHistory' FOR SHARE");
-    const source = Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : [];
-    const approved = new Map(source.filter((row) => requested.includes(String(row?.reference || ''))).map((row) => [String(row.reference), row]));
-    const imported = []; const conflicts = []; const skipped = [];
-    for (const id of [...new Set(requested.map(String))]) {
-      const record = approved.get(id);
-      if (!record) { skipped.push({ reference: id, reason: 'Record is no longer present in the legacy snapshot.' }); continue; }
-      const current = await client.query('SELECT payload FROM supplier_invoices WHERE invoice_number=$1 FOR UPDATE', [id]);
-      if (current.rowCount) {
-        if (supplierInvoiceComparable(current.rows[0].payload) === supplierInvoiceComparable(record)) skipped.push({ reference: id, reason: 'Already exists identically in PostgreSQL.' });
-        else conflicts.push({ reference: id, reason: 'Existing PostgreSQL row differs; left unchanged.' });
-        continue;
-      }
-      try { validateSupplierInvoice(record); }
-      catch (error) { skipped.push({ reference: id, reason: error.message }); continue; }
-      const po = optionalReference(record.poRef || record.payload.invoiceDetails?.poReference);
-      let linkedPO = null;
-      if (po) {
-        const dbPO = await client.query('SELECT * FROM purchase_orders WHERE po_number=$1 AND deleted_at IS NULL FOR UPDATE', [po]);
-        linkedPO = dbPO.rows[0] || null;
-        if (!linkedPO) {
-          const legacyPO = await client.query("SELECT 1 FROM erp_state s CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(s.data) = 'array' THEN s.data ELSE '[]'::jsonb END) item WHERE s.storage_key='supplierPOHistory' AND COALESCE(item->>'reference', item->'payload'->'poDetails'->>'poNumber')=$1 LIMIT 1", [po]);
-          if (!legacyPO.rowCount) { skipped.push({ reference: id, reason: `Referenced PO ${po} is not present in PostgreSQL or the preserved legacy PO snapshot.` }); continue; }
-        } else if (String(linkedPO.vendor_name).trim().toLowerCase() !== String(record.vendor || record.payload.vendorDetails.companyName || record.payload.vendorDetails.vendorName).trim().toLowerCase()) {
-          skipped.push({ reference: id, reason: `Supplier does not match PostgreSQL PO ${po}.` }); continue;
-        }
-      }
-      const token = `legacy-supplier-invoice:${createHash('sha256').update(id).digest('hex')}`;
-      const vendor = String(record.vendor || record.payload.vendorDetails.companyName || record.payload.vendorDetails.vendorName).trim();
-      const settledRecord = supplierInvoiceSettled(record);
-      const status = settledRecord.status;
-      const inserted = await client.query('INSERT INTO supplier_invoices(invoice_number,po_number,receipt_number,vendor_name,status,payload,create_token,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$8) RETURNING *', [id, po || null, record.receiptNumber || null, vendor, status, JSON.stringify({ ...settledRecord, version: 1 }), token, req.user.email]);
-      await supplierInvoiceAudit(client, req, id, 'LEGACY_IMPORT', null, inserted.rows[0].payload, 'Explicit Admin import from migration preview');
-      if (linkedPO) {
-        const before = linkedPO.payload;
-        const after = { ...before, billedInvoiceRef: id, billingStatus: 'Billed', updatedAt: new Date().toISOString() };
-        await client.query('UPDATE purchase_orders SET payload=$2::jsonb,version=version+1,updated_at=now(),updated_by=$3 WHERE po_number=$1', [po, JSON.stringify(after), req.user.email]);
-        await poAudit(client, req, po, 'SUPPLIER_INVOICE_LEGACY_IMPORT', before, after);
-      }
-      await reconcilePurchaseOrderProgress(client, req, po, `Legacy Supplier Invoice ${id} imported`);
-      imported.push(supplierInvoiceView(inserted.rows[0]));
-    }
-    await client.query('COMMIT'); res.json({ imported, conflicts, skipped });
-  } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
-});
 
 router.get('/supplier-invoices', async (req, res) => {
   authorize(req, ['purchase.supplier_invoice']);
@@ -317,10 +625,8 @@ router.post('/supplier-invoices', async (req, res) => {
     if (po) {
       const linkedPO = await client.query('SELECT * FROM purchase_orders WHERE po_number=$1 AND deleted_at IS NULL FOR UPDATE', [po]);
       linkedPurchaseOrder = linkedPO.rows[0] || null;
-      if (!linkedPurchaseOrder) {
-        const legacyPO = await client.query("SELECT 1 FROM erp_state s CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(s.data) = 'array' THEN s.data ELSE '[]'::jsonb END) item WHERE s.storage_key='supplierPOHistory' AND COALESCE(item->>'reference', item->'payload'->'poDetails'->>'poNumber')=$1 LIMIT 1", [po]);
-        if (!legacyPO.rowCount) throw conflict(`Purchase Order ${po} is not present in PostgreSQL or preserved legacy Purchase Orders.`);
-      } else if (String(linkedPurchaseOrder.vendor_name).trim().toLowerCase() !== String(record.vendor || record.payload.vendorDetails.companyName || record.payload.vendorDetails.vendorName).trim().toLowerCase()) {
+      if (!linkedPurchaseOrder) throw conflict(`Purchase Order ${po} is not present in PostgreSQL.`);
+      if (String(linkedPurchaseOrder.vendor_name).trim().toLowerCase() !== String(record.vendor || record.payload.vendorDetails.companyName || record.payload.vendorDetails.vendorName).trim().toLowerCase()) {
         throw conflict(`Supplier Invoice vendor does not match Purchase Order ${po}.`);
       }
     }
@@ -454,61 +760,29 @@ router.get('/purchase-orders/sequences/next', async (req, res) => {
   try {
     await client.query('BEGIN');
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['procurement-sequence:purchaseOrder']);
-    const [stored, maxPO, legacy] = await Promise.all([
+    const [stored, maxPO] = await Promise.all([
       client.query("SELECT last_number FROM procurement_sequences WHERE sequence_key='purchaseOrder' FOR UPDATE"),
-      client.query("SELECT COALESCE(max((regexp_match(po_number,'([0-9]+)$'))[1]::bigint),0) AS n FROM purchase_orders"),
-      client.query("SELECT data FROM erp_state WHERE storage_key='supplierPOHistory'")
+      client.query("SELECT COALESCE(max((regexp_match(po_number,'([0-9]+)$'))[1]::bigint),0) AS n FROM purchase_orders")
     ]);
-    let max = Math.max(Number(stored.rows[0]?.last_number || 0), Number(maxPO.rows[0]?.n || 0));
-    const old = Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : [];
-    for (const item of old) { const match = String(item?.reference || '').match(/(\d+)$/); if (match) max = Math.max(max, Number(match[1])); }
-    const next = max + 1;
+    const next = Math.max(Number(stored.rows[0]?.last_number || 0), Number(maxPO.rows[0]?.n || 0)) + 1;
     await client.query("INSERT INTO procurement_sequences(sequence_key,last_number,updated_at) VALUES('purchaseOrder',$1,now()) ON CONFLICT(sequence_key) DO UPDATE SET last_number=EXCLUDED.last_number,updated_at=now()", [next]);
     await client.query('COMMIT');
     res.json({ number: `PO-${String(next).padStart(6, '0')}` });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
 });
 router.get('/purchase-orders', async (req, res) => {
-  authorizePurchaseOrder(req);
-  const result = await getPool().query('SELECT * FROM purchase_orders WHERE deleted_at IS NULL ORDER BY created_at DESC,po_number');
-  res.json({ records: result.rows.map(poView) });
-});
-/* Admin, read-only preview of preserved legacy Purchase Orders. Registered
- * before GET /purchase-orders/:id so the identifier is never treated as a PO. */
-router.get('/purchase-orders/migration-preview', requireAdmin, async (req, res) => {
-  const pool = getPool();
-  const [legacy, current] = await Promise.all([
-    pool.query("SELECT data,updated_at FROM erp_state WHERE storage_key='supplierPOHistory'"),
-    pool.query('SELECT po_number,payload,deleted_at FROM purchase_orders')
-  ]);
-  const rows = Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : [];
-  const byId = new Map(current.rows.map((row) => [row.po_number, row]));
-  const result = { eligible: [], existing: [], conflicts: [], invalid: [] };
-  const seen = new Set();
-  for (const record of rows) {
-    const id = legacyPONumber(record);
-    if (!id) { result.invalid.push({ record, reason: 'Missing Purchase Order number.' }); continue; }
-    if (seen.has(id)) { result.conflicts.push({ record, reason: `Duplicate legacy Purchase Order number ${id}.` }); continue; }
-    seen.add(id);
-    try { validateLegacyPurchaseOrder(record); }
-    catch (error) { result.invalid.push({ record, reason: error.message }); continue; }
-    const db = byId.get(id);
-    if (!db) { result.eligible.push(record); continue; }
-    if (db.deleted_at) { result.conflicts.push({ record, databaseRecord: db.payload, reason: `Purchase Order ${id} is soft-deleted in PostgreSQL and is protected.` }); continue; }
-    if (purchaseOrderComparable(db.payload) === purchaseOrderComparable(record)) result.existing.push(record);
-    else result.conflicts.push({ record, databaseRecord: db.payload, reason: `Purchase Order ${id} exists in PostgreSQL with different content.` });
-  }
-  res.json({
-    counts: Object.fromEntries(Object.entries(result).map(([key, value]) => [key, value.length])),
-    ...result,
-    legacyUpdatedAt: legacy.rows[0]?.updated_at || null
-  });
+  authorizePurchaseOrderRead(req);
+  const db = getPool();
+  const result = await db.query('SELECT * FROM purchase_orders WHERE deleted_at IS NULL ORDER BY created_at DESC,po_number');
+  const records = await Promise.all(result.rows.map((row) => poViewWithProgress(row, db)));
+  res.json({ records });
 });
 router.get('/purchase-orders/:id', async (req, res) => {
-  authorizePurchaseOrder(req);
-  const result = await getPool().query('SELECT * FROM purchase_orders WHERE po_number=$1 AND deleted_at IS NULL', [req.params.id]);
+  authorizePurchaseOrderRead(req);
+  const db = getPool();
+  const result = await db.query('SELECT * FROM purchase_orders WHERE po_number=$1 AND deleted_at IS NULL', [req.params.id]);
   if (!result.rowCount) return res.status(404).json({ error: 'Purchase Order not found.' });
-  res.json({ record: poView(result.rows[0]) });
+  res.json({ record: await poViewWithProgress(result.rows[0], db) });
 });
 router.put('/purchase-orders/:id', async (req, res) => {
   authorizePurchaseOrder(req);
@@ -630,11 +904,15 @@ router.delete('/purchase-orders/:id', requireAdmin, async (req, res) => {
     if (Number(old.version) !== version) throw conflict('Purchase Order changed in PostgreSQL. Reload before deleting.', poView(old));
     const linkedIndent = await client.query("SELECT 1 FROM purchase_indents WHERE payload->>'poNumber'=$1 AND deleted_at IS NULL LIMIT 1", [req.params.id]);
     if (linkedIndent.rowCount) throw conflict('Purchase Order has a converted Purchase Indent history and must be retained.');
-    const linked = await client.query("SELECT data FROM erp_state WHERE storage_key=ANY($1::text[])", [['materialReceipts','materialArrivals','qualityChecks','stockTransactions']]);
+    const [linkedInspections, linkedStock, linkedRecords] = await Promise.all([
+      client.query('SELECT 1 FROM material_receipt_inspections q JOIN material_receipts r ON r.receipt_number=q.receipt_number WHERE r.po_number=$1 LIMIT 1', [req.params.id]),
+      client.query("SELECT 1 FROM stock_ledger_entries WHERE source_doc_ref=$1 OR payload->>'poNumber'=$1 OR payload->>'poRef'=$1 LIMIT 1", [req.params.id]),
+      client.query('SELECT data FROM module_records WHERE storage_key = ANY($1::text[])', [['materialArrivals','qualityChecks','stockTransactions']])
+    ]);
     const referencesPO = (value) => Array.isArray(value) ? value.some(referencesPO)
       : value && typeof value === 'object' ? Object.entries(value).some(([key, child]) => /po(number|ref)/i.test(key) && String(child) === req.params.id || referencesPO(child))
         : false;
-    if (linked.rows.some((row) => referencesPO(row.data))) throw conflict('Purchase Order has receipt, arrival, quality or stock history and cannot be deleted.');
+    if (linkedInspections.rowCount || linkedStock.rowCount || linkedRecords.rows.some((row) => referencesPO(row.data))) throw conflict('Purchase Order has receipt, arrival, quality or stock history and cannot be deleted.');
     const pgReceipts = await client.query('SELECT receipt_number FROM material_receipts WHERE po_number=$1 AND deleted_at IS NULL LIMIT 1', [req.params.id]);
     if (pgReceipts.rowCount) throw conflict(`Purchase Order has PostgreSQL Material Receipt ${pgReceipts.rows[0].receipt_number} and cannot be deleted.`);
     await client.query('UPDATE purchase_orders SET deleted_at=now(),deleted_by=$2,delete_reason=$3,version=version+1,updated_at=now(),updated_by=$2 WHERE po_number=$1', [req.params.id, req.user.email, reason]);
@@ -645,12 +923,11 @@ router.delete('/purchase-orders/:id', requireAdmin, async (req, res) => {
 });
 
 /* -------------------------------------------------------------------------- *
- * Legacy Purchase Order migration (Admin, explicit).
+ * Legacy-format Purchase Order helpers used by the spreadsheet import.
  *
  * Purchase Orders raised before the Vendor Quotation workflow carry no
  * quotation reference, so they are inserted with a NULL quotation_number and
- * are only ever added — an existing PostgreSQL row is never overwritten, and
- * the preserved erp_state snapshot is never rewritten.
+ * are only ever added — an existing PostgreSQL row is never overwritten.
  * -------------------------------------------------------------------------- */
 const purchaseOrderComparable = (value) => {
   if (!value || typeof value !== 'object') return '';
@@ -679,50 +956,6 @@ const validateLegacyPurchaseOrder = (row) => {
   if (Buffer.byteLength(JSON.stringify(row)) > 8 * 1024 * 1024) throw Object.assign(new Error('Purchase Order exceeds the 8 MB limit.'), { status: 413 });
   return id;
 };
-const insertLegacyPurchaseOrder = async (client, req, record, id) => {
-  const vendor = legacyPOVendor(record);
-  const status = String(record.status || record.payload?.poDetails?.poStatus || 'Draft');
-  const token = `legacy-purchase-order:${createHash('sha256').update(id).digest('hex')}`;
-  const payload = { ...record, reference: id, legacyImport: true, version: 1, updatedAt: new Date().toISOString() };
-  const inserted = await client.query(
-    `INSERT INTO purchase_orders(po_number,quotation_number,indent_number,vendor_name,status,payload,create_token,created_by,updated_by)
-     VALUES($1,NULL,NULL,$2,$3,$4::jsonb,$5,$6,$6) RETURNING *`,
-    [id, vendor, status, JSON.stringify(payload), token, req.user.email]
-  );
-  await poAudit(client, req, id, 'LEGACY_IMPORT', null, payload, 'Explicit Admin import from migration preview');
-  await reconcilePurchaseOrderProgress(client, req, id, 'Legacy Purchase Order import');
-  const fresh = await client.query('SELECT * FROM purchase_orders WHERE po_number=$1', [id]);
-  return poView(fresh.rows[0] || inserted.rows[0]);
-};
-router.post('/purchase-orders/migration-preview/import-missing', requireAdmin, async (req, res) => {
-  const requested = req.body?.records;
-  if (!Array.isArray(requested) || !requested.length || requested.length > 1000) throw bad('Select Purchase Orders from the Admin migration preview.');
-  const client = await getPool().connect();
-  try {
-    await client.query('BEGIN');
-    const legacy = await client.query("SELECT data FROM erp_state WHERE storage_key='supplierPOHistory' FOR SHARE");
-    const source = Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : [];
-    const approved = new Map();
-    for (const row of source) { const id = legacyPONumber(row); if (id && !approved.has(id)) approved.set(id, row); }
-    const imported = []; const conflicts = []; const skipped = [];
-    for (const id of [...new Set(requested.map(String))]) {
-      const record = approved.get(id);
-      if (!record) { skipped.push({ id, reason: 'Record is no longer present in the preserved legacy snapshot.' }); continue; }
-      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`purchase-order-import:${id}`]);
-      const existing = await client.query('SELECT payload,deleted_at FROM purchase_orders WHERE po_number=$1 FOR UPDATE', [id]);
-      if (existing.rowCount) {
-        if (existing.rows[0].deleted_at) conflicts.push({ id, reason: 'The PostgreSQL Purchase Order is soft-deleted; left unchanged.' });
-        else if (purchaseOrderComparable(existing.rows[0].payload) === purchaseOrderComparable(record)) skipped.push({ id, reason: 'Already exists identically in PostgreSQL.' });
-        else conflicts.push({ id, reason: 'Existing PostgreSQL Purchase Order differs; left unchanged.' });
-        continue;
-      }
-      try { validateLegacyPurchaseOrder(record); }
-      catch (error) { skipped.push({ id, reason: error.message }); continue; }
-      imported.push(await insertLegacyPurchaseOrder(client, req, record, id));
-    }
-    await client.query('COMMIT'); res.json({ imported, conflicts, skipped });
-  } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
-});
 /** Purchase Order Excel import: rows are inserted into PostgreSQL, never into a
  *  browser-only list, and an existing row is preserved instead of overwritten. */
 router.post('/purchase-orders/import', async (req, res) => {
@@ -767,12 +1000,15 @@ router.post('/purchase-orders/import', async (req, res) => {
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
 });
 router.get('/purchase-indent-quality-checks', async (req, res) => {
-  authorize(req, ['production.qc.view', 'production.qc.manage']);
+  authorize(req, ['production.qc.view', 'production.qc.manage', 'receipt.view']);
   const result = await getPool().query('SELECT qc.payload,qc.version,qc.updated_at FROM purchase_indent_quality_checks qc ORDER BY qc.updated_at DESC');
   res.json({ records: result.rows.map((row) => ({ ...row.payload, version: Number(row.version), recordVersion: Number(row.version), updatedAt: row.updated_at?.toISOString?.() })) });
 });
 router.post('/purchase-indent-quality-checks', async (req, res) => {
-  authorize(req, ['production.qc.manage']);
+  throw Object.assign(
+    new Error('Purchase Indent quality inspection is obsolete. Inspect the Material Receipt instead.'),
+    { status: 410 }
+  );
   const record = req.body?.data;
   const expectedIndentVersion = Number(req.body?.indentVersion);
   if (!record || typeof record !== 'object' || Array.isArray(record) || !String(record.qcNumber || '').trim() || !String(record.indentNumber || '').trim() || !Array.isArray(record.items) || !record.items.length) throw bad('A complete Purchase Indent Quality Check is required.');
@@ -805,8 +1041,210 @@ router.post('/purchase-indent-quality-checks', async (req, res) => {
     await audit(client, req, 'purchaseIndent', record.indentNumber, 'QUALITY_CHECK_COMPLETED', indent.payload, indentAfter);
     await indentQCAudit(client, req, record.qcNumber, record.indentNumber, current ? 'UPDATE' : 'CREATE', current?.payload || null, qcPayload);
     await client.query('COMMIT');
-    res.status(current ? 200 : 201).json({ record: { ...qcRow.payload, version: Number(qcRow.version), recordVersion: Number(qcRow.version) }, indent: { ...indentAfter, version: Number(indent.version) + 1 } });
+    res.status(current ? 200 : 201).json({ record: { ...qcRow.payload, version: Number(qcRow.version), recordVersion: Number(qcRow.version) }, indent: { ...withoutIndentDeliveryDate(indentAfter), version: Number(indent.version) + 1 } });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+});
+/**
+ * Posts an indent-linked Quality Check's accepted quantity into the normalized
+ * Inventory Item Master, lot/batch register and central stock ledger. This is
+ * the only inventory-posting endpoint for a QC that has no Material Receipt;
+ * it never reads browser state and commits all stock evidence atomically.
+ */
+router.post('/purchase-indent-quality-checks/:qcNumber/post-stock', async (req, res) => {
+  throw Object.assign(
+    new Error('Purchase Indent quality stock posting is obsolete. Post accepted material from the linked Material Receipt Quality Check.'),
+    { status: 410 }
+  );
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    const inspectionResult = await client.query(
+      'SELECT * FROM purchase_indent_quality_checks WHERE qc_number=$1 FOR UPDATE',
+      [req.params.qcNumber]
+    );
+    const inspection = inspectionResult.rows[0];
+    if (!inspection) throw Object.assign(new Error('Purchase Indent Quality Check not found; stock cannot be posted.'), { status: 404 });
+    const qc = inspection.payload || {};
+    const viewQC = (row, duplicate) => ({
+      ...(row.payload || {}),
+      version: Number(row.version),
+      recordVersion: Number(row.version),
+      postedToInventory: Boolean(row.payload?.postedToInventory),
+      postedAt: row.payload?.postedAt || '',
+      postedBy: row.payload?.postedBy || '',
+      inventoryPostedQty: Number(row.payload?.inventoryPostedQty || 0),
+      duplicate: Boolean(duplicate)
+    });
+    const existingMovements = await client.query(
+      'SELECT * FROM purchase_indent_qc_stock_movements WHERE qc_number=$1 ORDER BY line_number FOR UPDATE',
+      [inspection.qc_number]
+    );
+    if (qc.postedToInventory && !existingMovements.rowCount) {
+      throw conflict('This Quality Check is marked as posted but no stock evidence exists; reconcile it before retrying.');
+    }
+    if (existingMovements.rowCount || qc.postedToInventory) {
+      const indent = await readRecord(client, definitions.purchaseIndent, inspection.indent_number);
+      await client.query('COMMIT');
+      return res.json({
+        record: viewQC(inspection, true),
+        indent: indent ? view(indent, definitions.purchaseIndent) : null,
+        movements: existingMovements.rows,
+        duplicate: true
+      });
+    }
+    if (!['Approved', 'Partially Approved'].includes(String(inspection.status))) {
+      throw conflict(`Only approved inspection quantity may enter stock (current: ${inspection.status}).`);
+    }
+    if (String(qc.receiptNumber || '') || String(qc.arrivalNumber || '')) {
+      throw conflict('This Quality Check is linked to a receipt or arrival; use the receipt stock-posting endpoint instead.');
+    }
+    const indentResult = await client.query(
+      'SELECT * FROM purchase_indents WHERE indent_number=$1 AND deleted_at IS NULL FOR UPDATE',
+      [inspection.indent_number]
+    );
+    const indent = indentResult.rows[0];
+    if (!indent) throw conflict('The linked Purchase Indent is unavailable; stock posting is blocked.');
+    const poNumber = String(indent.payload?.poNumber || qc.poNumber || '').trim();
+    if (!poNumber) throw conflict('The linked Purchase Indent has no Purchase Order; stock posting is blocked.');
+    const poResult = await client.query('SELECT * FROM purchase_orders WHERE po_number=$1 AND deleted_at IS NULL FOR SHARE', [poNumber]);
+    const poItems = Array.isArray(poResult.rows[0]?.payload?.items) ? poResult.rows[0].payload.items : [];
+    if (!poItems.length) throw conflict(`Purchase Order ${poNumber} has no material lines to validate posted stock against.`);
+    const lines = Array.isArray(qc.items) ? qc.items : [];
+    const acceptedLines = [];
+    const usedLines = new Set();
+    for (const [index, line] of lines.entries()) {
+      const received = Number(line?.receivedQty);
+      const accepted = Number(line?.acceptedQty);
+      const rejected = Number(line?.rejectedQty);
+      if (![received, accepted, rejected].every(Number.isFinite) || received <= 0 || accepted < 0 || rejected < 0 || accepted + rejected > received) {
+        throw bad(`Invalid inspection quantities on Quality Check line ${index + 1}.`);
+      }
+      if (accepted <= 0) continue;
+      const code = String(line.materialCode || '').trim();
+      const name = String(line.materialName || '').trim();
+      if (!code && !name) throw bad(`Accepted Quality Check line ${index + 1} has no material identity.`);
+      const poLine = poItems.find((item) => code
+        ? String(item.itemCode || item.materialCode || '').trim().toLowerCase() === code.toLowerCase()
+        : String(item.itemName || item.materialName || '').trim().toLowerCase() === name.toLowerCase());
+      if (!poLine) throw bad(`"${name || code}" is not a material on Purchase Order ${poNumber}.`);
+      if (usedLines.has(index)) throw bad('Duplicate Quality Check line detected.');
+      usedLines.add(index);
+      const poQty = Number(poLine.quantity ?? poLine.receivedQty);
+      if (Number.isFinite(poQty) && accepted > poQty + 1e-9) {
+        throw bad(`Accepted quantity ${accepted} exceeds the ordered quantity ${poQty} for "${name || code}".`);
+      }
+      acceptedLines.push({ ...line, lineNumber: index + 1, received, accepted, rejected, itemCode: code || String(poLine.itemCode || poLine.materialCode || '') });
+    }
+    if (!acceptedLines.length) throw conflict('No accepted quantity is available to post.');
+
+    const movements = [];
+    for (const line of acceptedLines) {
+      const ledgerId = `indent-qc-stock-${inspection.qc_number}-${line.lineNumber}`;
+      const result = await postStockMovement(client, req, {
+        ledgerId,
+        itemCode: line.itemCode,
+        materialName: line.materialName || line.itemCode,
+        movementType: 'IN',
+        quantity: line.accepted,
+        unit: line.unit || 'Nos',
+        unitCost: 0,
+        entryDate: qc.inspectionDate || new Date().toISOString().slice(0, 10),
+        sourceDocType: 'Quality Accepted Indent Inspection',
+        sourceDocRef: inspection.qc_number,
+        location: line.warehouse || '',
+        batchNo: String(line.batchNumber || ''),
+        batchId: String(line.internalBatchId || ''),
+        batchInitialQty: line.accepted,
+        lotNumber: String(line.lotNumber || ''),
+        batchMetadata: {
+          ...line,
+          receiptNumber: '',
+          indentNumber: inspection.indent_number,
+          qcNumber: inspection.qc_number,
+          poNumber,
+          supplier: qc.vendor || indent.payload?.vendor || '',
+          grnNumber: '',
+          receivedQty: line.received,
+          acceptedQty: line.accepted,
+          rejectedQty: line.rejected
+        },
+        payload: {
+          qcNumber: inspection.qc_number,
+          indentNumber: inspection.indent_number,
+          poNumber,
+          lineNumber: line.lineNumber,
+          batchNumber: line.batchNumber || '',
+          lotNumber: line.lotNumber || ''
+        },
+        reason: 'Quality accepted Purchase Indent inspection posting'
+      });
+      if (result.duplicate) throw conflict(`Stock ledger entry ${ledgerId} already exists for a different movement.`);
+      const balanceBefore = result.balanceAfter - line.accepted;
+      const movement = await client.query(
+        `INSERT INTO purchase_indent_qc_stock_movements
+           (qc_number,indent_number,po_number,line_number,material_key,material_code,material_name,unit,
+            quantity,balance_before,balance_after,batch_number,lot_number,actor_id,actor_email)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING *`,
+        [inspection.qc_number, inspection.indent_number, poNumber, line.lineNumber,
+          String(line.itemCode || line.materialName).trim().toLowerCase(), line.itemCode,
+          String(line.materialName || line.itemCode), line.unit || 'Nos', line.accepted,
+          balanceBefore, result.balanceAfter, String(line.batchNumber || ''), String(line.lotNumber || ''),
+          req.user?.id || null, req.user?.email || '']
+      );
+      await client.query(
+        `INSERT INTO purchase_indent_qc_stock_audit
+           (movement_id,qc_number,indent_number,actor_id,actor_email,actor_role,action,before_values,after_values)
+         VALUES($1,$2,$3,$4,$5,$6,'POST',$7::jsonb,$8::jsonb)`,
+        [movement.rows[0].id, inspection.qc_number, inspection.indent_number, req.user?.id || null,
+          req.user?.email || '', req.user?.role || req.user?.roleKey || '',
+          JSON.stringify({ balanceBefore, stockLedgerId: ledgerId }), JSON.stringify(movement.rows[0])]
+      );
+      movements.push(movement.rows[0]);
+    }
+
+    const postedQty = acceptedLines.reduce((sum, line) => sum + line.accepted, 0);
+    const now = new Date().toISOString();
+    const actor = req.user?.name || req.user?.email || 'ERP user';
+    const qcAfter = {
+      ...qc,
+      postedToInventory: true,
+      postedAt: now,
+      postedBy: actor,
+      inventoryPostedQty: postedQty,
+      history: [...(qc.history || []), { action: 'Accepted material added to PostgreSQL inventory', details: `${acceptedLines.length} line(s) | ${postedQty} unit(s)`, at: now, by: actor }],
+      updatedAt: now
+    };
+    const savedQC = await client.query(
+      'UPDATE purchase_indent_quality_checks SET payload=$2::jsonb,version=version+1,updated_at=now(),updated_by=$3 WHERE qc_number=$1 RETURNING *',
+      [inspection.qc_number, JSON.stringify(qcAfter), req.user?.email || '']
+    );
+    const indentAfter = {
+      ...indent.payload,
+      inventoryPosted: true,
+      inventoryPostedAt: now,
+      inventoryPostedBy: actor,
+      inventoryPostedQty: postedQty,
+      updatedAt: now
+    };
+    const savedIndent = await client.query(
+      'UPDATE purchase_indents SET payload=$2::jsonb,version=version+1,updated_at=now(),updated_by=$3 WHERE indent_number=$1 RETURNING *',
+      [inspection.indent_number, JSON.stringify(indentAfter), req.user?.email || '']
+    );
+    await indentQCAudit(client, req, inspection.qc_number, inspection.indent_number, 'POST_STOCK', qc, qcAfter);
+    await audit(client, req, 'purchaseIndent', inspection.indent_number, 'INDENT_QC_STOCK_POSTED', indent.payload, indentAfter, `Quality Check ${inspection.qc_number}`);
+    await client.query('COMMIT');
+    res.json({
+      record: viewQC(savedQC.rows[0], false),
+      indent: view(savedIndent.rows[0], definitions.purchaseIndent),
+      movements,
+      duplicate: false
+    });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 });
 router.post('/purchase-orders/from-quotation', async (req, res) => {
   authorizePurchaseOrder(req);
@@ -836,6 +1274,16 @@ router.post('/purchase-orders/from-quotation', async (req, res) => {
       return res.json({ record: poView(alreadyCreated.rows[0]), duplicate: true });
     }
     if (!['Accepted', 'Approved'].includes(String(quote.status))) throw conflict('The Vendor Quotation must be accepted in PostgreSQL before creating a Purchase Order.');
+    const activeRevisionNumber = Number(quote.active_revision_number || 0);
+    const activeRevisionStatus = await client.query(
+      `SELECT event_type FROM vendor_quotation_revision_events
+       WHERE quotation_number=$1 AND revision_number=$2
+       ORDER BY id DESC LIMIT 1`,
+      [quotationNumber, activeRevisionNumber]
+    );
+    if (activeRevisionStatus.rows[0]?.event_type !== 'APPROVED') {
+      throw conflict('Only the latest approved Vendor Quotation revision can be converted to a Purchase Order.');
+    }
     if (quote.payload.poNumber || quote.payload.purchaseOrderNumber || ['PO Created', 'Ordered'].includes(quote.status)) throw conflict('This Vendor Quotation already generated a Purchase Order.');
     validatePurchaseOrderSnapshot(data, quote);
     const poNumber = String(data.reference).trim();
@@ -864,14 +1312,13 @@ router.post('/purchase-orders/from-quotation', async (req, res) => {
       const result = await client.query('SELECT * FROM purchase_indents WHERE indent_number=$1 AND deleted_at IS NULL FOR UPDATE', [indentNumber]);
       indent = result.rows[0];
       if (!indent) throw conflict('The referenced Purchase Indent is unavailable in PostgreSQL.');
-      if (indent.status === 'Cancelled' || indent.status === 'Converted to PO') throw conflict(`Purchase Indent ${indentNumber} is ${indent.status} and cannot be converted again.`);
+      if (indent.status === 'Cancelled') throw conflict(`Purchase Indent ${indentNumber} is Cancelled and cannot be converted.`);
       if (!indent.payload.adminApprovedAt) throw conflict(`Purchase Indent ${indentNumber} requires Admin approval before conversion.`);
-      if (indent.payload.poNumber && String(indent.payload.poNumber) !== poNumber) throw conflict(`Purchase Indent ${indentNumber} is already linked to PO ${indent.payload.poNumber}.`);
     }
     const inserted = await client.query(
-      `INSERT INTO purchase_orders(po_number,quotation_number,indent_number,pr_number,vendor_name,status,payload,create_token,created_by,updated_by)
-       VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$9) RETURNING *`,
-      [poNumber, quotationNumber, indentNumber, prNumber, quote.vendor_name, String(data.status || data.payload.poDetails.poStatus || 'Submitted'), JSON.stringify(data), token, req.user.email]
+      `INSERT INTO purchase_orders(po_number,quotation_number,quotation_revision_number,indent_number,pr_number,vendor_name,status,payload,create_token,created_by,updated_by)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$10) RETURNING *`,
+      [poNumber, quotationNumber, activeRevisionNumber, indentNumber, prNumber, quote.vendor_name, String(data.status || data.payload.poDetails.poStatus || 'Submitted'), JSON.stringify(data), token, req.user.email]
     );
     const quoteAfter = { ...quote.payload, status: 'PO Created', poNumber, purchaseOrderId: poNumber, purchaseOrderNumber: poNumber, poCreatedDate: new Date().toISOString(), updatedAt: new Date().toISOString() };
     await client.query("UPDATE vendor_quotations SET status='PO Created',payload=$2::jsonb,version=version+1,updated_at=now(),updated_by=$3 WHERE quotation_number=$1", [quotationNumber, JSON.stringify(quoteAfter), req.user.email]);
@@ -879,9 +1326,54 @@ router.post('/purchase-orders/from-quotation', async (req, res) => {
     const enquiryAfter = { ...enquiry.payload, status: 'Closed', poNumber, closedAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
     await client.query("UPDATE vendor_enquiries SET status='Closed',payload=$2::jsonb,version=version+1,updated_at=now(),updated_by=$3 WHERE enquiry_number=$1", [enquiry.enquiry_number, JSON.stringify(enquiryAfter), req.user.email]);
     await audit(client, req, 'vendorEnquiry', enquiry.enquiry_number, 'PURCHASE_ORDER_CREATED', enquiry.payload, enquiryAfter);
+    let indentAfter = null;
     if (indent) {
-      const indentAfter = { ...indent.payload, status: 'Converted to PO', poNumber, convertedAt: new Date().toISOString(), updatedAt: new Date().toISOString(), history: [...(indent.payload.history || []), { action: 'Converted to Purchase Order', details: `PO ${poNumber}`, at: new Date().toISOString(), by: req.user.email }] };
-      await client.query("UPDATE purchase_indents SET status='Converted to PO',payload=$2::jsonb,version=version+1,updated_at=now(),updated_by=$3 WHERE indent_number=$1", [indentNumber, JSON.stringify(indentAfter), req.user.email]);
+      const sourceItems = await loadPurchaseIndentItems(client, indent);
+      const totals = await existingIndentAllocationTotals(client, indentNumber, sourceItems);
+      const hasUnallocatedQuantity = sourceItems.some((item, index) =>
+        Number(item.required_qty) - totals[index] > 0.00005
+      );
+      const activeEnquiries = await client.query(
+        `SELECT count(DISTINCT enquiry.enquiry_number)::int AS total,
+                count(DISTINCT order_row.po_number)::int AS converted
+         FROM vendor_enquiries enquiry
+         LEFT JOIN vendor_quotations quotation
+           ON quotation.enquiry_number=enquiry.enquiry_number AND quotation.deleted_at IS NULL
+         LEFT JOIN purchase_orders order_row
+           ON order_row.quotation_number=quotation.quotation_number AND order_row.deleted_at IS NULL
+         WHERE enquiry.indent_number=$1 AND enquiry.deleted_at IS NULL AND enquiry.status <> 'Cancelled'
+           AND NOT EXISTS (
+             SELECT 1 FROM vendor_enquiry_items line
+             WHERE line.enquiry_number=enquiry.enquiry_number
+               AND line.allocated_qty > COALESCE((
+                 SELECT SUM(transfer.transferred_qty)
+                 FROM vendor_enquiry_allocation_transfers transfer
+                 JOIN vendor_enquiries followup
+                   ON followup.enquiry_number=transfer.followup_enquiry_number
+                 WHERE transfer.source_enquiry_number=line.enquiry_number
+                   AND transfer.source_line_number=line.source_line_number
+                   AND followup.deleted_at IS NULL AND followup.status <> 'Cancelled'
+               ),0) + 0.00005
+           )`,
+        [indentNumber]
+      );
+      const allEnquiriesConverted = Number(activeEnquiries.rows[0]?.total || 0) > 0
+        && Number(activeEnquiries.rows[0]?.converted || 0) >= Number(activeEnquiries.rows[0]?.total || 0);
+      const nextIndentStatus = hasUnallocatedQuantity
+        ? (indent.status === 'Converted to PO' ? 'Under Purchase Review' : indent.status)
+        : allEnquiriesConverted ? 'Converted to PO' : indent.status;
+      const previousPoNumbers = Array.isArray(indent.payload.poNumbers) ? indent.payload.poNumbers : [];
+      const poNumbers = Array.from(new Set([...previousPoNumbers, ...(indent.payload.poNumber ? [indent.payload.poNumber] : []), poNumber]));
+      indentAfter = {
+        ...indent.payload,
+        status: nextIndentStatus,
+        poNumber: indent.payload.poNumber || poNumber,
+        poNumbers,
+        convertedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        history: [...(indent.payload.history || []), { action: 'Converted to Purchase Order', details: `PO ${poNumber}`, at: new Date().toISOString(), by: req.user.email }]
+      };
+      await client.query('UPDATE purchase_indents SET status=$2,payload=$3::jsonb,version=version+1,updated_at=now(),updated_by=$4 WHERE indent_number=$1', [indentNumber, nextIndentStatus, JSON.stringify(indentAfter), req.user.email]);
       await audit(client, req, 'purchaseIndent', indentNumber, 'CONVERTED_TO_PO', indent.payload, indentAfter);
     }
     let purchaseRequestAfter = null;
@@ -899,7 +1391,7 @@ router.post('/purchase-orders/from-quotation', async (req, res) => {
     }
     await poAudit(client, req, poNumber, 'CREATE_FROM_ACCEPTED_QUOTATION', null, data);
     await client.query('COMMIT');
-    res.status(201).json({ record: poView(inserted.rows[0]), quotation: { ...quoteAfter, version: Number(quote.version) + 1 }, enquiry: { ...enquiryAfter, version: Number(enquiry.version) + 1 }, indent: indent ? { ...indent.payload, status: 'Converted to PO', poNumber, convertedAt: new Date().toISOString(), version: Number(indent.version) + 1 } : null, purchaseRequest: purchaseRequest ? { ...purchaseRequestAfter, version: Number(purchaseRequest.version) + 1 } : null, duplicate: false });
+    res.status(201).json({ record: poView(inserted.rows[0]), quotation: { ...quoteAfter, version: Number(quote.version) + 1 }, enquiry: { ...enquiryAfter, version: Number(enquiry.version) + 1 }, indent: indentAfter ? { ...withoutIndentDeliveryDate(indentAfter), version: Number(indent.version) + 1 } : null, purchaseRequest: purchaseRequest ? { ...purchaseRequestAfter, version: Number(purchaseRequest.version) + 1 } : null, duplicate: false });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
 });
 const writeRecord = async (client, req, kind, d, id, payload, token, existing = null) => {
@@ -924,26 +1416,488 @@ const writeRecord = async (client, req, kind, d, id, payload, token, existing = 
      VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$8) RETURNING *`, vals);
   return row.rows[0];
 };
+const writeVendorEnquiryItems = async (client, enquiryNumber, indentNumber, allocations) => {
+  for (const allocation of allocations) {
+    await client.query(
+      `INSERT INTO vendor_enquiry_items(enquiry_number,indent_number,source_line_number,allocated_qty,payload)
+       VALUES($1,$2,$3,$4,$5::jsonb)`,
+      [enquiryNumber, indentNumber, allocation.sourceLineNumber, allocation.allocatedQty, JSON.stringify(allocation.item)]
+    );
+  }
+};
 
 router.get('/sequences/:kind/next', async (req, res) => {
-  const d = definition(req.params.kind); authorize(req, d.permissions);
+  const d = definition(req.params.kind); authorize(req, d.writePermissions || d.permissions);
   const client = await getPool().connect();
   try {
     await client.query('BEGIN');
-    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`procurement-sequence:${d.sequence}`]);
-    const stored = await client.query('SELECT last_number FROM procurement_sequences WHERE sequence_key=$1 FOR UPDATE', [d.sequence]);
-    const [maximum, legacy] = await Promise.all([
-      client.query(`SELECT COALESCE(max((regexp_match(${d.id},'([0-9]+)$'))[1]::bigint),0) AS n FROM ${d.table}`),
-      client.query('SELECT data FROM erp_state WHERE storage_key=$1', [d.legacy])
-    ]);
-    let max = Math.max(Number(stored.rows[0]?.last_number || 0), Number(maximum.rows[0]?.n || 0));
-    const old = Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : [];
-    for (const item of old) { const match = String(item?.[d.key] || '').match(/(\d+)$/); if (match) max = Math.max(max, Number(match[1])); }
-    const next = max + 1;
-    await client.query(`INSERT INTO procurement_sequences(sequence_key,last_number,updated_at) VALUES($1,$2,now()) ON CONFLICT(sequence_key) DO UPDATE SET last_number=EXCLUDED.last_number,updated_at=now()`, [d.sequence, next]);
+    const number = await reserveProcurementNumber(client, req.params.kind);
     await client.query('COMMIT');
-    res.json({ number: `${d.prefix}-${String(next).padStart(6, '0')}` });
+    res.json({ number });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+});
+
+router.get('/vendor-enquiries/vendors', async (req, res) => {
+  authorize(req, definitions.vendorEnquiry.writePermissions);
+  const search = String(req.query.search || '').trim().slice(0, 100);
+  const result = await getPool().query(
+    `SELECT id,vendor_code,name,contact_person,phone,email,payload->>'product' AS product,payload->>'seq' AS payload_seq
+     FROM vendors
+     WHERE deleted_at IS NULL
+       AND ($1='' OR name ILIKE '%' || $1 || '%' OR vendor_code ILIKE '%' || $1 || '%' OR contact_person ILIKE '%' || $1 || '%')
+     ORDER BY lower(name),id
+     LIMIT 50`,
+    [search]
+  );
+  res.json({
+    records: result.rows.map((row) => ({
+      id: row.id,
+      seq: Number(row.payload_seq) || Number(String(row.vendor_code || '').replace(/\D/g, '')) || row.id,
+      name: row.name,
+      vendorCode: row.vendor_code,
+      contactPerson: row.contact_person,
+      phone: row.phone,
+      email: row.email,
+      product: row.product || 'Other'
+    }))
+  });
+});
+
+router.get('/vendor-quotations/:number/revisions', async (req, res) => {
+  authorize(req, ['purchase_request.view']);
+  const quotationNumber = String(req.params.number || '').trim();
+  const quotation = await getPool().query(
+    'SELECT active_revision_number FROM vendor_quotations WHERE quotation_number=$1 AND deleted_at IS NULL',
+    [quotationNumber]
+  );
+  if (!quotation.rowCount) throw Object.assign(new Error('Vendor Quotation not found.'), { status: 404 });
+  const revisions = await getPool().query(
+    `SELECT revision_number,snapshot,submitted_by,submitted_at
+     FROM vendor_quotation_revisions WHERE quotation_number=$1
+     ORDER BY revision_number DESC`,
+    [quotationNumber]
+  );
+  const events = await getPool().query(
+    `SELECT revision_number,event_type,actor_email,actor_name,reason,created_at
+     FROM vendor_quotation_revision_events WHERE quotation_number=$1
+     ORDER BY id`,
+    [quotationNumber]
+  );
+  const followups = await getPool().query(
+    `SELECT followup.followup_enquiry_number,followup.parent_enquiry_number,
+            followup.indent_number,followup.reason,followup.created_by,followup.created_at,
+            enquiry.payload->>'vendorName' AS vendor_name,enquiry.status
+     FROM vendor_enquiry_followups followup
+     JOIN vendor_enquiries enquiry
+       ON enquiry.enquiry_number=followup.followup_enquiry_number
+     WHERE followup.source_quotation_number=$1 AND enquiry.deleted_at IS NULL
+     ORDER BY followup.created_at DESC`,
+    [quotationNumber]
+  );
+  const eventsByRevision = new Map();
+  for (const event of events.rows) {
+    const list = eventsByRevision.get(Number(event.revision_number)) || [];
+    list.push({
+      type: event.event_type,
+      actorEmail: event.actor_email,
+      actorName: event.actor_name,
+      reason: event.reason,
+      at: event.created_at?.toISOString?.() || event.created_at
+    });
+    eventsByRevision.set(Number(event.revision_number), list);
+  }
+  res.json({
+    activeRevisionNumber: Number(quotation.rows[0].active_revision_number || 0),
+    revisions: revisions.rows.map((revision) => ({
+      revisionNumber: Number(revision.revision_number),
+      snapshot: revision.snapshot,
+      submittedBy: revision.submitted_by,
+      submittedAt: revision.submitted_at?.toISOString?.() || revision.submitted_at || null,
+      events: eventsByRevision.get(Number(revision.revision_number)) || []
+    })),
+    followupEnquiries: followups.rows.map((followup) => ({
+      enquiryNumber: followup.followup_enquiry_number,
+      parentEnquiryNumber: followup.parent_enquiry_number,
+      indentNumber: followup.indent_number,
+      reason: followup.reason,
+      vendorName: followup.vendor_name,
+      status: followup.status,
+      createdBy: followup.created_by,
+      createdAt: followup.created_at?.toISOString?.() || followup.created_at
+    }))
+  });
+});
+
+router.post('/vendor-quotations/:number/revision-requests', async (req, res) => {
+  authorize(req, ['vendor_quotation.revision']);
+  const quotationNumber = String(req.params.number || '').trim();
+  const reason = String(req.body?.reason || '').trim().slice(0, 2000);
+  if (!reason) throw bad('A reason is required to request a quotation revision.');
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    const quotation = await client.query(
+      'SELECT * FROM vendor_quotations WHERE quotation_number=$1 AND deleted_at IS NULL FOR UPDATE',
+      [quotationNumber]
+    );
+    if (!quotation.rowCount) throw Object.assign(new Error('Vendor Quotation not found.'), { status: 404 });
+    const row = quotation.rows[0];
+    if (row.status !== 'Rejected') throw conflict('A revision can only be requested for a rejected Vendor Quotation.');
+    const revisionNumber = Number(row.active_revision_number || 0);
+    const latest = await client.query(
+      `SELECT event_type,reason FROM vendor_quotation_revision_events
+       WHERE quotation_number=$1 AND revision_number=$2 ORDER BY id DESC LIMIT 1`,
+      [quotationNumber, revisionNumber]
+    );
+    if (latest.rows[0]?.event_type === 'REQUESTED') {
+      if (latest.rows[0].reason !== reason) throw conflict('A revision request already exists for this rejected revision.');
+      await client.query('COMMIT');
+      return res.json({ requested: true, duplicate: true, revisionNumber });
+    }
+    if (latest.rows[0]?.event_type !== 'REJECTED') {
+      throw conflict('Only the latest rejected quotation revision can be sent for revision.');
+    }
+    await writeQuotationRevisionEvent(client, req, {
+      quotationNumber,
+      revisionNumber,
+      eventType: 'REQUESTED',
+      reason,
+      eventKey: `vendor-quotation-revision-requested:${quotationNumber}:${revisionNumber}`
+    });
+    await audit(client, req, 'vendorQuotation', quotationNumber, 'REVISION_REQUESTED',
+      row.payload, row.payload, reason);
+    await client.query('COMMIT');
+    res.json({ requested: true, duplicate: false, revisionNumber });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally { client.release(); }
+});
+
+router.post('/vendor-quotations/:number/revisions', async (req, res) => {
+  authorize(req, ['vendor_quotation.revision']);
+  const quotationNumber = String(req.params.number || '').trim();
+  const token = String(req.body?.submissionToken || '');
+  if (!/^[A-Za-z0-9._:-]{8,120}$/.test(token)) throw bad('A valid revision submission idempotency token is required.');
+  const patch = sanitizePayload('vendorQuotation', req.body?.data);
+  const requestHash = createHash('sha256').update(canonical(patch)).digest('hex');
+  const version = Number(req.body?.version);
+  if (!Number.isInteger(version) || version < 1) throw bad('The PostgreSQL version last read is required.');
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`vendor-quotation-revision-token:${token}`]);
+    const retry = await client.query(
+      'SELECT * FROM vendor_quotation_revisions WHERE submission_token=$1 FOR SHARE',
+      [token]
+    );
+    if (retry.rowCount) {
+      if (retry.rows[0].quotation_number !== quotationNumber || retry.rows[0].submission_hash !== requestHash) {
+        throw conflict('This revision submission token was already used for different data.');
+      }
+      const current = await readRecord(client, definitions.vendorQuotation, quotationNumber);
+      if (!current || current.deleted_at) throw conflict('The Vendor Quotation revision is no longer available.');
+      await client.query('COMMIT');
+      return res.json({ record: view(current, definitions.vendorQuotation), revisionNumber: Number(retry.rows[0].revision_number), duplicate: true });
+    }
+    const current = await readRecord(client, definitions.vendorQuotation, quotationNumber, true);
+    if (!current || current.deleted_at) throw Object.assign(new Error('Vendor Quotation not found.'), { status: 404 });
+    if (Number(current.version) !== version) throw conflict('Record changed in PostgreSQL. Reload before submitting a revision.', view(current, definitions.vendorQuotation));
+    if (current.status !== 'Rejected') throw conflict('Only a rejected Vendor Quotation can receive a new revision.');
+    const activeRevisionNumber = Number(current.active_revision_number || 0);
+    const latest = await client.query(
+      `SELECT event_type FROM vendor_quotation_revision_events
+       WHERE quotation_number=$1 AND revision_number=$2 ORDER BY id DESC LIMIT 1`,
+      [quotationNumber, activeRevisionNumber]
+    );
+    if (latest.rows[0]?.event_type !== 'REQUESTED') {
+      throw conflict('Purchase must request a revision before the revised quotation can be submitted.');
+    }
+    const enquiry = await readRecord(client, definitions.vendorEnquiry, current.enquiry_number, true);
+    if (!enquiry || enquiry.deleted_at || enquiry.status === 'Cancelled') {
+      throw conflict('Referenced active Vendor Enquiry does not exist in PostgreSQL.');
+    }
+    const nextRevisionNumber = activeRevisionNumber + 1;
+    const submittedAt = new Date().toISOString();
+    const revised = {
+      ...current.payload,
+      ...patch,
+      quotationNumber,
+      enquiryNumber: current.enquiry_number,
+      vendorId: current.vendor_id,
+      vendorName: current.vendor_name,
+      revisionNumber: nextRevisionNumber,
+      submittedBy: String(req.user?.name || req.user?.email || ''),
+      submittedAt,
+      status: 'Received',
+      rejectionReason: '',
+      rejectedBy: '',
+      rejectedAt: '',
+      rejectedDate: '',
+      rejectedTime: '',
+      acceptedBy: '',
+      acceptedDate: '',
+      acceptedTime: '',
+      approvedBy: '',
+      approvedAt: '',
+      updatedAt: submittedAt
+    };
+    validate('vendorQuotation', revised);
+    validateVendorEnquiryQuotation(enquiry, revised);
+    const submitted = await client.query(
+      `INSERT INTO vendor_quotation_revisions
+         (quotation_number,revision_number,snapshot,submission_token,submission_hash,submitted_by,submitted_at)
+       VALUES($1,$2,$3::jsonb,$4,$5,$6,$7)`,
+      [quotationNumber, nextRevisionNumber, JSON.stringify(revised), token, requestHash,
+        req.user.email, submittedAt]
+    );
+    void submitted;
+    const updated = await client.query(
+      `UPDATE vendor_quotations
+       SET active_revision_number=$2,status='Received',payload=$3::jsonb,
+           version=version+1,updated_at=now(),updated_by=$4
+       WHERE quotation_number=$1 AND version=$5 RETURNING *`,
+      [quotationNumber, nextRevisionNumber, JSON.stringify(revised), req.user.email, version]
+    );
+    if (!updated.rowCount) throw conflict('Record changed while the revision was being submitted.');
+    await writeQuotationRevisionEvent(client, req, {
+      quotationNumber,
+      revisionNumber: nextRevisionNumber,
+      eventType: 'SUBMITTED',
+      eventKey: `vendor-quotation-revision-submitted:${quotationNumber}:${nextRevisionNumber}`
+    });
+    await audit(client, req, 'vendorQuotation', quotationNumber, 'REVISION_SUBMITTED',
+      current.payload, revised);
+    await writeVendorQuotationNotification(
+      client, req, view(updated.rows[0], definitions.vendorQuotation), 'revision_submitted', nextRevisionNumber
+    );
+    await client.query('COMMIT');
+    res.status(201).json({ record: view(updated.rows[0], definitions.vendorQuotation), revisionNumber: nextRevisionNumber, duplicate: false });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally { client.release(); }
+});
+
+router.post('/vendor-enquiries/:number/follow-ups', async (req, res) => {
+  authorize(req, ['vendor_quotation.revision']);
+  const parentEnquiryNumber = String(req.params.number || '').trim();
+  const sourceQuotationNumber = String(req.body?.sourceQuotationNumber || '').trim();
+  const reason = String(req.body?.reason || '').trim().slice(0, 2000);
+  const vendorId = String(req.body?.vendorId || '').trim();
+  const allocations = req.body?.allocations;
+  const createToken = String(req.body?.createToken || '');
+  if (!sourceQuotationNumber || !reason || !vendorId) {
+    throw bad('Rejected quotation, alternate vendor and reason are required to create a follow-up enquiry.');
+  }
+  if (!Array.isArray(allocations) || !allocations.length) throw bad('Select at least one rejected material and quantity.');
+  if (!/^[A-Za-z0-9._:-]{8,120}$/.test(createToken)) throw bad('A valid follow-up enquiry idempotency token is required.');
+  const request = { parentEnquiryNumber, sourceQuotationNumber, reason, vendorId, allocations };
+  const requestHash = createHash('sha256').update(canonical(request)).digest('hex');
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`vendor-enquiry-followup-token:${createToken}`]);
+    const retry = await client.query(
+      'SELECT * FROM vendor_enquiry_followups WHERE create_token=$1 FOR UPDATE',
+      [createToken]
+    );
+    if (retry.rowCount) {
+      if (retry.rows[0].request_hash !== requestHash) {
+        throw conflict('This follow-up enquiry idempotency token was already used for different data.');
+      }
+      const saved = await readRecord(client, definitions.vendorEnquiry, retry.rows[0].followup_enquiry_number);
+      if (!saved || saved.deleted_at) throw conflict('This follow-up enquiry is no longer available.');
+      await client.query('COMMIT');
+      return res.json({ record: view(saved, definitions.vendorEnquiry), duplicate: true });
+    }
+
+    const quoteResult = await client.query(
+      'SELECT * FROM vendor_quotations WHERE quotation_number=$1 AND deleted_at IS NULL FOR UPDATE',
+      [sourceQuotationNumber]
+    );
+    const quotation = quoteResult.rows[0];
+    if (!quotation || quotation.status !== 'Rejected') {
+      throw conflict('A rejected Vendor Quotation is required to create a follow-up enquiry.');
+    }
+    const quoteRevision = Number(quotation.active_revision_number || 0);
+    const quoteDecision = await client.query(
+      `SELECT event_type FROM vendor_quotation_revision_events
+       WHERE quotation_number=$1 AND revision_number=$2 ORDER BY id DESC LIMIT 1`,
+      [sourceQuotationNumber, quoteRevision]
+    );
+    if (quoteDecision.rows[0]?.event_type !== 'REJECTED') {
+      throw conflict('The latest Vendor Quotation revision is not rejected.');
+    }
+    if (quotation.enquiry_number !== parentEnquiryNumber) {
+      throw bad('The rejected Vendor Quotation does not belong to the selected Vendor Enquiry.');
+    }
+    const parent = await readRecord(client, definitions.vendorEnquiry, parentEnquiryNumber, true);
+    if (!parent || parent.deleted_at || !parent.indent_number) {
+      throw conflict('The original Vendor Enquiry or Purchase Indent is unavailable.');
+    }
+    const indentNumber = String(parent.indent_number);
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`vendor-enquiry-indent:${indentNumber}`]);
+    const indent = await readRecord(client, definitions.purchaseIndent, indentNumber, true);
+    if (!indent || indent.deleted_at || indent.status === 'Cancelled') {
+      throw conflict('The original Purchase Indent is unavailable or cancelled.');
+    }
+    const vendorResult = await client.query(
+      `SELECT id,vendor_code,name,contact_person,phone,email,payload->>'gstin' AS gstin
+       FROM vendors WHERE deleted_at IS NULL
+         AND (id::text=$1 OR lower(vendor_code)=lower($1))
+       FOR SHARE`,
+      [vendorId]
+    );
+    const vendor = vendorResult.rows[0];
+    if (!vendor) throw bad('Select an active vendor from Vendor Master.');
+    if (String(vendor.id) === String(quotation.vendor_id) ||
+        String(vendor.name).trim().toLowerCase() === String(quotation.vendor_name).trim().toLowerCase()) {
+      throw bad('A follow-up enquiry must use a different vendor.');
+    }
+    const sourceRows = await client.query(
+      `SELECT source_line_number,allocated_qty,payload
+       FROM vendor_enquiry_items WHERE enquiry_number=$1 ORDER BY source_line_number FOR UPDATE`,
+      [parentEnquiryNumber]
+    );
+    const sourceItems = sourceRows.rows.map((row) => ({
+      ...row.payload,
+      sourceLineNumber: Number(row.source_line_number),
+      allocatedQty: Number(row.allocated_qty),
+      requiredQty: Number(row.allocated_qty)
+    }));
+    const allowedLines = new Map();
+    const quoteItems = Array.isArray(quotation.payload?.items) ? quotation.payload.items : [];
+    quoteItems.forEach((line, index) => {
+      const enquiryLine = enquiryLineForItem(line, index, sourceItems);
+      if (!enquiryLine) return;
+      const sourceItem = sourceItems[enquiryLine - 1];
+      const qty = Number(line.quotedQty ?? line.requiredQty ?? sourceItem.allocatedQty);
+      if (sourceItem && Number.isFinite(qty) && qty > 0) {
+        allowedLines.set(Number(sourceItem.sourceLineNumber), Math.min(qty, Number(sourceItem.allocatedQty)));
+      }
+    });
+    const normalized = [];
+    const seen = new Set();
+    for (const allocation of allocations) {
+      const sourceLineNumber = Number(allocation?.sourceLineNumber);
+      const quantity = Number(allocation?.quantity ?? allocation?.allocatedQty);
+      const allowedQuantity = allowedLines.get(sourceLineNumber);
+      if (!Number.isInteger(sourceLineNumber) || !allowedQuantity ||
+          !Number.isFinite(quantity) || quantity <= 0) {
+        throw bad('Each follow-up allocation must select a material line from the rejected quotation and use a positive quantity.');
+      }
+      if (seen.has(sourceLineNumber)) throw bad(`Duplicate follow-up allocation for Purchase Indent line ${sourceLineNumber}.`);
+      seen.add(sourceLineNumber);
+      const sourceItem = sourceItems.find((item) => Number(item.sourceLineNumber) === sourceLineNumber);
+      const allocated = await client.query(
+        'SELECT allocated_qty FROM vendor_enquiry_items WHERE enquiry_number=$1 AND source_line_number=$2',
+        [parentEnquiryNumber, sourceLineNumber]
+      );
+      const transferred = await client.query(
+        `SELECT COALESCE(SUM(transferred_qty),0)::numeric AS total
+         FROM vendor_enquiry_allocation_transfers
+         WHERE source_enquiry_number=$1 AND source_line_number=$2`,
+        [parentEnquiryNumber, sourceLineNumber]
+      );
+      const remainingSourceAllocation = Number(allocated.rows[0]?.allocated_qty || 0) - Number(transferred.rows[0]?.total || 0);
+      if (quantity > allowedQuantity + 0.00005 || quantity > remainingSourceAllocation + 0.00005) {
+        throw conflict(`Follow-up quantity for Purchase Indent line ${sourceLineNumber} exceeds the rejected quotation or untransferred allocation.`);
+      }
+      normalized.push({
+        sourceLineNumber,
+        transferredQty: quantity,
+        item: enquiryItemFromAllocation({
+          line_number: sourceLineNumber,
+          payload: sourceItem
+        }, quantity)
+      });
+    }
+
+    const enquiryNumber = await reserveProcurementNumber(client, 'vendorEnquiry');
+    const alternateVendor = {
+      vendorId: String(vendor.id),
+      vendorMasterId: String(vendor.id),
+      seq: Number(vendor.id) || vendor.vendor_code,
+      name: vendor.name,
+      vendorCode: vendor.vendor_code,
+      contactPerson: vendor.contact_person || '',
+      phone: vendor.phone || '',
+      email: vendor.email || '',
+      gstin: vendor.gstin || ''
+    };
+    const payload = {
+      enquiryNumber,
+      indentNumber,
+      prNumber: parent.pr_number || '',
+      soNumber: String(parent.payload.soNumber || indent.payload.soNumber || ''),
+      projectId: String(parent.payload.projectId || indent.payload.projectId || ''),
+      projectName: String(parent.payload.projectName || indent.payload.projectName || ''),
+      customer: String(parent.payload.customer || indent.payload.customer || indent.payload.customerName || ''),
+      requiredDate: String(parent.payload.requiredDate || indent.payload.requiredDate || ''),
+      sourceType: 'Purchase Indent',
+      vendorId: String(vendor.id),
+      vendorName: vendor.name,
+      vendors: [alternateVendor],
+      items: normalized.map((entry) => entry.item),
+      termsAndConditions: '',
+      remarks: reason,
+      validUntil: '',
+      status: 'Draft',
+      quotationNumbers: [],
+      poNumber: '',
+      parentEnquiryNumber,
+      sourceQuotationNumber,
+      followupReason: reason,
+      createdAt: new Date().toISOString()
+    };
+    const followup = await writeRecord(
+      client, req, 'vendorEnquiry', definitions.vendorEnquiry, enquiryNumber,
+      payload, `vendor-enquiry-followup:${createToken}`
+    );
+    await writeVendorEnquiryItems(client, enquiryNumber, indentNumber, normalized.map((entry) => ({
+      sourceLineNumber: entry.sourceLineNumber,
+      allocatedQty: entry.transferredQty,
+      item: entry.item
+    })));
+    await client.query(
+      `INSERT INTO vendor_enquiry_followups
+         (followup_enquiry_number,parent_enquiry_number,source_quotation_number,indent_number,reason,create_token,request_hash,created_by)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [enquiryNumber, parentEnquiryNumber, sourceQuotationNumber, indentNumber, reason, createToken, requestHash, req.user.email]
+    );
+    for (const entry of normalized) {
+      await client.query(
+        `INSERT INTO vendor_enquiry_allocation_transfers
+           (followup_enquiry_number,source_enquiry_number,indent_number,source_line_number,transferred_qty)
+         VALUES($1,$2,$3,$4,$5)`,
+        [enquiryNumber, parentEnquiryNumber, indentNumber, entry.sourceLineNumber, entry.transferredQty]
+      );
+    }
+    await audit(client, req, 'vendorEnquiry', enquiryNumber, 'CREATE_FOLLOWUP', null, payload, reason);
+    await audit(client, req, 'vendorQuotation', sourceQuotationNumber, 'FOLLOWUP_ENQUIRY_CREATED',
+      quotation.payload, { followupEnquiryNumber: enquiryNumber, vendorName: vendor.name }, reason);
+    await client.query(
+      `INSERT INTO erp_notifications
+         (id,event_key,target_department,notification_type,title,message,reference_id,navigation_path,created_by)
+       VALUES($1,$2,'Purchase Department','vendor_enquiry_followup_created',
+         'Follow-up Vendor Enquiry Created',$3,$4,$5,$6)
+       ON CONFLICT (event_key) DO NOTHING`,
+      [
+        randomUUID(),
+        `vendor-enquiry-followup-created:${enquiryNumber}`,
+        `Follow-up Vendor Enquiry ${enquiryNumber} was created for ${vendor.name} from rejected quotation ${sourceQuotationNumber}.`,
+        enquiryNumber,
+        `/vendor-enquiry/preview?enquiryNumber=${encodeURIComponent(enquiryNumber)}`,
+        req.user?.email || ''
+      ]
+    );
+    await client.query('COMMIT');
+    res.status(201).json({ record: view(followup, definitions.vendorEnquiry), duplicate: false });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally { client.release(); }
 });
 
 router.get('/:kind', async (req, res) => {
@@ -951,73 +1905,99 @@ router.get('/:kind', async (req, res) => {
   const result = await getPool().query(`SELECT * FROM ${d.table} WHERE deleted_at IS NULL ORDER BY updated_at DESC, ${d.id}`);
   res.json({ records: result.rows.map((row) => view(row, d)) });
 });
-router.get('/:kind/migration-preview', requireAdmin, async (req, res) => {
-  const d = definition(req.params.kind); const pool = getPool();
-  const [legacy, existing] = await Promise.all([
-    pool.query('SELECT data,updated_at FROM erp_state WHERE storage_key=$1', [d.legacy]),
-    pool.query(`SELECT ${d.id} AS id,payload,deleted_at FROM ${d.table}`)
-  ]);
-  const values = Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : [];
-  const byId = new Map(existing.rows.map((row) => [row.id, row]));
-  const eligible = []; const present = []; const conflicts = []; const deleted = []; const seen = new Set();
-  for (const payload of values) {
-    const id = String(payload?.[d.key] || '').trim();
-    if (!id) { conflicts.push({ id: '', reason: 'Missing record identifier' }); continue; }
-    if (seen.has(id)) { conflicts.push({ id, reason: 'Duplicate legacy identifier' }); continue; }
-    seen.add(id);
-    const current = byId.get(id);
-    if (current?.deleted_at) { deleted.push({ id, reason: 'Database record is soft-deleted' }); continue; }
-    if (current) {
-      const left = canonical(current.payload); const right = canonical(payload);
-      (left === right ? present : conflicts).push({ id, reason: left === right ? 'Already present' : 'PostgreSQL record differs' });
-      continue;
-    }
-    try { validate(req.params.kind, payload); eligible.push(payload); }
-    catch (error) { conflicts.push({ id, reason: error.message }); }
-  }
-  res.json({ entity: req.params.kind, eligible, existing: present, conflicts, deleted, counts: { eligible: eligible.length, existing: present.length, conflicts: conflicts.length, deleted: deleted.length }, legacyUpdatedAt: legacy.rows[0]?.updated_at || null });
-});
-router.post('/:kind/migration-preview/import-missing', requireAdmin, async (req, res) => {
-  const kind = req.params.kind; const d = definition(kind); const records = Array.isArray(req.body?.records) ? req.body.records : [];
-  if (!records.length || records.length > 1000) throw bad('Select between 1 and 1000 records to import.');
-  const client = await getPool().connect();
-  try {
-    await client.query('BEGIN'); const imported = []; const conflicts = [];
-    for (const payload of records) {
-      const id = validate(kind, payload);
-      const legacy = await client.query('SELECT data FROM erp_state WHERE storage_key=$1', [d.legacy]);
-      const source = (Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : []).filter((item) => String(item?.[d.key] || '').trim() === id);
-      if (source.length !== 1 || canonical(source[0]) !== canonical(payload)) {
-        conflicts.push({ id, reason: source.length ? 'Selected record differs from the current legacy source or has a duplicate legacy identifier' : 'Record is no longer present in the legacy source' });
-        continue;
-      }
-      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`procurement:${kind}:${id}`]);
-      const current = await readRecord(client, d, id, true);
-      if (current) { conflicts.push({ id, reason: current.deleted_at ? 'Deleted record is protected' : 'Record already exists' }); continue; }
-      if (kind === 'vendorEnquiry' && payload.indentNumber && !(await readRecord(client, definitions.purchaseIndent, String(payload.indentNumber)))) { conflicts.push({ id, reason: 'Referenced Purchase Indent is not imported' }); continue; }
-      if (kind === 'vendorEnquiry' && payload.prNumber) {
-        const request = await client.query("SELECT status,deleted_at FROM purchase_requests WHERE pr_number=$1", [String(payload.prNumber)]);
-        if (!request.rowCount || request.rows[0].deleted_at || request.rows[0].status !== 'Approved') {
-          conflicts.push({ id, reason: `Referenced approved Purchase Request ${payload.prNumber} is not available in PostgreSQL.` });
-          continue;
-        }
-      }
-      if (kind === 'vendorQuotation' && !(await readRecord(client, definitions.vendorEnquiry, String(payload.enquiryNumber)))) { conflicts.push({ id, reason: 'Referenced Vendor Enquiry is not imported' }); continue; }
-      const row = await writeRecord(client, req, kind, d, id, payload, null);
-      await audit(client, req, kind, id, 'IMPORT', null, payload, 'Admin-confirmed legacy procurement migration'); imported.push(view(row, d));
-    }
-    await client.query('COMMIT'); res.json({ imported, conflicts });
-  } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
-});
 router.get('/:kind/:id', async (req, res) => {
   const d = definition(req.params.kind); authorize(req, d.permissions);
   const row = await readRecord(getPool(), d, req.params.id);
   if (!row || row.deleted_at) return res.status(404).json({ error: 'Procurement record not found.' });
   res.json({ record: view(row, d) });
 });
+router.post('/vendor-enquiries/from-indent', async (req, res) => {
+  authorize(req, definitions.vendorEnquiry.writePermissions);
+  const data = req.body?.data;
+  const indentNumber = String(data?.indentNumber || '').trim();
+  const batchToken = String(req.body?.createToken || '');
+  if (!indentNumber) throw bad('A Purchase Indent reference is required.');
+  if (!/^[A-Za-z0-9._:-]{8,120}$/.test(batchToken)) throw bad('A valid allocation batch idempotency token is required.');
+  if (!Array.isArray(data?.groups) || !data.groups.length) throw bad('Allocate materials to at least one vendor.');
+  if (Buffer.byteLength(JSON.stringify(data)) > 8 * 1024 * 1024) throw Object.assign(new Error('Allocation batch exceeds the 8 MB limit.'), { status: 413 });
+  const requestHash = createHash('sha256').update(canonical(data)).digest('hex');
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`vendor-enquiry-batch:${batchToken}`]);
+    const retry = await client.query('SELECT * FROM vendor_enquiry_batches WHERE batch_token=$1 FOR UPDATE', [batchToken]);
+    if (retry.rowCount) {
+      if (retry.rows[0].request_hash !== requestHash) throw conflict('This allocation batch token was already used for different data.');
+      const saved = await client.query(
+        `SELECT enquiry.* FROM vendor_enquiry_batch_records batch
+         JOIN vendor_enquiries enquiry ON enquiry.enquiry_number=batch.enquiry_number
+         WHERE batch.batch_token=$1 ORDER BY batch.position FOR UPDATE OF enquiry`,
+        [batchToken]
+      );
+      if (!saved.rowCount || saved.rows.some((row) => row.deleted_at)) throw conflict('The Vendor Enquiry allocation batch can no longer be replayed.');
+      await client.query('COMMIT');
+      return res.json({ records: saved.rows.map((row) => view(row, definitions.vendorEnquiry)), duplicate: true });
+    }
+
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`vendor-enquiry-indent:${indentNumber}`]);
+    const indent = await readRecord(client, definitions.purchaseIndent, indentNumber, true);
+    if (!indent || indent.deleted_at) throw conflict('Referenced Purchase Indent does not exist in PostgreSQL.');
+    if (!indent.payload.adminApprovedAt && !indent.payload.repurchaseFor) throw conflict('Purchase Indent must be Admin-approved before Vendor Enquiry.');
+    if (indent.payload.sourceType === 'storeDirect') throw conflict('Historical direct indents cannot start new Vendor Enquiries.');
+    const sourceItems = await loadPurchaseIndentItems(client, indent);
+    const existingTotals = await existingIndentAllocationTotals(client, indentNumber, sourceItems);
+    const groups = prepareAllocationGroups(data.groups, sourceItems, existingTotals);
+    await client.query(
+      'INSERT INTO vendor_enquiry_batches(batch_token,indent_number,request_hash,created_by) VALUES($1,$2,$3,$4)',
+      [batchToken, indentNumber, requestHash, req.user.email]
+    );
+
+    const records = [];
+    for (let index = 0; index < groups.length; index += 1) {
+      const group = groups[index];
+      const enquiryNumber = await reserveProcurementNumber(client, 'vendorEnquiry');
+      const vendor = group.vendor;
+      const items = group.allocations.map((allocation) => allocation.item);
+      const payload = {
+        enquiryNumber,
+        indentNumber,
+        prNumber: '',
+        soNumber: String(indent.payload.soNumber || ''),
+        projectId: String(indent.payload.projectId || ''),
+        projectName: String(indent.payload.projectName || ''),
+        customer: String(indent.payload.customer || indent.payload.customerName || ''),
+        requiredDate: String(indent.payload.requiredDate || ''),
+        sourceType: 'Purchase Indent',
+        vendorId: vendor.vendorId,
+        vendorName: vendor.name,
+        vendors: [vendor],
+        items,
+        termsAndConditions: group.termsAndConditions,
+        remarks: group.remarks || String(data.remarks || '').trim(),
+        validUntil: group.validUntil || String(data.validUntil || '').trim(),
+        status: 'Draft',
+        quotationNumbers: [],
+        poNumber: '',
+        createdAt: new Date().toISOString()
+      };
+      const tokenSuffix = createHash('sha256').update(batchToken).digest('hex').slice(0, 40);
+      const recordToken = `vendor-enquiry-batch:${tokenSuffix}:${index + 1}`;
+      const row = await writeRecord(client, req, 'vendorEnquiry', definitions.vendorEnquiry, enquiryNumber, payload, recordToken);
+      await writeVendorEnquiryItems(client, enquiryNumber, indentNumber, group.allocations);
+      await audit(client, req, 'vendorEnquiry', enquiryNumber, 'CREATE', null, payload);
+      await client.query(
+        'INSERT INTO vendor_enquiry_batch_records(batch_token,enquiry_number,position) VALUES($1,$2,$3)',
+        [batchToken, enquiryNumber, index + 1]
+      );
+      records.push(view(row, definitions.vendorEnquiry));
+    }
+    await client.query('COMMIT');
+    res.status(201).json({ records, duplicate: false });
+  } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+});
 router.post('/:kind', async (req, res) => {
-  const kind = req.params.kind; const d = definition(kind); authorize(req, d.permissions);
-  const payload = req.body?.data; const id = validate(kind, payload); const token = String(req.body?.createToken || '');
+  const kind = req.params.kind; const d = definition(kind); authorize(req, d.writePermissions || d.permissions);
+  const payload = sanitizePayload(kind, req.body?.data); const id = validate(kind, payload); const token = String(req.body?.createToken || '');
   if (!/^[A-Za-z0-9._:-]{8,120}$/.test(token)) throw bad('A valid idempotency token is required.');
   const client = await getPool().connect();
   try {
@@ -1027,7 +2007,7 @@ router.post('/:kind', async (req, res) => {
     if (retry.rowCount) {
       if (retry.rows[0].deleted_at) throw conflict('Deleted record cannot be restored by retry.');
       const sameReplacementIntent = kind === 'purchaseIndent' && payload?.repurchaseFor && String(payload.repurchaseFor) === String(retry.rows[0].payload?.repurchaseFor || '');
-      if (canonical(retry.rows[0].payload) !== canonical(payload) && !sameReplacementIntent) throw conflict('This idempotency token was already used for different record data.');
+      if (canonical(sanitizePayload(kind, retry.rows[0].payload)) !== canonical(payload) && !sameReplacementIntent) throw conflict('This idempotency token was already used for different record data.');
       await client.query('COMMIT'); return res.json({ record: view(retry.rows[0], d), duplicate: true });
     }
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`procurement:${kind}:${id}`]);
@@ -1044,16 +2024,46 @@ router.post('/:kind', async (req, res) => {
       }
     }
     if (await readRecord(client, d, id, true)) throw conflict(`${d.key} already exists or is protected by deletion.`);
+    let indentAllocation = null;
     if (kind === 'vendorEnquiry' && payload.indentNumber) {
-      const indent = await readRecord(client, definitions.purchaseIndent, String(payload.indentNumber), true);
+      const indentNumber = String(payload.indentNumber);
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`vendor-enquiry-indent:${indentNumber}`]);
+      const indent = await readRecord(client, definitions.purchaseIndent, indentNumber, true);
       if (!indent || indent.deleted_at) throw conflict('Referenced Purchase Indent does not exist in PostgreSQL.');
       if (!indent.payload.adminApprovedAt && !indent.payload.repurchaseFor) throw conflict('Purchase Indent must be Admin-approved before Vendor Enquiry.');
       if (indent.payload.sourceType === 'storeDirect') throw conflict('Historical direct indents cannot start new Vendor Enquiries.');
-      const existingEnquiry = await client.query(
-        'SELECT enquiry_number FROM vendor_enquiries WHERE indent_number=$1 AND deleted_at IS NULL LIMIT 1',
-        [String(payload.indentNumber)]
-      );
-      if (existingEnquiry.rowCount) throw conflict(`Purchase Indent ${payload.indentNumber} already has Vendor Enquiry ${existingEnquiry.rows[0].enquiry_number}.`);
+      const vendors = Array.isArray(payload.vendors) ? payload.vendors : [];
+      if (vendors.length !== 1 || !String(vendors[0]?.name || vendors[0]?.vendorName || '').trim()) {
+        throw bad('Purchase Indent enquiries must contain one vendor. Use vendor-wise allocation for multiple vendors.');
+      }
+      const sourceItems = await loadPurchaseIndentItems(client, indent);
+      const existingTotals = await existingIndentAllocationTotals(client, indentNumber, sourceItems);
+      const seenLines = new Set();
+      const allocations = (payload.items || []).map((item, index) => {
+        const sourceLineNumber = sourceLineForItem(item, index, sourceItems);
+        const allocatedQty = allocationQuantity(item);
+        if (!sourceLineNumber || allocatedQty <= 0) throw bad('Every Purchase Indent enquiry item must match a source line and have a positive allocated quantity.');
+        if (seenLines.has(sourceLineNumber)) throw bad(`Duplicate allocation for Purchase Indent line ${sourceLineNumber}.`);
+        seenLines.add(sourceLineNumber);
+        return {
+          sourceLineNumber,
+          allocatedQty,
+          item: enquiryItemFromAllocation(sourceItems[sourceLineNumber - 1], allocatedQty)
+        };
+      });
+      const plannedTotals = new Array(sourceItems.length).fill(0);
+      for (const allocation of allocations) plannedTotals[allocation.sourceLineNumber - 1] += allocation.allocatedQty;
+      for (let index = 0; index < plannedTotals.length; index += 1) {
+        const sourceQty = Number(sourceItems[index].required_qty);
+        if (existingTotals[index] > sourceQty + 0.00005) {
+          throw conflict(`Existing Vendor Enquiries already exceed Purchase Indent line ${index + 1}; reconcile the allocations before continuing.`);
+        }
+        if (plannedTotals[index] > sourceQty - existingTotals[index] + 0.00005) {
+          throw conflict(`Allocation for Purchase Indent line ${index + 1} exceeds the remaining quantity.`);
+        }
+      }
+      if (!allocations.length) throw bad('Assign a positive quantity to at least one vendor before creating an enquiry.');
+      indentAllocation = { indentNumber, allocations };
     }
     if (kind === 'vendorEnquiry' && payload.prNumber) {
       const request = await client.query("SELECT status,deleted_at FROM purchase_requests WHERE pr_number=$1 FOR UPDATE", [String(payload.prNumber)]);
@@ -1065,6 +2075,7 @@ router.post('/:kind', async (req, res) => {
       const enquiry = await readRecord(client, definitions.vendorEnquiry, String(payload.enquiryNumber), true);
       if (!enquiry || enquiry.deleted_at || enquiry.status === 'Cancelled') throw conflict('Referenced active Vendor Enquiry does not exist in PostgreSQL.');
       if (enquiry.payload.sourceType === 'Purchase Indent' && !(await readRecord(client, definitions.purchaseIndent, String(enquiry.indent_number)))) throw conflict('Referenced Purchase Indent is missing.');
+      validateVendorEnquiryQuotation(enquiry, payload);
       const vendorId = String(payload.vendorId || '').trim();
       const duplicate = vendorId
         ? await client.query('SELECT quotation_number FROM vendor_quotations WHERE enquiry_number=$1 AND deleted_at IS NULL AND (lower(vendor_id)=lower($2) OR lower(vendor_name)=lower($3))', [enquiry.enquiry_number, vendorId, String(payload.vendorName || '').trim()])
@@ -1075,15 +2086,38 @@ router.post('/:kind', async (req, res) => {
       await audit(client, req, 'vendorEnquiry', enquiry.enquiry_number, 'QUOTATION_RECEIVED', enquiry.payload, nextEnquiry);
     }
     const row = await writeRecord(client, req, kind, d, id, payload, token);
+    if (kind === 'vendorQuotation') {
+      const submittedAt = row.status === 'Received' ? new Date().toISOString() : null;
+      await client.query(
+        `INSERT INTO vendor_quotation_revisions
+           (quotation_number,revision_number,snapshot,submitted_by,submitted_at)
+         VALUES($1,0,$2::jsonb,$3,$4)`,
+        [id, JSON.stringify(payload), req.user.email, submittedAt]
+      );
+      if (row.status === 'Received') {
+        await writeQuotationRevisionEvent(client, req, {
+          quotationNumber: id,
+          revisionNumber: 0,
+          eventType: 'SUBMITTED',
+          eventKey: `vendor-quotation-revision-submitted:${id}:0`
+        });
+        await writeVendorQuotationNotification(client, req, view(row, d), 'submitted', 0);
+        await writeVendorQuotationNotification(client, req, view(row, d), 'purchase_received', 0);
+      }
+    }
+    if (indentAllocation) await writeVendorEnquiryItems(client, id, indentAllocation.indentNumber, indentAllocation.allocations);
     await audit(client, req, kind, id, 'CREATE', null, payload);
-    if (kind === 'purchaseIndent') await linkProductionRequirementIndent(client, req, payload);
+    if (kind === 'purchaseIndent') {
+      await syncPurchaseIndentItems(client, id, payload.items);
+      await linkProductionRequirementIndent(client, req, payload);
+    }
     await client.query('COMMIT'); res.status(201).json({ record: view(row, d), duplicate: false });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
 });
 router.put('/:kind/:id', async (req, res) => {
-  const kind = req.params.kind; const d = definition(kind); authorize(req, d.permissions);
+  const kind = req.params.kind; const d = definition(kind); authorize(req, d.writePermissions || d.permissions);
   const version = Number(req.body?.version); if (!Number.isInteger(version) || version < 1) throw bad('The PostgreSQL version last read is required.');
-  const patch = req.body?.data; if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw bad('Updated record data is required.');
+  const patch = sanitizePayload(kind, req.body?.data); if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw bad('Updated record data is required.');
   const client = await getPool().connect();
   try {
     await client.query('BEGIN'); const old = await readRecord(client, d, req.params.id, true);
@@ -1091,8 +2125,127 @@ router.put('/:kind/:id', async (req, res) => {
     if (Number(old.version) !== version) throw conflict('Record changed in PostgreSQL. Reload before editing.', view(old, d));
     const merged = { ...old.payload, ...patch, [d.key]: req.params.id, updatedAt: new Date().toISOString() };
     delete merged.version; delete merged.recordVersion;
+    let quotationDecision = null;
+    if (kind === 'vendorQuotation' && merged.status !== old.status &&
+        ['Accepted', 'Approved', 'Rejected'].includes(String(merged.status))) {
+      if (!isAdmin(req)) throw Object.assign(new Error('Only an Admin can approve or reject a Vendor Quotation.'), { status: 403 });
+      if (old.status !== 'Received') throw conflict('Only a Vendor Quotation awaiting approval can be approved or rejected.');
+      const activeRevisionNumber = Number(old.active_revision_number || 0);
+      const latestEvent = await client.query(
+        `SELECT event_type FROM vendor_quotation_revision_events
+         WHERE quotation_number=$1 AND revision_number=$2
+         ORDER BY id DESC LIMIT 1`,
+        [req.params.id, activeRevisionNumber]
+      );
+      if (latestEvent.rows[0]?.event_type !== 'SUBMITTED') {
+        throw conflict('Only the latest submitted Vendor Quotation revision can be approved or rejected.');
+      }
+      merged.activeRevisionNumber = activeRevisionNumber;
+      const now = new Date();
+      const actedAt = now.toISOString();
+      const actor = String(req.user?.name || req.user?.email || 'Administrator');
+      if (merged.status === 'Rejected') {
+        const rejectionReason = String(patch.rejectionReason || '').trim();
+        if (!rejectionReason) throw bad('A rejection reason is required.');
+        merged.rejectionReason = rejectionReason;
+        merged.rejectedBy = actor;
+        merged.rejectedAt = actedAt;
+        merged.rejectedTime = actedAt.slice(11, 19);
+        merged.rejectedDate = actedAt.slice(0, 10);
+        quotationDecision = 'rejected';
+      } else {
+        merged.acceptedBy = actor;
+        merged.acceptedDate = actedAt.slice(0, 10);
+        merged.acceptedTime = actedAt.slice(11, 19);
+        merged.approvedBy = actor;
+        merged.approvedAt = actedAt;
+        quotationDecision = 'approved';
+      }
+    }
+    if (kind === 'vendorQuotation' && old.status !== 'Draft' && !quotationDecision) {
+      throw conflict('Submitted Vendor Quotations are immutable. Request and submit a new revision after rejection.');
+    }
+    if (kind === 'vendorQuotation' && old.status === 'Draft' && merged.status !== 'Draft') {
+      throw conflict('A draft Vendor Quotation must be submitted as an immutable revision.');
+    }
     validate(kind, merged);
+    if (kind === 'purchaseIndent' && canonical(merged.items) !== canonical(old.payload.items)) {
+      const linked = await client.query('SELECT 1 FROM vendor_enquiries WHERE indent_number=$1 LIMIT 1', [req.params.id]);
+      if (linked.rowCount) throw conflict('Purchase Indent material lines cannot be changed after a Vendor Enquiry has been created.');
+      await syncPurchaseIndentItems(client, req.params.id, merged.items);
+    }
     if (kind === 'vendorEnquiry' && (merged.indentNumber !== old.indent_number || merged.prNumber !== old.pr_number)) throw bad('A Vendor Enquiry source reference cannot be changed after creation.');
+    let updatedEnquiryAllocations = null;
+    if (kind === 'vendorEnquiry' && old.indent_number) {
+      const mergedVendors = Array.isArray(merged.vendors) ? merged.vendors : [];
+      if (mergedVendors.length !== 1 || !String(mergedVendors[0]?.name || mergedVendors[0]?.vendorName || '').trim()) {
+        throw bad('A Purchase Indent Vendor Enquiry must retain exactly one named vendor.');
+      }
+      const existingVendor = old.payload.vendors?.[0] || {};
+      const updatedVendor = mergedVendors[0];
+      const vendorIdentityChanged =
+        String(merged.vendorId || '').trim().toLowerCase() !== String(old.payload.vendorId || '').trim().toLowerCase() ||
+        String(merged.vendorName || '').trim().toLowerCase() !== String(old.payload.vendorName || '').trim().toLowerCase() ||
+        String(updatedVendor.vendorId || updatedVendor.vendorMasterId || updatedVendor.seq || '').trim().toLowerCase() !==
+          String(existingVendor.vendorId || existingVendor.vendorMasterId || existingVendor.seq || '').trim().toLowerCase() ||
+        String(updatedVendor.name || updatedVendor.vendorName || '').trim().toLowerCase() !==
+          String(existingVendor.name || existingVendor.vendorName || '').trim().toLowerCase();
+      const allocationsChanged = canonical(merged.items) !== canonical(old.payload.items);
+      if (vendorIdentityChanged || allocationsChanged) {
+        const linkedQuotation = await client.query(
+          'SELECT 1 FROM vendor_quotations WHERE enquiry_number=$1 AND deleted_at IS NULL LIMIT 1',
+          [req.params.id]
+        );
+        if (linkedQuotation.rowCount) {
+          throw conflict('Vendor identity or allocations cannot be changed after a Vendor Quotation has been recorded.');
+        }
+      }
+      if (allocationsChanged) {
+        const indentNumber = String(old.indent_number);
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`vendor-enquiry-indent:${indentNumber}`]);
+        const indent = await readRecord(client, definitions.purchaseIndent, indentNumber, true);
+        if (!indent || indent.deleted_at) throw conflict('Referenced Purchase Indent does not exist in PostgreSQL.');
+        const sourceItems = await loadPurchaseIndentItems(client, indent);
+        const existingTotals = await existingIndentAllocationTotals(client, indentNumber, sourceItems, req.params.id);
+        const plannedTotals = new Array(sourceItems.length).fill(0);
+        const seenLines = new Set();
+        const allocations = (merged.items || []).map((item, index) => {
+          const sourceLineNumber = sourceLineForItem(item, index, sourceItems);
+          const allocatedQty = allocationQuantity(item);
+          if (!sourceLineNumber || allocatedQty <= 0) {
+            throw bad(`Every edited Purchase Indent enquiry item must match a source line and have a positive allocated quantity.`);
+          }
+          if (seenLines.has(sourceLineNumber)) throw bad(`Duplicate allocation for Purchase Indent line ${sourceLineNumber}.`);
+          seenLines.add(sourceLineNumber);
+          plannedTotals[sourceLineNumber - 1] += allocatedQty;
+          return {
+            sourceLineNumber,
+            allocatedQty,
+            item: enquiryItemFromAllocation(sourceItems[sourceLineNumber - 1], allocatedQty)
+          };
+        });
+        if (!allocations.length) throw bad('Assign a positive quantity to at least one vendor before saving the enquiry.');
+        for (let index = 0; index < plannedTotals.length; index += 1) {
+          const sourceQty = Number(sourceItems[index].required_qty);
+          if (existingTotals[index] > sourceQty + 0.00005) {
+            throw conflict(`Existing Vendor Enquiries already exceed Purchase Indent line ${index + 1}; reconcile the allocations before continuing.`);
+          }
+          if (plannedTotals[index] > sourceQty - existingTotals[index] + 0.00005) {
+            throw conflict(`Allocation for Purchase Indent line ${index + 1} exceeds the remaining quantity.`);
+          }
+        }
+        updatedEnquiryAllocations = allocations;
+      }
+    }
+    if (kind === 'vendorEnquiry' && merged.status === 'Cancelled' && old.status !== 'Cancelled') {
+      const linkedPO = await client.query(
+        `SELECT 1 FROM vendor_quotations quotation
+         JOIN purchase_orders order_row ON order_row.quotation_number=quotation.quotation_number
+         WHERE quotation.enquiry_number=$1 AND order_row.deleted_at IS NULL LIMIT 1`,
+        [req.params.id]
+      );
+      if (linkedPO.rowCount) throw conflict('A Vendor Enquiry linked to a Purchase Order cannot be cancelled.');
+    }
     if (kind === 'purchaseIndent' && merged.adminApprovedAt !== old.payload.adminApprovedAt && !isAdmin(req)) throw Object.assign(new Error('Only an Admin can approve a Purchase Indent.'), { status: 403 });
     if (kind === 'purchaseIndent' && merged.status !== old.status) {
       const permittedTransitions = {
@@ -1115,13 +2268,16 @@ router.put('/:kind/:id', async (req, res) => {
     }
     if (kind === 'vendorQuotation' && merged.enquiryNumber !== old.enquiry_number) throw bad('A Vendor Quotation cannot be moved to another enquiry.');
     if (kind === 'vendorQuotation') {
+      const enquiry = await readRecord(client, definitions.vendorEnquiry, old.enquiry_number, true);
+      if (!enquiry || enquiry.deleted_at || enquiry.status === 'Cancelled') throw conflict('Referenced active Vendor Enquiry does not exist in PostgreSQL.');
+      validateVendorEnquiryQuotation(enquiry, merged);
       const vendorId = String(merged.vendorId || '').trim();
       const duplicate = vendorId
         ? await client.query('SELECT quotation_number FROM vendor_quotations WHERE enquiry_number=$1 AND quotation_number<>$2 AND deleted_at IS NULL AND (lower(vendor_id)=lower($3) OR lower(vendor_name)=lower($4)) LIMIT 1', [old.enquiry_number, req.params.id, vendorId, String(merged.vendorName || '').trim()])
         : await client.query('SELECT quotation_number FROM vendor_quotations WHERE enquiry_number=$1 AND quotation_number<>$2 AND deleted_at IS NULL AND lower(vendor_name)=lower($3) LIMIT 1', [old.enquiry_number, req.params.id, String(merged.vendorName || '').trim()]);
       if (duplicate.rowCount) throw conflict('A quotation from this vendor already exists for this enquiry.');
     }
-    if (kind === 'vendorQuotation' && merged.status === 'Accepted') {
+    if (kind === 'vendorQuotation' && ['Accepted', 'Approved'].includes(String(merged.status))) {
       const problems = [];
       if (!String(merged.vendorName || '').trim()) problems.push('Vendor name is missing.');
       if (!Array.isArray(merged.items) || !merged.items.length) problems.push('Quotation has no items.');
@@ -1145,14 +2301,49 @@ router.put('/:kind/:id', async (req, res) => {
       : kind === 'vendorEnquiry' ? 'indent_number=$2,pr_number=$3,status=$4,payload=$5::jsonb,version=version+1,updated_at=now(),updated_by=$6'
         : 'enquiry_number=$2,vendor_id=$3,vendor_name=$4,status=$5,payload=$6::jsonb,version=version+1,updated_at=now(),updated_by=$7';
     const result = await client.query(`UPDATE ${d.table} SET ${sets} WHERE ${d.id}=$1 RETURNING *`, params);
-    await audit(client, req, kind, req.params.id, 'UPDATE', old.payload, merged);
-    if (kind === 'vendorQuotation' && merged.status === 'Accepted' && old.status !== 'Accepted') {
-      const alternatives = await client.query("SELECT * FROM vendor_quotations WHERE enquiry_number=$1 AND quotation_number<>$2 AND deleted_at IS NULL AND status NOT IN ('PO Created','Ordered') FOR UPDATE", [old.enquiry_number, req.params.id]);
+    if (updatedEnquiryAllocations) {
+      await client.query('DELETE FROM vendor_enquiry_items WHERE enquiry_number=$1', [req.params.id]);
+      await writeVendorEnquiryItems(client, req.params.id, String(old.indent_number), updatedEnquiryAllocations);
+    }
+    await audit(client, req, kind, req.params.id, 'UPDATE', old.payload, merged,
+      quotationDecision === 'rejected' ? merged.rejectionReason : '');
+    if (kind === 'vendorQuotation' && quotationDecision === 'approved') {
+      const alternatives = await client.query("SELECT * FROM vendor_quotations WHERE enquiry_number=$1 AND quotation_number<>$2 AND deleted_at IS NULL AND status='Received' FOR UPDATE", [old.enquiry_number, req.params.id]);
       for (const alternative of alternatives.rows) {
-        const after = { ...alternative.payload, status: 'Rejected', updatedAt: new Date().toISOString() };
+        const rejectedAt = new Date().toISOString();
+        const alternativeRevision = Number(alternative.active_revision_number || 0);
+        const rejectionReason = `Another Vendor Quotation (${req.params.id}) was approved.`;
+        const after = {
+          ...alternative.payload,
+          status: 'Rejected',
+          rejectedBy: String(req.user?.name || req.user?.email || 'Administrator'),
+          rejectedAt,
+          rejectedDate: rejectedAt.slice(0, 10),
+          rejectionReason,
+          updatedAt: rejectedAt
+        };
         await client.query("UPDATE vendor_quotations SET status='Rejected',payload=$2::jsonb,version=version+1,updated_at=now(),updated_by=$3 WHERE quotation_number=$1", [alternative.quotation_number, JSON.stringify(after), req.user.email]);
         await audit(client, req, kind, alternative.quotation_number, 'REJECTED_ON_ALTERNATE_ACCEPTANCE', alternative.payload, after);
+        await writeQuotationRevisionEvent(client, req, {
+          quotationNumber: alternative.quotation_number,
+          revisionNumber: alternativeRevision,
+          eventType: 'REJECTED',
+          reason: rejectionReason,
+          eventKey: `vendor-quotation-revision-rejected:${alternative.quotation_number}:${alternativeRevision}`
+        });
+        await writeVendorQuotationNotification(client, req, { ...after, activeRevisionNumber: alternativeRevision }, 'rejected', alternativeRevision);
       }
+    }
+    if (kind === 'vendorQuotation' && quotationDecision) {
+      const revisionNumber = Number(old.active_revision_number || 0);
+      await writeQuotationRevisionEvent(client, req, {
+        quotationNumber: req.params.id,
+        revisionNumber,
+        eventType: quotationDecision === 'approved' ? 'APPROVED' : 'REJECTED',
+        reason: quotationDecision === 'rejected' ? merged.rejectionReason : '',
+        eventKey: `vendor-quotation-revision-${quotationDecision}:${req.params.id}:${revisionNumber}`
+      });
+      await writeVendorQuotationNotification(client, req, merged, quotationDecision, revisionNumber);
     }
     await client.query('COMMIT'); res.json({ record: view(result.rows[0], d) });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }

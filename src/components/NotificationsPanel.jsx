@@ -1,40 +1,75 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useCallback, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Bell, FileText } from 'lucide-react';
 import { getNotifications, markAllNotificationsRead } from '../utils/storeService.js';
 import { getCurrentUserInfo, isAdmin, normalizeDepartment } from '../utils/permissions.js';
 import { openWorkflowDocument } from '../utils/workflowFiles.js';
+import { listPostgresNotifications, markPostgresNotificationsRead } from '../services/notificationApi.js';
 
 const NotificationsPanel = () => {
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
-  const [allNotifications, setAllNotifications] = useState(getNotifications());
+  const [localNotifications, setLocalNotifications] = useState(getNotifications());
+  const [postgresNotifications, setPostgresNotifications] = useState([]);
+  const [postgresUnreadCount, setPostgresUnreadCount] = useState(0);
+  const [error, setError] = useState('');
 
   const userInfo = getCurrentUserInfo();
   const userDept = normalizeDepartment(userInfo.employee?.department || '');
   const userRole = userInfo.roleKey || '';
   const admin = isAdmin();
+  const authToken = userInfo.auth?.token || '';
+
+  const refresh = useCallback(async () => {
+    setLocalNotifications(getNotifications());
+    try {
+      const result = await listPostgresNotifications();
+      const records = Array.isArray(result.records) ? result.records : [];
+      setPostgresNotifications(records.map((record) => ({ ...record, source: 'postgres' })));
+      setPostgresUnreadCount(Number(result.unreadCount) || 0);
+      setError('');
+    } catch (requestError) {
+      setError(requestError.message || 'PostgreSQL notifications could not be loaded.');
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+    const interval = window.setInterval(() => { void refresh(); }, 30000);
+    window.addEventListener('focus', refresh);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [refresh, userDept, userRole, admin, authToken]);
 
   const notifications = useMemo(() => {
-    return allNotifications.filter((n) => {
+    return [...postgresNotifications, ...localNotifications].filter((n) => {
       if (!n.targetDept && !n.targetRole) return true;
       if (admin) return true;
       if (n.targetDept && normalizeDepartment(n.targetDept) === userDept) return true;
       if (n.targetRole && n.targetRole === userRole) return true;
       return false;
     });
-  }, [allNotifications, userDept, userRole, admin]);
+  }, [postgresNotifications, localNotifications, userDept, userRole, admin]);
 
-  const unread = notifications.filter((n) => !n.read).length;
-
-  const refresh = () => setAllNotifications(getNotifications());
+  const unread = postgresUnreadCount + notifications
+    .filter((n) => n.source !== 'postgres' && !n.read).length;
 
   const handleToggle = () => {
     const next = !open;
     setOpen(next);
     if (next) {
       markAllNotificationsRead();
-      refresh();
+      setLocalNotifications(getNotifications());
+      const unreadIds = postgresNotifications.filter((n) => !n.read).map((n) => n.id);
+      if (unreadIds.length) {
+        markPostgresNotificationsRead(unreadIds).then(refresh).catch((requestError) => {
+          setError(requestError.message || 'Notification read status could not be saved.');
+        });
+      } else {
+        void refresh();
+      }
     }
   };
 
@@ -42,6 +77,11 @@ const NotificationsPanel = () => {
      opens that file; anything else with a link navigates the app. */
   const activate = (n) => {
     setOpen(false);
+    if (n.source === 'postgres' && !n.read) {
+      markPostgresNotificationsRead([n.id]).then(refresh).catch((requestError) => {
+        setError(requestError.message || 'Notification read status could not be saved.');
+      });
+    }
     if (n.docId) {
       openWorkflowDocument({ id: n.docId, name: n.docName, kind: n.docKind || '' });
       return;
@@ -64,6 +104,7 @@ const NotificationsPanel = () => {
             <strong>Notifications</strong>
             <span className="muted-text">{notifications.length} total</span>
           </div>
+          {error && <div className="notification-empty" role="alert">{error}</div>}
           {notifications.length === 0 ? (
             <div className="notification-empty">No notifications yet.</div>
           ) : (

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import NotificationsPanel from '../components/NotificationsPanel.jsx';
+import MaterialNameSelector from '../components/MaterialNameSelector.jsx';
 import { listDebitNotes } from '../services/debitNoteApi.js';
 import { generatePurchaseIndentPDF } from '../services/pdfGenerator.js';
 import { getCurrentUserInfo, hasPermission, isAdmin } from '../utils/permissions.js';
@@ -17,10 +18,6 @@ import {
   startPurchaseIndentReview,
   approveIndentByAdmin,
   cancelIndent,
-  sendIndentToQualityCheck,
-  getQualityCheckForIndent,
-  getQualityCheckForReceipt,
-  getReceiptsForPO,
   getRejectionReportsForIndent,
   getDebitNoteContext,
   getDebitNoteSummaryForRejection,
@@ -33,7 +30,6 @@ import {
   INDENT_QC_STATUS
 } from '../utils/workflowService.js';
 import { listProcurementRecords } from '../services/procurementIntakeApi.js';
-import ProcurementMigrationReview from '../components/ProcurementMigrationReview.jsx';
 
 /**
  * Store Department staff don't raise vendor enquiries from this menu — the
@@ -223,27 +219,6 @@ const PurchaseIndentsPage = () => {
     } catch (err) { flash('err', err.message); }
   };
 
-  /** Send the indent (and its PO) to Quality for material inspection. */
-  const sendToQualityCheck = async (indentNumber) => {
-    try {
-      const indent = getIndent(indentNumber);
-      if (!indent) throw new Error(`Purchase Indent ${indentNumber} not found.`);
-
-      // Once Store has recorded a delivery, Quality must inspect that receipt.
-      // Sending the indent itself would lose the invoice/receipt link.
-      if (indent.poNumber && getReceiptsForPO(indent.poNumber).length > 0) {
-        navigate('/quality-checks');
-        return;
-      }
-
-      await sendIndentToQualityCheck(indentNumber);
-      setTick((t) => t + 1);
-      navigate('/quality-checks');
-    } catch (err) {
-      flash('err', err.message);
-    }
-  };
-
   /** Raise a repurchase indent for the rejected quantity of a rejection report. */
   const raiseRepurchase = (rejectionNumber) => {
     run(async () => {
@@ -336,7 +311,6 @@ const PurchaseIndentsPage = () => {
           onBack={() => { setOpenIndent(null); setMessage(null); setTick((t) => t + 1); }}
           onChange={() => setTick((t) => t + 1)}
           onRepurchase={raiseRepurchase}
-          onSendToQC={sendToQualityCheck}
           onApprove={approveIndent}
           onReview={reviewIndent}
           run={run}
@@ -355,10 +329,6 @@ const PurchaseIndentsPage = () => {
           <NotificationsPanel />
         </div>
       </div>
-
-      <ProcurementMigrationReview kinds={['purchaseIndent', 'vendorEnquiry', 'vendorQuotation']} onImported={async (kind) => {
-        if (kind === 'purchaseIndent') { await listProcurementRecords(kind); setRecordsLoaded(true); setTick((value) => value + 1); }
-      }} />
 
       {loadError && <div className="content-block" role="alert">{loadError}</div>}
       {message && (
@@ -403,7 +373,7 @@ const PurchaseIndentsPage = () => {
               <tr>
                 <th>Indent No</th>
                 <th>Date</th>
-                <th>Origin / SO</th>
+                <th>Sales Order</th>
                 <th>Project ID</th>
                 <th>Customer</th>
                 <th>Materials</th>
@@ -427,7 +397,7 @@ const PurchaseIndentsPage = () => {
                   <tr key={i.indentNumber}>
                     <td><strong>{i.indentNumber}</strong></td>
                     <td>{i.indentDate}</td>
-                    <td>{i.soNumber || (i.requirementNumber ? 'Production Requirement' : '—')}</td>
+                    <td>{i.soNumber || '—'}</td>
                     <td>{i.projectId || '—'}</td>
                     <td>{i.customer || '—'}</td>
                     <td>{i.items?.length || 0}</td>
@@ -486,7 +456,7 @@ const PurchaseIndentsPage = () => {
   );
 };
 
-const IndentDetail = ({ indent, editable, userDept, productionOnly = false, message, onMessage, onBack, onChange, onRepurchase, onSendToQC, onApprove, onReview, run }) => {
+const IndentDetail = ({ indent, editable, userDept, productionOnly = false, message, onMessage, onBack, onChange, onRepurchase, onApprove, onReview, run }) => {
   const navigate = useNavigate();
   const historicalOnly = indent.sourceType === 'storeDirect';
   const isPurchaseDept = userDept === 'Purchase Department' || hasPermission('*');
@@ -522,14 +492,12 @@ const IndentDetail = ({ indent, editable, userDept, productionOnly = false, mess
   };
 
   const so = getSalesOrderByRef(indent.soNumber);
-  const qc = getQualityCheckForIndent(indent.indentNumber);
+  const qc = null;
   const procurementChain = getProcurementChainForIndent(indent.indentNumber);
-  const receiptsForPO = indent.poNumber ? getReceiptsForPO(indent.poNumber) : [];
+  const receiptsForPO = [];
   const rejections = getRejectionReportsForIndent(indent.indentNumber);
-  const qcSent = indent.qcStatus === INDENT_QC_STATUS.SENT || Boolean(indent.qcNumber);
-  const canSendToQC =
-    !historicalOnly && Boolean(indent.poNumber) && !qc && receiptsForPO.length === 0 && indent.status !== INDENT_STATUS.CANCELLED &&
-    (hasPermission('indent.review') || hasPermission('receipt.create'));
+  const qcSent = false;
+  const canSendToQC = false;
 
   const setItem = (idx, field, value) =>
     setItems((prev) => prev.map((it, i) => (i === idx ? { ...it, [field]: value } : it)));
@@ -667,17 +635,14 @@ const IndentDetail = ({ indent, editable, userDept, productionOnly = false, mess
         </div>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' }}>
           <div><strong>Indent No:</strong> {indent.indentNumber}</div>
-          <div><strong>Origin:</strong> {indent.requirementNumber ? 'Production Requirement' : indent.soNumber ? 'Sales Order' : 'Historical Record'}</div>
           <div><strong>Sales Order:</strong> {indent.soNumber || '—'}</div>
           <div><strong>Requirement:</strong> {indent.requirementNumber || '—'}</div>
           <div><strong>Production Job:</strong> {indent.productionJob || '—'}</div>
           <div><strong>Customer:</strong> {indent.customer || '—'}</div>
           <div><strong>Indent Date:</strong> {indent.indentDate}</div>
           <div><strong>Required Date:</strong> {indent.requiredDate || '—'}</div>
-          <div><strong>Delivery Date (SO):</strong> {indent.deliveryDate || '—'}</div>
           <div><strong>Created By:</strong> {indent.createdBy} ({indent.createdByDept})</div>
           <div><strong>Submitted At:</strong> {indent.submittedAt || '—'}</div>
-          <div><strong>Linked PO:</strong> {indent.poNumber || '—'}</div>
           <div>
             <strong>Admin Approval:</strong>{' '}
             {indent.adminApprovedAt ? (
@@ -693,20 +658,6 @@ const IndentDetail = ({ indent, editable, userDept, productionOnly = false, mess
             {qc ? qc.qcNumber : indent.qcStatus || 'Not sent'}
           </div>
         </div>
-        {indent.requirementNumber ? (
-          <p style={{ marginTop: '10px', color: '#64748b', fontSize: '12.5px' }}>
-            Source: Production Requirement {indent.requirementNumber} → Store Review → Purchase Indent {indent.indentNumber}
-            {indent.poNumber ? ` → Purchase Order ${indent.poNumber}` : ''}
-            {indent.soNumber ? ` (Sales Order ${indent.soNumber})` : ''}
-          </p>
-        ) : (
-          so && (
-            <p style={{ marginTop: '10px', color: '#64748b', fontSize: '12.5px' }}>
-              Source: Sales Order {indent.soNumber} → Material Availability Check → Purchase Indent {indent.indentNumber}
-              {indent.poNumber ? ` → Purchase Order ${indent.poNumber}` : ''}
-            </p>
-          )
-        )}
         {!editable && !productionOnly && (
           <p style={{ marginTop: '10px', color: '#92400e', fontSize: '12.5px', fontWeight: 600 }}>
             Read-only for your department ({userDept}) in status "{indent.status}".
@@ -714,7 +665,7 @@ const IndentDetail = ({ indent, editable, userDept, productionOnly = false, mess
         )}
       </div>
 
-      {(qcSent || qc) && (
+      {false && (qcSent || qc) && (
         <div className="content-block">
           <div className="block-header">
             <h3 className="block-title" style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
@@ -729,7 +680,6 @@ const IndentDetail = ({ indent, editable, userDept, productionOnly = false, mess
             <div><strong>Sent On:</strong> {indent.sentToQCAt || '—'}</div>
             <div><strong>Inspector:</strong> {qc?.inspector || '—'}</div>
             <div><strong>Inspection Date:</strong> {qc?.inspectionDate || '—'}</div>
-            <div><strong>Linked PO:</strong> {indent.poNumber || '—'}</div>
           </div>
 
           {qc ? (
@@ -793,13 +743,7 @@ const IndentDetail = ({ indent, editable, userDept, productionOnly = false, mess
                     </span>
                   )}
                 </div>
-                {receiptsForPO.some((receipt) => !getQualityCheckForReceipt(receipt.receiptNumber)) && (
-                  <button type="button" className="button-primary" onClick={() => onSendToQC(indent.indentNumber)}>
-                    Send to Quality Check
-                  </button>
-                )}
                 {receiptsForPO.map((receipt) => {
-                  const receiptQC = getQualityCheckForReceipt(receipt.receiptNumber);
                   return (
                     <button
                       key={receipt.receiptNumber}
@@ -807,7 +751,7 @@ const IndentDetail = ({ indent, editable, userDept, productionOnly = false, mess
                       className="button-secondary"
                       onClick={() => navigate('/material-receipts', { state: { openReceipt: receipt.receiptNumber } })}
                     >
-                      View {receipt.receiptNumber} · {receipt.invoiceNumber || 'No invoice'} · {receiptQC?.status || receipt.qcStatus || 'Pending Quality Check'}
+                      View {receipt.receiptNumber} · {receipt.invoiceNumber || 'No invoice'}
                     </button>
                   );
                 })}
@@ -852,7 +796,7 @@ const IndentDetail = ({ indent, editable, userDept, productionOnly = false, mess
                   ) : (
                     <span style={{ color: '#92400e', fontSize: '12.5px', fontWeight: 600 }}>
                       {dn.fullyDebited
-                        ? `Rejected quantity fully debited${dn.summary?.numbers?.length ? ` (${dn.summary.numbers.join(', ')})` : ''}.`
+                        ? `Rejected quantity fully claimed${dn.summary?.numbers?.length ? ` (${dn.summary.numbers.map((entry) => `${entry.debitNoteNumber} (${entry.status})`).join(', ')})` : ''}.`
                         : dn.awaitingReceipt
                           ? 'Debit Note available once the Tax Invoice / Material Receipt is recorded above.'
                           : 'Debit Note available once the Rejection Report is raised.'}
@@ -860,13 +804,13 @@ const IndentDetail = ({ indent, editable, userDept, productionOnly = false, mess
                   )}
                   {dn.summary?.count > 0 && (
                     <span className={badgeClass('Invoiced')}>
-                      Debited: {dn.summary.numbers.join(', ')} · {num(dn.summary.committedQty)} qty · ₹
+                      Claimed: {dn.summary.numbers.map((entry) => `${entry.debitNoteNumber} (${entry.status})`).join(', ')} · {num(dn.summary.totalClaimedQty)} qty · ₹
                       {num(dn.summary.committedValue).toFixed(2)}
                     </span>
                   )}
                   {dn.canCreate && (
                     <span style={{ color: '#475569', fontSize: '12.5px' }}>
-                      Rejected {rejectedQty} · Already debited {num(dn.context?.totalDebitedQty)} · Available{' '}
+                      Rejected {rejectedQty} · Already claimed {num(dn.context?.totalClaimedQty)} · Available{' '}
                       {num(dn.context?.totalRemainingQty)}
                     </span>
                   )}
@@ -976,9 +920,9 @@ const IndentDetail = ({ indent, editable, userDept, productionOnly = false, mess
                         {dn.summary?.count > 0 ? (
                           <button
                             className="button-small button-secondary"
-                            onClick={() => navigate('/debit-notes', { state: { openDebitNote: dn.summary.numbers[0] } })}
+                            onClick={() => navigate('/debit-notes', { state: { openDebitNote: dn.summary.numbers[0].debitNoteNumber } })}
                           >
-                            {dn.summary.numbers.join(', ')}
+                            {dn.summary.numbers.map((entry) => `${entry.debitNoteNumber} (${entry.status})`).join(', ')}
                           </button>
                         ) : dn.canCreate && hasPermission('debitnote.create') ? (
                           <button
@@ -1009,26 +953,6 @@ const IndentDetail = ({ indent, editable, userDept, productionOnly = false, mess
           <p style={{ marginTop: '10px', color: '#64748b', fontSize: '12.5px' }}>
             The rejected quantity can be re-ordered through <strong>Repurchase</strong> — it raises a new Purchase Indent
             for Purchase to convert to a Purchase Order.
-          </p>
-        </div>
-      )}
-
-      {!qcSent && (
-        <div className="content-block">
-          <div className="block-header">
-            <h3 className="block-title" style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-              Quality Check
-              <span className={badgeClass('Not sent')}>Not sent</span>
-            </h3>
-            {canSendToQC && (
-              <button className="button-primary" title="Send the PO material for quality inspection" onClick={() => onSendToQC(indent.indentNumber)}>
-                Send to Quality Check
-              </button>
-            )}
-          </div>
-          <p style={{ color: '#64748b', fontSize: '12.5px' }}>
-            Once sent, Quality inspects the material and the passed / rejected report appears here for the Store to post
-            the approved quantity into inventory.
           </p>
         </div>
       )}
@@ -1068,7 +992,18 @@ const IndentDetail = ({ indent, editable, userDept, productionOnly = false, mess
                   <td>{idx + 1}</td>
                   <td>
                     {editable ? (
-                      <input className="action-select form-input" value={it.materialName || ''} onChange={(e) => setItem(idx, 'materialName', e.target.value)} />
+                    <MaterialNameSelector
+                      value={it.materialName || ''}
+                      onSelect={(item) => setItems((prev) => prev.map((row, i) => i === idx ? {
+                        ...row,
+                        materialCode: item.itemCode,
+                        materialId: item.id,
+                        materialName: item.itemName,
+                        unit: item.unit || 'Nos'
+                      } : row))}
+                      placeholder="Select from Inventory..."
+                      showAvailability={false}
+                    />
                     ) : (
                       it.materialName
                     )}

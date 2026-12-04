@@ -8,11 +8,25 @@
 import 'dotenv/config';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { closeDatabase, checkDatabase, runMigrations, getPool } from '../server/database.js';
+import pg from 'pg';
+import { runMigrations } from '../server/database.js';
 
-if (!process.env.DATABASE_URL) {
-  console.log('SKIP: DATABASE_URL is not configured.');
+// Never fall back to DATABASE_URL: this suite writes, so it must be pinned to
+// the explicitly approved test database before any connection is opened.
+if (!process.env.ERP_TEST_DATABASE_URL) {
+  console.log('SKIP: ERP_TEST_DATABASE_URL is required; refusing to audit DATABASE_URL.');
   process.exit(0);
+}
+const testDatabaseUrl = process.env.ERP_TEST_DATABASE_URL;
+const databaseName = decodeURIComponent(new URL(testDatabaseUrl).pathname.replace(/^\//, ''));
+if (databaseName !== 'vyavastha_test') {
+  throw new Error('Refusing full audit unless ERP_TEST_DATABASE_URL names exactly vyavastha_test.');
+}
+const auditPool = new pg.Pool({ connectionString: testDatabaseUrl });
+const identity = await auditPool.query('SELECT current_database() AS name');
+if (identity.rows[0]?.name !== 'vyavastha_test') {
+  await auditPool.end();
+  throw new Error('Refusing full audit writes: current_database() is not exactly vyavastha_test.');
 }
 
 const PORT = 3322;
@@ -47,10 +61,15 @@ const isDeepEqual = (a, b) => {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+let authToken = '';
 const request = async (path, options = {}) => {
   const res = await fetch(`${BASE_URL}${path}`, {
     ...options,
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) }
+    headers: {
+      'Content-Type': 'application/json',
+      ...(authToken ? { Authorization: `Bearer ${authToken}`, 'X-ERP-Department': 'Admin' } : {}),
+      ...(options.headers || {})
+    }
   });
   const data = await res.json().catch(() => ({}));
   return { status: res.status, ok: res.ok, data };
@@ -61,7 +80,7 @@ let serverProcess = null;
 const startServer = () => {
   return new Promise((resolve, reject) => {
     serverProcess = spawn(process.execPath, ['server.js'], {
-      env: { ...process.env, PORT: String(PORT) },
+      env: { ...process.env, PORT: String(PORT), DATABASE_URL: testDatabaseUrl, ERP_TEST_MODE: '1' },
       stdio: ['ignore', 'pipe', 'pipe']
     });
     serverProcess.stdout.on('data', () => {});
@@ -87,6 +106,7 @@ const stopServer = () => {
    Declared at module scope so the finally block can always reach it, even when
    the audit aborts in an early section. */
 const originalState = new Map();
+const genericAuditKeys = [];
 
 const snapshotModule = async (key) => {
   const before = await request(`/api/state/${key}`);
@@ -100,8 +120,17 @@ const snapshotModule = async (key) => {
 const restoreModuleSnapshots = async () => {
   for (const [key, original] of [...originalState]) {
     try {
-      if (original.absent) await request(`/api/state/${key}`, { method: 'DELETE' });
-      else await request(`/api/state/${key}`, { method: 'PUT', body: JSON.stringify({ data: original.data }) });
+      // Whole-key DELETE is disabled; restore an absent key directly in the
+      // already-verified test database, and supply the required admin reason
+      // when restoring a key whose previous records were temporarily replaced.
+      if (original.absent) await auditPool.query('DELETE FROM erp_state WHERE storage_key = $1', [key]);
+      else await request(`/api/state/${key}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          data: original.data,
+          reasons: { default: 'Full audit snapshot restored after verification.' }
+        })
+      });
       originalState.delete(key);
     } catch (err) {
       // Left in the map so restoreViaDatabase() can retry it directly.
@@ -115,19 +144,12 @@ const restoreModuleSnapshots = async () => {
    straight to erp_state with the same upsert/delete the API route performs. */
 const restoreViaDatabase = async () => {
   if (originalState.size === 0) return;
-  let pool;
-  try {
-    pool = getPool();
-  } catch (err) {
-    console.error(`       [restore skipped] no database connection: ${err.message}`);
-    return;
-  }
   for (const [key, original] of [...originalState]) {
     try {
       if (original.absent) {
-        await pool.query('DELETE FROM erp_state WHERE storage_key = $1', [key]);
+        await auditPool.query('DELETE FROM erp_state WHERE storage_key = $1', [key]);
       } else {
-        await pool.query(
+        await auditPool.query(
           `INSERT INTO erp_state (storage_key, data, updated_at)
            VALUES ($1, $2::jsonb, now())
            ON CONFLICT (storage_key) DO UPDATE SET data = EXCLUDED.data, updated_at = now()`,
@@ -144,13 +166,13 @@ const restoreViaDatabase = async () => {
 
 try {
   section('1. Database Connectivity & Migration Schema Check');
-  const dbConnected = await checkDatabase();
-  check(dbConnected === true, 'PostgreSQL is reachable (SELECT 1)');
+  const connectivity = await auditPool.query('SELECT 1 AS ok');
+  check(connectivity.rows[0]?.ok === 1, 'PostgreSQL is reachable on vyavastha_test (SELECT 1)');
 
-  await runMigrations();
+  await runMigrations(auditPool);
   ok('Migrations applied cleanly');
 
-  const pool = getPool();
+  const pool = auditPool;
   const tablesRes = await pool.query(
     "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name"
   );
@@ -164,8 +186,6 @@ try {
   check(tables.includes('ballooning_inspections'), "Table 'ballooning_inspections' exists");
   check(tables.includes('ballooning_approvals'), "Table 'ballooning_approvals' exists");
   check(tables.includes('schema_migrations'), "Table 'schema_migrations' exists");
-
-  await closeDatabase();
 
   section('2. Start Server Process & Health Probe');
   await startServer();
@@ -183,6 +203,17 @@ try {
     await sleep(200);
   }
   check(serverReady === true, `Express backend operational on port ${PORT}`);
+
+  const loginRes = await request('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({
+      email: process.env.ERP_ADMIN_EMAIL,
+      password: process.env.ERP_ADMIN_PASSWORD,
+      portal: 'admin'
+    })
+  });
+  authToken = loginRes.data?.token || '';
+  check(loginRes.ok && Boolean(authToken), 'Administrator session established for the audit');
 
   section('3. erp_state Bulk API Operations');
   const bulkTestKey = `__bulk_test_${Date.now()}`;
@@ -203,8 +234,8 @@ try {
   check(getBulkRes.ok && getBulkRes.data?.records?.[bulkTestKey]?.name === 'Audit Test', 'GET /api/state retrieves inserted record');
   check(getBulkRes.ok && getBulkRes.data?.records?.[postBeaconKey]?.name === 'Beacon Test', 'GET /api/state retrieves unload beacon record');
 
-  // Clean up beacon key
-  await request(`/api/state/${postBeaconKey}`, { method: 'DELETE' });
+  // Clean up beacon key (whole-key DELETE is intentionally unavailable).
+  await auditPool.query('DELETE FROM erp_state WHERE storage_key = $1', [postBeaconKey]);
 
   section('4. erp_state Single-Key Granular Operations (GET, PUT, DELETE)');
   const singleKey = `__single_key_${Date.now()}`;
@@ -218,50 +249,25 @@ try {
   check(getSingleRes.ok && getSingleRes.data?.data?.count === 42, `GET /api/state/${singleKey} reads back record data`);
 
   const delSingleRes = await request(`/api/state/${singleKey}`, { method: 'DELETE' });
-  check(delSingleRes.ok && delSingleRes.data?.deleted === true, `DELETE /api/state/${singleKey} removes single record`);
+  check(delSingleRes.status === 409 && /record-specific controlled action/i.test(delSingleRes.data?.error || ''),
+    `DELETE /api/state/${singleKey} is rejected to preserve audit history`);
 
   const getAfterDel = await request(`/api/state/${singleKey}`);
-  check(getAfterDel.status === 404, `GET /api/state/${singleKey} after delete returns 404`);
+  check(getAfterDel.ok && getAfterDel.data?.data?.count === 42,
+    `GET /api/state/${singleKey} still returns the protected record after rejected delete`);
+  await auditPool.query('DELETE FROM erp_state WHERE storage_key = $1', [singleKey]);
 
-  section('5. Employee Credential & Password Persistence Audit');
-  const testEmpKey = 'employees';
-  const getEmpState = await request(`/api/state/${testEmpKey}`);
-  const existingEmployees = getEmpState.ok ? getEmpState.data.data : [];
-  const testEmpId = `EMP-TEST-${Date.now()}`;
-  const testPassword = 'Secure@Pass1234';
-  const updatedEmployees = [
-    ...(Array.isArray(existingEmployees) ? existingEmployees : []),
-    {
-      id: testEmpId,
-      employeeId: testEmpId,
-      name: 'Audit Test User',
-      email: `audit.${Date.now()}@gmail.com`,
-      password: testPassword,
-      department: 'Production Department',
-      designation: 'QA Tester',
-      roleKey: 'production_employee',
-      role: 'Production Employee',
-      active: true
-    }
-  ];
-
-  const saveEmpRes = await request(`/api/state/${testEmpKey}`, {
+  section('5. Employee Credential Authority Boundary');
+  // Employee records are owned by /api/employees. The old whole-key mirror is
+  // rejected so a browser copy cannot become an authority for credentials.
+  const employeeWrite = await request('/api/state/employees', {
     method: 'PUT',
-    body: JSON.stringify({ data: updatedEmployees })
+    body: JSON.stringify({ data: [{ id: `EMP-TEST-${Date.now()}`, password: 'Secure@Pass1234' }] })
   });
-  check(saveEmpRes.ok, 'PUT /api/state/employees with password');
-
-  const readBackEmp = await request(`/api/state/${testEmpKey}`);
-  const foundEmp = (readBackEmp.data?.data || []).find(e => e.employeeId === testEmpId);
-  check(foundEmp?.password === testPassword, 'Employee password preserved intact in PostgreSQL without stripping');
-
-  // Clean up employee test record
-  const cleanedEmployees = updatedEmployees.filter(e => e.employeeId !== testEmpId);
-  await request(`/api/state/${testEmpKey}`, {
-    method: 'PUT',
-    body: JSON.stringify({ data: cleanedEmployees })
-  });
-  ok('Employee test record cleaned up');
+  check(employeeWrite.status === 400 && /excluded/i.test(employeeWrite.data?.error || ''),
+    'Generic state writes to employees are rejected');
+  const employeeRead = await request('/api/state/employees');
+  check(employeeRead.status === 400, 'Generic state reads of employees are rejected');
 
   section('6. Module-by-Module Persistence Verification');
   const MODULE_TESTS = [
@@ -280,7 +286,7 @@ try {
     { module: 'Bill of Materials (BOM)', key: 'boms', sample: [{ bomId: `BOM-TEST-${Date.now()}`, assemblyName: 'Gearbox Housing' }] },
     { module: 'Purchase Indents', key: 'purchaseIndents', sample: [{ indentNumber: `IND-TEST-${Date.now()}`, status: 'Under Purchase Review' }] },
     { module: 'Material Receipts', key: 'materialReceipts', sample: [{ receiptNumber: `MRN-TEST-${Date.now()}`, invoiceNumber: 'INV-999', status: 'Received' }] },
-    { module: 'Quality Checks', key: 'qualityChecks', sample: [{ qcNumber: `QC-TEST-${Date.now()}`, inspector: 'Tester', acceptedQty: 50, rejectedQty: 0 }] },
+    { module: 'Quality Checks', key: 'qualityChecks', perRecord: true, sample: [{ qcNumber: `QC-TEST-${Date.now()}`, inspector: 'Tester', acceptedQty: 50, rejectedQty: 0 }] },
     { module: 'Debit Notes', key: 'debitNotes', sample: [{ debitNoteNumber: `DN-TEST-${Date.now()}`, vendorName: 'Rejected Vendor Ltd', debitAmount: 4500 }] },
     { module: 'Customer Invoices', key: 'customerInvoiceHistory', sample: [{ invoiceNumber: `INV-TEST-${Date.now()}`, customerName: 'Client Alpha', amount: 120000 }] },
     { module: 'Export Invoices', key: 'exportInvoiceHistory', sample: [{ invoiceNumber: `EXP-TEST-${Date.now()}`, currency: 'USD', amount: 5000 }] },
@@ -293,12 +299,17 @@ try {
     { module: 'Store Audit Log', key: 'storeAuditLog', sample: [{ id: `LOG-${Date.now()}`, action: 'VERIFICATION', at: new Date().toISOString() }] }
   ];
 
-  /* The snapshot/restore helpers live at module scope (see above). Snapshot
-     every module key this suite is about to overwrite. */
-  await snapshotModule(testEmpKey);
-  for (const m of MODULE_TESTS) {
-    if (!m.perRecord) await snapshotModule(m.key);
-  }
+  // Keys with a dedicated API or per-record ownership are no longer writable
+  // through the whole-key mirror. Verify that boundary instead of overwriting
+  // them here; only still-generic keys receive round-trip samples.
+  const EXCLUDED_STATE_KEYS = new Set([
+    'employees', 'quotationHistory', 'customerPOHistory', 'salesOrderHistory',
+    'supplierPOHistory', 'vendorEnquiries', 'vendorQuotations', 'purchaseIndents',
+    'materialReceipts', 'qualityChecks', 'debitNotes', 'customerInvoiceHistory',
+    'exportInvoiceHistory', 'deliveryChallanHistory', 'supplierInvoiceHistory',
+    'vendorMaster', 'machines', 'companySettings', 'productionJobCards', 'boms'
+  ]);
+  const persistedSamples = new Map();
 
   for (const m of MODULE_TESTS) {
     // Modules that graduated to per-record storage (Phase 2) are verified
@@ -325,24 +336,39 @@ try {
       continue;
     }
 
-    // 1. Write to PostgreSQL via state API
-    const writeRes = await request(`/api/state/${m.key}`, {
+    if (EXCLUDED_STATE_KEYS.has(m.key)) {
+      const blocked = await request(`/api/state/${m.key}`, {
+        method: 'PUT',
+        body: JSON.stringify({ data: m.sample })
+      });
+      check(blocked.status === 400 && /excluded/i.test(blocked.data?.error || ''),
+        `Module [${m.module}] is rejected by the generic state API (one authority)`);
+      continue;
+    }
+
+    // The whole-key mirror is tested with a namespaced audit key so the
+    // audit never replaces real module data or triggers controlled-deletion
+    // reasons for production records.
+    const genericKey = `__audit_${m.key}`;
+    const writeRes = await request(`/api/state/${genericKey}`, {
       method: 'PUT',
       body: JSON.stringify({ data: m.sample })
     });
     if (!writeRes.ok) {
-      fail(`Module [${m.module}] write failed`, writeRes.data?.error || `status ${writeRes.status}`);
+      fail(`Module [${m.module}] generic-state write failed`, writeRes.data?.error || `status ${writeRes.status}`);
       continue;
     }
+    genericAuditKeys.push(genericKey);
 
     // 2. Read back from PostgreSQL
-    const readRes = await request(`/api/state/${m.key}`);
+    const readRes = await request(`/api/state/${genericKey}`);
     const matches = isDeepEqual(readRes.data?.data, m.sample);
     if (!matches) {
-      console.error(`       [DEBUG ${m.key}] expected:`, JSON.stringify(m.sample));
-      console.error(`       [DEBUG ${m.key}] actual:  `, JSON.stringify(readRes.data));
+      console.error(`       [DEBUG ${genericKey}] expected:`, JSON.stringify(m.sample));
+      console.error(`       [DEBUG ${genericKey}] actual:  `, JSON.stringify(readRes.data));
     }
-    check(matches, `Module [${m.module}] (${m.key}) CRUD round-trip verified in PostgreSQL`);
+    check(matches, `Module [${m.module}] (${m.key}) generic-state CRUD round-trip verified in PostgreSQL`);
+    if (matches) persistedSamples.set(genericKey, m.sample);
   }
 
   section('7. Persistence Across Server Restart (Simulation)');
@@ -369,13 +395,12 @@ try {
 
   // Verify records persist unchanged after server restart
   let restartVerifiedCount = 0;
-  for (const m of MODULE_TESTS.slice(0, 5)) {
-    const readRes = await request(`/api/state/${m.key}`);
-    if (isDeepEqual(readRes.data?.data, m.sample)) {
-      restartVerifiedCount++;
-    }
+  for (const [key, sample] of persistedSamples) {
+    const readRes = await request(`/api/state/${key}`);
+    if (isDeepEqual(readRes.data?.data, sample)) restartVerifiedCount++;
   }
-  check(restartVerifiedCount === 5, 'Records intact after backend restart');
+  check(persistedSamples.size > 0 && restartVerifiedCount === persistedSamples.size,
+    `All ${persistedSamples.size} generic-state samples intact after backend restart`);
 
   // The samples have served their purpose (module round-trip + restart
   // persistence); put the real module values back before anything else runs.
@@ -448,16 +473,27 @@ try {
   const projCheck = await request(`/api/ballooning/projects/${projId}`);
   check(projCheck.data?.status === 'Approved', 'Ballooning: Project status updated to Approved in PostgreSQL');
 
-  // 6. Cascade delete project
-  const delProj = await request(`/api/ballooning/projects/${projId}`, { method: 'DELETE' });
-  check(delProj.ok && delProj.data?.success, 'Ballooning: Cascade delete project and related records');
+  // 6. An approved project with workflow history cannot be permanently deleted.
+  const delProj = await request(`/api/ballooning/projects/${projId}`, {
+    method: 'DELETE',
+    body: JSON.stringify({ reason: 'Full audit cleanup attempt' })
+  });
+  check(delProj.status === 409 && /workflow or drawing history/i.test(delProj.data?.error || ''),
+    'Ballooning: approved project with approval history is protected from deletion');
 
-  // Verify balloons are deleted
   const balloonsAfter = await request(`/api/ballooning/projects/${projId}/balloons`);
-  check(balloonsAfter.status === 404, 'Ballooning: Balloons deleted via foreign key CASCADE');
+  check(balloonsAfter.ok && (balloonsAfter.data || []).some((balloon) => balloon._id === balloonId),
+    'Ballooning: related balloon remains after blocked project deletion');
 
-  // Clean up bulk test key
-  await request(`/api/state/${bulkTestKey}`, { method: 'DELETE' });
+  // Test-fixture cleanup only: the API protection above is left intact.
+  await auditPool.query('DELETE FROM ballooning_projects WHERE id = $1', [projId]);
+  const cascadeCheck = await auditPool.query(
+    'SELECT count(*)::int AS remaining FROM ballooning_balloons WHERE project_id = $1', [projId]
+  );
+  check(cascadeCheck.rows[0]?.remaining === 0, 'Ballooning: fixture balloons are removed by FK CASCADE');
+
+  // Clean up bulk test key (whole-key DELETE is intentionally unavailable).
+  await auditPool.query('DELETE FROM erp_state WHERE storage_key = $1', [bulkTestKey]);
 
 } catch (err) {
   fail('Fatal audit exception', err.message);
@@ -467,9 +503,12 @@ try {
   // samples are only meant to exist for the duration of section 6/7. HTTP first
   // (server still up), then straight to PostgreSQL if it is not reachable.
   await restoreModuleSnapshots();
+  for (const key of genericAuditKeys) {
+    await auditPool.query('DELETE FROM erp_state WHERE storage_key = $1', [key]);
+  }
   stopServer();
   await restoreViaDatabase();
-  await closeDatabase();
+  await auditPool.end();
 }
 
 console.log(`\n${'═'.repeat(60)}`);

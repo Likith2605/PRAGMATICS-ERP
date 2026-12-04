@@ -20,11 +20,8 @@ import {
   findRejectionReport,
   insertDebitNoteItems,
   isActiveStatus,
-  isValidDate,
-  isValidNumber,
   nextDebitNoteNumber,
   notFound,
-  num,
   rememberDebitNoteNumber,
   replacementProgress,
   stampHistory,
@@ -152,6 +149,8 @@ router.get('/candidates', requireDepartmentPermission('debitnote.view'), async (
           totalRejectedQty: context.totalRejectedQty,
           totalDebitedQty: context.totalDebitedQty,
           totalRemainingQty: context.totalRemainingQty,
+          reservedByDraftQty: context.reservedByDraftQty,
+          draftNoteNumbers: context.draftNoteNumbers,
           hasSource: context.hasSource,
           rejection: report,
           lines: context.lines
@@ -171,98 +170,6 @@ router.get('/context/:rejectionNumber', requireDepartmentPermission('debitnote.v
     requirePO: false
   });
   res.json({ context });
-});
-
-router.get('/migration-preview', requireAdmin, async (_req, res) => {
-  const [legacyState, legacyRecords, current] = await Promise.all([
-    getPool().query("SELECT data FROM erp_state WHERE storage_key='debitNotes'"),
-    getPool().query("SELECT data FROM module_records WHERE storage_key='debitNotes'"),
-    getPool().query('SELECT debit_note_number,payload,deleted_at FROM debit_notes')
-  ]);
-  const seen = new Set();
-  const eligible = [];
-  const existing = [];
-  const conflicts = [];
-  const deleted = [];
-  for (const row of [...legacyRecords.rows, ...legacyState.rows]) {
-    const entries = Array.isArray(row.data)
-      ? row.data
-      : (row.data && typeof row.data === 'object' ? [row.data] : []);
-    for (const entry of entries) {
-      const legacy = entry?.payload && typeof entry.payload === 'object' ? entry.payload : entry;
-      const number = String(legacy?.debitNoteNumber || legacy?.reference || entry?.reference || '').trim();
-      if (!number) continue;
-      if (seen.has(number.toLowerCase())) {
-        conflicts.push({ number, reason: 'Duplicate legacy ID' });
-        continue;
-      }
-      seen.add(number.toLowerCase());
-      const stored = current.rows.find((candidate) => candidate.debit_note_number.toLowerCase() === number.toLowerCase());
-      if (stored?.deleted_at) deleted.push({ number });
-      else if (stored) existing.push({ number, reason: 'Already imported' });
-      else if (!isValidNumber(number) || !isValidDate(legacy?.debitNoteDate) ||
-        !String(legacy?.rejectionNumber || '').trim() || !Array.isArray(legacy?.items) || !legacy.items.some((item) => num(item?.debitQty) > 0)) {
-        conflicts.push({ number, reason: 'Legacy record is missing a date, rejection link, or debit quantity.' });
-      } else {
-        eligible.push({ number, payload: legacy });
-      }
-    }
-  }
-  res.json({
-    eligible,
-    existing,
-    conflicts,
-    deleted,
-    counts: { eligible: eligible.length, existing: existing.length, conflicts: conflicts.length, deleted: deleted.length }
-  });
-});
-
-router.post('/migration-preview/import-missing', requireAdmin, async (req, res) => {
-  const records = Array.isArray(req.body?.records) ? req.body.records : [];
-  if (!records.length || records.length > 1000) throw bad('Select between 1 and 1000 Debit Notes to import.');
-  return transaction(async (client) => {
-    const imported = [];
-    const conflicts = [];
-    for (const entry of records) {
-      const legacy = entry?.payload && typeof entry.payload === 'object' ? entry.payload : entry;
-      const number = String(legacy?.debitNoteNumber || legacy?.reference || entry?.number || '').trim();
-      if (!isValidNumber(number)) {
-        conflicts.push({ number, reason: 'A valid legacy Debit Note number is required.' });
-        continue;
-      }
-      await client.query("SELECT pg_advisory_xact_lock(hashtext('debit-note-import:' || $1))", [number]);
-      const exists = await client.query('SELECT deleted_at FROM debit_notes WHERE debit_note_number=$1 FOR UPDATE', [number]);
-      if (exists.rowCount) {
-        conflicts.push({ number, reason: exists.rows[0].deleted_at ? 'Deleted record is protected' : 'Record already exists' });
-        continue;
-      }
-      try {
-        if (!isValidDate(legacy?.debitNoteDate) || !String(legacy?.rejectionNumber || '').trim() || !Array.isArray(legacy?.items)) {
-          throw bad('Legacy record is missing a date, rejection link, or items.');
-        }
-        await lockSource(client, legacy.rejectionNumber);
-        const note = await validateAndBuildDebitNote(client, {
-          rejectionNumber: legacy.rejectionNumber,
-          debitNoteDate: legacy.debitNoteDate,
-          remarks: legacy.remarks || '',
-          items: legacy.items
-        }, req.user);
-        note.createToken = `legacy-import:${number}`;
-        note.createSignature = signatureOf({ rejectionNumber: note.rejectionNumber, debitNoteDate: note.debitNoteDate, items: legacy.items });
-        note.claimSignature = claimSignatureOf({ rejectionNumber: note.rejectionNumber, items: legacy.items });
-        note.migratedFrom = 'legacy';
-        note.history = [{ action: 'Debit note imported', details: `Legacy record ${number}`, at: new Date().toISOString(), by: req.user.email }];
-        await insertNote(client, number, note, req.user.email, DN_STATUS.DRAFT, note.createToken);
-        await insertDebitNoteItems(client, number, note.items);
-        await rememberDebitNoteNumber(client, number);
-        await auditDebitNote(client, req, number, 'IMPORT', null, note, 'Admin-confirmed legacy migration');
-        imported.push(number);
-      } catch (error) {
-        conflicts.push({ number, reason: error.message });
-      }
-    }
-    return { imported, conflicts };
-  }).then((result) => res.json(result));
 });
 
 router.post('/', requireWriteAccess, async (req, res) => {

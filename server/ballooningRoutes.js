@@ -1,18 +1,17 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, copyFile } from 'node:fs/promises';
-import { createReadStream } from 'node:fs';
-import { join, extname } from 'node:path';
+import { randomUUID, createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import express from 'express';
 import multer from 'multer';
 import { getPool } from './database.js';
 import { requireAdmin, auditSensitiveAction } from './auth.js';
 import { findChangedContactValidationError } from '../shared/fieldValidation.js';
+import { ballooningDrawingFileId, resolveLegacyDrawingPath, verifyDrawingContent } from './ballooningDrawingStorage.js';
 
 const router = express.Router();
 const storageDir = join(process.env.FILE_STORAGE_DIR || join(process.cwd(), 'storage'), 'drawings');
-await mkdir(storageDir, { recursive: true });
 const upload = multer({
-    dest: storageDir,
+    storage: multer.memoryStorage(),
     limits: { fileSize: Number(process.env.MAX_DRAWING_BYTES || 50 * 1024 * 1024) }
 });
 
@@ -31,6 +30,37 @@ const drawingView = (row) => ({
     uploadedAt: row.uploaded_at.toISOString(),
     updatedAt: row.updated_at.toISOString()
 });
+const readDrawingBytes = async (drawing, client = getPool()) => {
+    if (drawing.file_id) {
+        const result = await client.query(
+            'SELECT content,size_bytes,checksum_sha256 FROM file_blobs WHERE id=$1 AND scope=$2',
+            [drawing.file_id, 'ballooning-drawing']
+        );
+        if (!result.rowCount) throw notFound('Drawing file not found in PostgreSQL');
+        verifyDrawingContent(result.rows[0].content, result.rows[0].size_bytes, result.rows[0].checksum_sha256);
+        if (drawing.content_size_bytes != null && Number(drawing.content_size_bytes) !== Number(result.rows[0].size_bytes)) {
+            throw Object.assign(new Error('Ballooning drawing metadata failed its stored size integrity check.'), { status: 409 });
+        }
+        if (drawing.content_sha256 && drawing.content_sha256 !== result.rows[0].checksum_sha256) {
+            throw Object.assign(new Error('Ballooning drawing metadata failed its stored SHA-256 integrity check.'), { status: 409 });
+        }
+        return result.rows[0].content;
+    }
+    if (!drawing.storage_name) throw notFound('Drawing file not found');
+    return readFile(await resolveLegacyDrawingPath(storageDir, drawing.storage_name));
+};
+const saveDrawingBlob = async (client, { drawingId, projectId, fileName, mimeType, drawingNo, content, uploadedBy }) => {
+    const checksum = createHash('sha256').update(content).digest('hex');
+    const fileId = ballooningDrawingFileId(drawingId);
+    await client.query(
+        `INSERT INTO file_blobs
+          (id,file_name,mime_type,size_bytes,scope,metadata,content,checksum_sha256,uploaded_by,created_at,updated_at)
+         VALUES($1,$2,$3,$4,'ballooning-drawing',$5::jsonb,$6,$7,$8,now(),now())`,
+        [fileId, fileName, mimeType || 'application/octet-stream', content.length,
+            JSON.stringify({ projectId, drawingId, drawingNo }), content, checksum, uploadedBy || 'unknown']
+    );
+    return { fileId, checksum, sizeBytes: content.length };
+};
 const balloonView = (row) => ({ _id: row.id, projectId: row.project_id, ...json(row.data), number: row.number, createdAt: row.created_at.toISOString(), updatedAt: row.updated_at.toISOString() });
 const characteristicView = (row) => ({ _id: row.id, projectId: row.project_id, ...json(row.data), createdAt: row.created_at.toISOString(), updatedAt: row.updated_at.toISOString() });
 
@@ -89,12 +119,28 @@ router.post('/projects/:id/duplicate', async(req, res) => {
         await client.query('INSERT INTO ballooning_projects (id, data, created_at, updated_at) VALUES ($1, $2::jsonb, $3, $3)', [copyId, JSON.stringify(data), timestamp]);
         await client.query('INSERT INTO ballooning_inspections (id, project_id, data, created_at, updated_at) VALUES ($1, $2, $3::jsonb, $4, $4)', [randomUUID(), copyId, JSON.stringify({ status: 'Draft', comments: '', approvedBy: '', approvedDate: null }), timestamp]);
 
-        const drawings = await client.query('SELECT * FROM ballooning_drawings WHERE project_id = $1', [source.id]);
+        const drawings = await client.query('SELECT * FROM ballooning_drawings WHERE project_id = $1 FOR SHARE', [source.id]);
         for (const drawing of drawings.rows) {
             const newId = randomUUID();
             drawingIds.set(drawing.id, newId);
-            await copyFile(join(storageDir, drawing.storage_name), join(storageDir, `${newId}${extname(drawing.storage_name)}`));
-            await client.query('INSERT INTO ballooning_drawings (id, project_id, file_name, drawing_no, storage_name, page_count, uploaded_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)', [newId, copyId, drawing.file_name, drawing.drawing_no, `${newId}${extname(drawing.storage_name)}`, drawing.page_count, timestamp]);
+            const content = await readDrawingBytes(drawing, client);
+            const storedFile = await saveDrawingBlob(client, {
+                drawingId: newId,
+                projectId: copyId,
+                fileName: drawing.file_name,
+                mimeType: drawing.mime_type || 'application/octet-stream',
+                drawingNo: drawing.drawing_no,
+                content,
+                uploadedBy: 'ballooning-project-duplicate'
+            });
+            await client.query(
+                `INSERT INTO ballooning_drawings
+                  (id,project_id,file_name,drawing_no,storage_name,page_count,uploaded_at,updated_at,
+                   file_id,content_size_bytes,content_sha256,migrated_at)
+                 VALUES($1,$2,$3,$4,NULL,$5,$6,$6,$7,$8,$9,$6)`,
+                [newId, copyId, drawing.file_name, drawing.drawing_no, drawing.page_count, timestamp,
+                    storedFile.fileId, storedFile.sizeBytes, storedFile.checksum]
+            );
         }
         const balloons = await client.query('SELECT * FROM ballooning_balloons WHERE project_id = $1', [source.id]);
         for (const balloon of balloons.rows) {
@@ -142,11 +188,32 @@ router.post('/projects/:id/drawing', upload.single('drawing'), async(req, res) =
     if (!req.file) throw badRequest('No file uploaded');
     const id = randomUUID();
     const timestamp = now();
-    const result = await getPool().query(
-        `INSERT INTO ballooning_drawings (id, project_id, file_name, drawing_no, storage_name, page_count, uploaded_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, 1, $6, $6) RETURNING *`, [id, req.params.id, req.file.originalname || 'drawing.pdf', String(req.body.drawingNo || '').trim(), req.file.filename, timestamp]
-    );
-    res.status(201).json(drawingView(result.rows[0]));
+    const client = await getPool().connect();
+    try {
+        await client.query('BEGIN');
+        const storedFile = await saveDrawingBlob(client, {
+            drawingId: id,
+            projectId: req.params.id,
+            fileName: req.file.originalname || 'drawing.pdf',
+            mimeType: req.file.mimetype,
+            drawingNo: String(req.body.drawingNo || '').trim(),
+            content: req.file.buffer,
+            uploadedBy: req.user?.email || req.user?.username || 'unknown'
+        });
+        const result = await client.query(
+            `INSERT INTO ballooning_drawings
+              (id,project_id,file_name,drawing_no,storage_name,page_count,uploaded_at,updated_at,
+               file_id,content_size_bytes,content_sha256,migrated_at)
+             VALUES($1,$2,$3,$4,NULL,1,$5,$5,$6,$7,$8,$5) RETURNING *`,
+            [id, req.params.id, req.file.originalname || 'drawing.pdf', String(req.body.drawingNo || '').trim(),
+                timestamp, storedFile.fileId, storedFile.sizeBytes, storedFile.checksum]
+        );
+        await client.query('COMMIT');
+        res.status(201).json(drawingView(result.rows[0]));
+    } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+    } finally { client.release(); }
 });
 
 router.get('/projects/:id/drawings', async(req, res) => {
@@ -175,16 +242,31 @@ router.delete('/projects/:projectId/drawings/:drawingId', requireAdmin, async(re
     if (!prior.rowCount) throw notFound('Drawing not found');
     const deps = await getPool().query('SELECT (SELECT count(*) FROM ballooning_balloons WHERE drawing_id=$1) AS balloons, (SELECT count(*) FROM ballooning_characteristics WHERE drawing_id=$1) AS characteristics', [req.params.drawingId]);
     if (Object.values(deps.rows[0]).some((count) => Number(count) > 0)) return res.status(409).json({ error: 'This drawing has balloon or characteristic records and cannot be deleted.' });
-    const result = await getPool().query('DELETE FROM ballooning_drawings WHERE id = $1 AND project_id = $2 RETURNING id', [req.params.drawingId, req.params.projectId]);
-    if (!result.rowCount) throw notFound('Drawing not found');
+    const client = await getPool().connect();
+    let result;
+    try {
+        await client.query('BEGIN');
+        result = await client.query('DELETE FROM ballooning_drawings WHERE id = $1 AND project_id = $2 RETURNING id,file_id', [req.params.drawingId, req.params.projectId]);
+        if (!result.rowCount) throw notFound('Drawing not found');
+        if (result.rows[0].file_id) await client.query('DELETE FROM file_blobs WHERE id=$1', [result.rows[0].file_id]);
+        await client.query('COMMIT');
+    } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+    } finally { client.release(); }
     await auditSensitiveAction(req, { module: 'Ballooning', recordId: req.params.drawingId, recordLabel: prior.rows[0].drawing_no || prior.rows[0].file_name, action: 'DELETE_DRAWING', reason, before: { drawingNo: prior.rows[0].drawing_no, fileName: prior.rows[0].file_name } });
     res.json({ success: true });
 });
 
 router.get('/drawings/:id/file', async(req, res) => {
-    const result = await getPool().query('SELECT file_name, storage_name FROM ballooning_drawings WHERE id = $1', [req.params.id]);
+    const result = await getPool().query('SELECT * FROM ballooning_drawings WHERE id = $1', [req.params.id]);
     if (!result.rowCount) throw notFound('Drawing not found');
-    res.download(join(storageDir, result.rows[0].storage_name), result.rows[0].file_name);
+    const drawing = result.rows[0];
+    if (!drawing.file_id) return res.download(await resolveLegacyDrawingPath(storageDir, drawing.storage_name), drawing.file_name);
+    const content = await readDrawingBytes(drawing);
+    res.type(drawing.file_name);
+    res.attachment(drawing.file_name);
+    res.send(content);
 });
 
 router.get('/projects/:id/balloons', async(req, res) => {

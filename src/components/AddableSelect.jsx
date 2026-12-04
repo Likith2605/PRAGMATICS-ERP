@@ -4,6 +4,10 @@ import { createMaster, deleteMaster, listMasters } from '../services/masterApi.j
 
 const ADD_NEW_OPTION = '__ADDABLE_SELECT_ADD_NEW__';
 const clean = (value) => String(value ?? '').trim();
+const MASTER_TYPES = {
+  unit: { kind: 'uoms', valueKey: 'code', label: 'unit', notice: 'Units are saved to the shared PostgreSQL UOM Master.' },
+  inventoryCategory: { kind: 'inventoryCategories', valueKey: 'name', label: 'category', notice: 'Categories are saved to the shared PostgreSQL Inventory Category Master.' }
+};
 
 /** Native select with a reusable Add New modal for approved master fields. */
 const AddableSelect = ({
@@ -22,12 +26,13 @@ const AddableSelect = ({
   const triggerRef = useRef(null);
   const menuRef = useRef(null);
   const dropdownId = useId();
-  // Units of measure are permanent master records. Browser storage is never
-  // consulted here; the PostgreSQL UOM master is the only list source.
-  const uomRecordsRef = useRef([]);
+  // Permanent master options come only from PostgreSQL. Browser storage is
+  // never consulted as a fallback for units or inventory categories.
+  const masterRecordsRef = useRef([]);
   const [masterOptions, setMasterOptions] = useState([]);
   const [masterError, setMasterError] = useState('');
   const [recentOptions, setRecentOptions] = useState([]);
+  const masterMeta = MASTER_TYPES[masterType] || null;
   const addNewInDropdown = addNewInOptions || masterType === 'unit';
   const availableOptions = [...new Set([...options, ...masterOptions, ...recentOptions])];
   const normalizedOptions = availableOptions.map((option) => typeof option === 'string' ? { value: option, label: option } : option);
@@ -37,19 +42,20 @@ const AddableSelect = ({
   const fieldList = fields.length ? fields : masterType === 'unit'
     ? [{ key: 'name', label: 'Unit Name', placeholder: 'e.g. Kilograms', required: false }, { key: 'symbol', label: 'Unit Symbol', placeholder: 'e.g. Kg', required: true }]
     : [{ key: 'name', label: fieldLabel, required: true }];
-  const loadUoms = async () => {
-    const records = await listMasters('uoms');
-    uomRecordsRef.current = records;
-    setMasterOptions(records.map((record) => clean(record.code)).filter(Boolean));
+  const loadMasterRecords = async () => {
+    if (!masterMeta) return [];
+    const records = await listMasters(masterMeta.kind);
+    masterRecordsRef.current = records;
+    setMasterOptions(records.map((record) => clean(record[masterMeta.valueKey])).filter(Boolean));
     setMasterError('');
     return records;
   };
 
   useEffect(() => {
-    if (masterType !== 'unit') return undefined;
+    if (!masterMeta) return undefined;
     let active = true;
-    loadUoms()
-      .catch((loadError) => { if (active) setMasterError(loadError.message || 'The UOM Master could not be loaded.'); });
+    loadMasterRecords()
+      .catch((loadError) => { if (active) setMasterError(loadError.message || `${masterMeta.label} master could not be loaded.`); });
     return () => { active = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [masterType]);
@@ -132,19 +138,29 @@ const AddableSelect = ({
     setSaving(true);
     try {
       let createdValue;
-      if (masterType === 'unit') {
-        // Even when a page supplies an onCreate handler, UOM additions go to
-        // the authoritative master API so every screen sees the same record.
-        const symbol = clean(values.symbol || values.name);
-        if (!symbol) throw new Error('Unit symbol is required.');
-        const response = await createMaster('uoms', {
-          code: symbol,
-          name: clean(values.name) || symbol,
-          symbol,
-          description: clean(values.description)
-        });
-        createdValue = response.record?.code || symbol;
-        await loadUoms();
+      if (masterMeta) {
+        // Even when a page supplies an onCreate handler, master additions go
+        // to the authoritative API so every screen sees the same record.
+        if (masterType === 'unit') {
+          const symbol = clean(values.symbol || values.name);
+          if (!symbol) throw new Error('Unit symbol is required.');
+          const response = await createMaster('uoms', {
+            code: symbol,
+            name: clean(values.name) || symbol,
+            symbol,
+            description: clean(values.description)
+          });
+          createdValue = response.record?.code || symbol;
+        } else {
+          const name = clean(values.name);
+          if (!name) throw new Error('Category name is required.');
+          const response = await createMaster('inventoryCategories', {
+            name,
+            description: clean(values.description)
+          });
+          createdValue = response.record?.name || name;
+        }
+        await loadMasterRecords();
       } else if (onCreate) {
         createdValue = await onCreate(values);
       }
@@ -166,20 +182,20 @@ const AddableSelect = ({
     const item = typeof option === 'string' ? { value: option, label: option } : option;
     if (!window.confirm(`Delete custom ${fieldLabel.toLowerCase()} “${item.label}”?`)) return;
     try {
-      if (masterType === 'unit') {
-        const record = uomRecordsRef.current.find((entry) => clean(entry.code) === clean(item.value));
-        if (!record) throw new Error('The UOM Master record was not found. Reload before deleting.');
-        const reason = window.prompt(`Reason for deleting unit “${item.label}”?`)?.trim();
+      if (masterMeta) {
+        const record = masterRecordsRef.current.find((entry) => clean(entry[masterMeta.valueKey]) === clean(item.value));
+        if (!record) throw new Error(`The ${masterMeta.label} master record was not found. Reload before deleting.`);
+        const reason = window.prompt(`Reason for deleting ${masterMeta.label} “${item.label}”?`)?.trim();
         if (!reason) return;
-        await deleteMaster('uoms', record.id, Number(record.version) || 1, reason);
-        await loadUoms();
+        await deleteMaster(masterMeta.kind, record.id, Number(record.version) || 1, reason);
+        await loadMasterRecords();
       } else {
         await onDeleteOption(item.value);
       }
       setRecentOptions((previous) => previous.filter((entry) => entry !== String(item.value)));
       triggerRef.current?.focus();
     } catch (deleteError) {
-      setMasterError(deleteError.message || 'The unit could not be deleted.');
+      setMasterError(deleteError.message || `The ${masterMeta?.label || 'option'} could not be deleted.`);
     }
   };
 
@@ -251,7 +267,7 @@ const AddableSelect = ({
         >
           {normalizedOptions.map((option, index) => {
             const selected = String(option.value) === String(value);
-            const canDelete = Boolean(onDeleteOption && deletableValues.has(String(option.value)));
+            const canDelete = deletableValues.has(String(option.value)) && (Boolean(onDeleteOption) || Boolean(masterMeta));
             return (
               <div className="addable-select__option-row" key={String(option.value)}>
                 <button
@@ -294,8 +310,8 @@ const AddableSelect = ({
               <div>
                 <h3 id="addable-select-title">{title}</h3>
                 <p className="addable-select__hint">
-                  {masterType === 'unit'
-                    ? 'Units are saved to the shared PostgreSQL UOM Master.'
+                  {masterMeta
+                    ? masterMeta.notice
                     : 'Add a value for this form. It will be available in the shared dropdown list.'}
                 </p>
               </div>

@@ -12,5 +12,3 @@ export const createDeliveryChallan = (data, createToken) => request('/delivery-c
 export const updateDeliveryChallan = (number, data, version) => request(`/delivery-challans/${encodeURIComponent(number)}`, { method: 'PUT', body: JSON.stringify({ data, version }) });
 export const confirmDeliveryChallanDispatch = (number, version) => request(`/delivery-challans/${encodeURIComponent(number)}/confirm-dispatch`, { method: 'POST', body: JSON.stringify({ version }) });
 export const deleteDeliveryChallan = (number, version, reason = '') => request(`/delivery-challans/${encodeURIComponent(number)}`, { method: 'DELETE', body: JSON.stringify({ version, reason }) });
-export const getDeliveryChallanMigrationPreview = () => request('/delivery-challans/migration-preview');
-export const importMissingDeliveryChallans = (records) => request('/delivery-challans/migration-preview/import-missing', { method: 'POST', body: JSON.stringify({ records }) });

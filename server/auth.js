@@ -6,6 +6,7 @@ import { stableDepartmentId, stableRoleId, permissionAssignmentKey } from '../sh
 import { findEmployeeForAuthentication, employeeDirectoryReferences } from './employeeStore.js';
 import { verifyEmployeePassword } from './employeeCredentials.js';
 import { readDepartmentRoleCatalogs, resolveRolePermission } from './departmentRoleCatalogStore.js';
+import { getBusinessDataResetEpoch } from './dataResetEpoch.js';
 
 const TOKEN_TTL_HOURS = Number(process.env.ERP_SESSION_TTL_HOURS || 12);
 const hashToken = (token) => createHash('sha256').update(token).digest('hex');
@@ -85,12 +86,13 @@ authRouter.post('/login', async (req, res) => {
 
   const token = randomBytes(32).toString('base64url');
   const expiresAt = new Date(Date.now() + TOKEN_TTL_HOURS * 60 * 60 * 1000);
+  const resetEpoch = await getBusinessDataResetEpoch();
   await getPool().query(
     `INSERT INTO erp_sessions (token_hash,user_id,email,display_name,role,role_key,department,employee_id,expires_at)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
     [hashToken(token), user.id, user.email, user.username, user.role, user.roleKey, user.department, user.employeeId, expiresAt]
   );
-  res.json({ token, expiresAt: expiresAt.toISOString(), user: { ...user, isLoggedIn: true } });
+  res.json({ token, expiresAt: expiresAt.toISOString(), resetEpoch, user: { ...user, isLoggedIn: true } });
 });
 
 export const authenticateRequest = async (req, res, next) => {
@@ -160,7 +162,9 @@ export const auditSensitiveAction = async (req, { module, recordId, recordLabel 
   );
 };
 
-authRouter.get('/me', authenticateRequest, (req, res) => res.json({ user: req.user }));
+authRouter.get('/me', authenticateRequest, async (req, res) => {
+  res.json({ user: req.user, resetEpoch: await getBusinessDataResetEpoch() });
+});
 
 /**
  * Non-sensitive aggregate for dashboard display. It reads the authoritative

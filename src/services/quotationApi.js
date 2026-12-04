@@ -22,10 +22,6 @@ const request = async (path, options = {}) => {
 export const listQuotations = async () => (await request('/quotations')).records || [];
 export const reserveNextQuotationNumber = async () => (await request('/quotations/next-number', { method: 'POST', body: '{}' })).quotationNumber;
 export const getQuotation = async (number) => (await request(`/quotations/${encodeURIComponent(number)}`)).record;
-export const getQuotationMigrationPreview = () => request('/quotations/migration-preview');
-export const importMissingQuotations = (records) => request('/quotations/migration-preview/import-missing', {
-  method: 'POST', body: JSON.stringify({ records })
-});
 export const createQuotation = (data, createToken) => request('/quotations', {
   method: 'POST', body: JSON.stringify({ data, createToken })
 });

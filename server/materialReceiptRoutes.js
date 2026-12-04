@@ -3,16 +3,24 @@ import { createHash, randomUUID } from 'node:crypto';
 import { getPool } from './database.js';
 import { hasPermissionForRole } from './departmentAccess.js';
 import { safeAuditValues } from './auth.js';
-import { reconcilePurchaseOrderProgress } from './purchaseOrderReconciliation.js';
+import { measurePurchaseOrder, reconcilePurchaseOrderProgress } from './purchaseOrderReconciliation.js';
 import { postStockMovement } from './stockLedger.js';
 
 const router = express.Router();
 const bad = (message) => Object.assign(new Error(message), { status: 400 });
 const conflict = (message, current = null) => Object.assign(new Error(message), { status: 409, current });
-const forbidden = () => Object.assign(new Error('Your selected department role does not allow this operation.'), { status: 403 });
+const forbidden = (message) => Object.assign(new Error(message), { status: 403 });
 const admin = (req) => req.user?.roleKey === 'admin' || req.user?.role === 'Administrator';
-const authorize = (req, permission) => { if (!admin(req) && !hasPermissionForRole(req.user?.roleKey, [permission], req.user?.rolePermissions)) throw forbidden(); };
-const authorizeAny = (req, permissions) => { if (!admin(req) && !hasPermissionForRole(req.user?.roleKey, permissions, req.user?.rolePermissions)) throw forbidden(); };
+const authorize = (req, permission) => {
+  if (!admin(req) && !hasPermissionForRole(req.user?.roleKey, [permission], req.user?.rolePermissions)) {
+    throw forbidden(`Requires permission: ${permission}.`);
+  }
+};
+const authorizeAny = (req, permissions) => {
+  if (!admin(req) && !hasPermissionForRole(req.user?.roleKey, permissions, req.user?.rolePermissions)) {
+    throw forbidden(`Requires one of these permissions: ${permissions.join(', ')}.`);
+  }
+};
 const canonical = (value) => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
   : value && typeof value === 'object' ? `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`
     : JSON.stringify(value);
@@ -65,25 +73,18 @@ const inspectionAudit = (client, req, qc, receipt, action, before, after, reason
 );
 /**
  * Linked Quality Checks and Rejection Reports are authoritative per-record rows
- * in module_records. Preserved erp_state arrays are read-only migration sources:
- * they may satisfy a legacy validation read, but can never be written as the
- * live authority nor silently promoted into one.
+ * in module_records. Browser snapshots are not consulted for live validation.
  */
 const readLinkedRecord = async (client, key, idField, id, column = 'record_id') => {
   const authoritative = await client.query(
     `SELECT record_id,data,version FROM module_records WHERE storage_key=$1 AND ${column}=$2 FOR UPDATE`, [key, id]
   );
-  if (authoritative.rowCount) {
-    const row = authoritative.rows[0];
-    return { recordId: row.record_id, data: row.data, version: Number(row.version) };
-  }
-  const legacy = await client.query('SELECT data FROM erp_state WHERE storage_key=$1 FOR SHARE', [key]);
-  const found = (Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : [])
-    .find((entry) => String(entry?.[idField]) === String(id));
-  return found ? { recordId: String(id), data: found, version: 0, legacy: true } : null;
+  if (!authoritative.rowCount) return null;
+  const row = authoritative.rows[0];
+  return { recordId: row.record_id, data: row.data, version: Number(row.version) };
 };
 const writeLinkedRecord = async (client, req, key, recordId, version, before, after) => {
-  if (!version) throw conflict(`${key} ${recordId} exists only in preserved legacy state; import it through Admin reconciliation before linking it to a PostgreSQL receipt.`);
+  if (!version) throw conflict(`${key} ${recordId} is not available in PostgreSQL and cannot be linked to a receipt.`);
   const saved = await client.query(
     'UPDATE module_records SET data=$1::jsonb,version=version+1,updated_at=now(),updated_by=$2 WHERE storage_key=$3 AND record_id=$4 AND version=$5 RETURNING version',
     [JSON.stringify(after), req.user?.email || 'System', key, recordId, version]
@@ -125,6 +126,26 @@ const applyReplacementReceipt = async (client, req, record, previousItems = [], 
   await auditLinkedRecord(client, req, 'rejectionReports', linked.recordId, record.receiptNumber, 'REPLACEMENT_RECEIPT', before, report);
 };
 const ref = (value) => { const s = String(value || '').trim(); return ['', '-', '—'].includes(s) ? '' : s; };
+const vendorDeliverySignature = (record) => canonical({
+  poNumber: ref(record?.poNumber),
+  invoiceNumber: ref(record?.invoiceNumber).toLowerCase(),
+  invoiceDate: String(record?.invoiceDate || '').trim(),
+  dcNumber: String(record?.dcNumber || '').trim(),
+  dcDate: String(record?.dcDate || '').trim(),
+  vehicleNumber: String(record?.vehicleNumber || '').trim(),
+  deliveredBy: String(record?.deliveredBy || '').trim(),
+  contactNumber: String(record?.contactNumber || '').trim(),
+  transporter: String(record?.transporter || '').trim(),
+  remarks: String(record?.remarks || '').trim(),
+  documents: (Array.isArray(record?.documents) ? record.documents : []).map((document) => ({
+    id: String(document?.id || ''),
+    name: String(document?.name || ''),
+    type: String(document?.type || '').toLowerCase(),
+    size: Number(document?.size) || 0,
+    kind: String(document?.kind || ''),
+    uploadedAt: String(document?.uploadedAt || '')
+  }))
+});
 const lineKey = (line) => String(line?.materialCode || line?.itemCode || line?.materialName || line?.itemName || '').trim().toLowerCase();
 const validateReceipt = (record) => {
   const id = ref(record?.receiptNumber); const po = ref(record?.poNumber); const invoice = ref(record?.invoiceNumber);
@@ -138,24 +159,18 @@ const validateReceipt = (record) => {
 };
 const getPurchaseOrder = async (client, poNumber) => {
   const db = await client.query('SELECT payload,status FROM purchase_orders WHERE po_number=$1 AND deleted_at IS NULL FOR UPDATE', [poNumber]);
-  if (db.rowCount) return { record: db.rows[0].payload, status: db.rows[0].status, database: true };
-  const legacy = await client.query("SELECT data FROM erp_state WHERE storage_key='supplierPOHistory' FOR SHARE");
-  const list = Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : [];
-  const po = list.find((item) => String(item?.reference || item?.payload?.poDetails?.poNumber || '') === poNumber);
-  return po ? { record: po, status: po.status || po.payload?.poDetails?.poStatus, database: false } : null;
+  return db.rowCount ? { record: db.rows[0].payload, status: db.rows[0].status, database: true } : null;
 };
 const receiptRows = async (client, poNumber, excludeId = '') => {
-  const [db, legacy] = await Promise.all([
-    client.query("SELECT receipt_number,payload FROM material_receipts WHERE po_number=$1 AND deleted_at IS NULL AND receipt_number<>$2", [poNumber, excludeId]),
-    client.query("SELECT data FROM erp_state WHERE storage_key='materialReceipts' FOR SHARE")
-  ]);
-  const normalizedIds = new Set(db.rows.map((row) => String(row.receipt_number)));
-  const old = Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data.filter((r) => String(r?.poNumber) === poNumber && String(r?.receiptNumber) !== excludeId && !normalizedIds.has(String(r?.receiptNumber))) : [];
-  return [...db.rows.map((r) => r.payload), ...old];
+  const db = await client.query(
+    "SELECT payload FROM material_receipts WHERE po_number=$1 AND deleted_at IS NULL AND receipt_number<>$2",
+    [poNumber, excludeId]
+  );
+  return db.rows.map((row) => row.payload);
 };
 const validateQuantities = async (client, poNumber, record, excludeId = '') => {
   const po = await getPurchaseOrder(client, poNumber);
-  if (!po) throw conflict(`Purchase Order ${poNumber} is not present in PostgreSQL or the preserved legacy snapshot.`);
+  if (!po) throw conflict(`Purchase Order ${poNumber} is not present in PostgreSQL.`);
   if (String(po.status || '').toLowerCase() === 'cancelled') throw conflict(`Purchase Order ${poNumber} is cancelled.`);
   const poItems = po.record?.payload?.items || po.record?.items || [];
   if (!Array.isArray(poItems) || !poItems.length) throw conflict(`Purchase Order ${poNumber} has no readable material lines.`);
@@ -207,24 +222,16 @@ router.get('/material-receipts/sequences/next', async (req, res) => {
   authorize(req, 'receipt.create');
   const replacement = String(req.query.replacement || '') === 'true';
   const key = replacement ? 'replacementReceipt' : 'materialReceipt';
-  const seqKey = replacement ? 'replacementReceiptSequence' : 'materialReceiptSequence';
   const prefix = replacement ? 'RR' : 'REC';
   const client = await getPool().connect();
   try {
     await client.query('BEGIN');
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`material-receipt-sequence:${key}`]);
-    const [sequence, rows, legacy, oldCounter] = await Promise.all([
+    const [sequence, rows] = await Promise.all([
       client.query('SELECT last_number FROM procurement_sequences WHERE sequence_key=$1 FOR UPDATE', [key]),
-      client.query("SELECT COALESCE(max((regexp_match(receipt_number,'([0-9]+)$'))[1]::bigint),0) AS n FROM material_receipts WHERE receipt_number LIKE $1", [`${prefix}-%`]),
-      client.query("SELECT data FROM erp_state WHERE storage_key='materialReceipts'"),
-      client.query('SELECT data FROM erp_state WHERE storage_key=$1', [seqKey])
+      client.query("SELECT COALESCE(max((regexp_match(receipt_number,'([0-9]+)$'))[1]::bigint),0) AS n FROM material_receipts WHERE receipt_number LIKE $1", [`${prefix}-%`])
     ]);
-    let max = Math.max(Number(sequence.rows[0]?.last_number || 0), Number(rows.rows[0]?.n || 0), Number(oldCounter.rows[0]?.data || 0));
-    for (const record of Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : []) {
-      if (replacement !== Boolean(record?.isReplacement)) continue;
-      const match = String(record?.receiptNumber || '').match(/(\d+)$/); if (match) max = Math.max(max, Number(match[1]));
-    }
-    const next = max + 1;
+    const next = Math.max(Number(sequence.rows[0]?.last_number || 0), Number(rows.rows[0]?.n || 0)) + 1;
     await client.query('INSERT INTO procurement_sequences(sequence_key,last_number,updated_at) VALUES($1,$2,now()) ON CONFLICT(sequence_key) DO UPDATE SET last_number=EXCLUDED.last_number,updated_at=now()', [key, next]);
     await client.query('COMMIT');
     res.json({ number: `${prefix}-${String(next).padStart(6, '0')}` });
@@ -310,6 +317,80 @@ router.put('/material-receipts/:id/quality-check', async (req, res) => {
     await client.query('COMMIT');
     res.status(current ? 200 : 201).json({ record: inspectionView(saved), receipt: view(receiptUpdated.rows[0]), duplicate: false });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+});
+router.post('/material-receipt-quality-checks/:qcNumber/report', async (req, res) => {
+  authorize(req, 'production.qc.manage');
+  const qcNumber = ref(req.params.qcNumber);
+  const expected = Number(req.body?.version);
+  const input = req.body?.reportDocument;
+  if (!qcNumber || !Number.isInteger(expected) || expected < 1) throw bad('A current PostgreSQL Quality Check version is required.');
+  if (!input || typeof input !== 'object' || Array.isArray(input) ||
+      !String(input.id || '').trim() || !String(input.name || '').trim() ||
+      !Number.isInteger(Number(input.version)) || Number(input.version) < 1 ||
+      !/^[a-f0-9]{64}$/i.test(String(input.checksum || ''))) {
+    throw bad('A stored report file reference, version, and SHA-256 checksum are required.');
+  }
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    const inspectionResult = await client.query(
+      'SELECT * FROM material_receipt_inspections WHERE qc_number=$1 FOR UPDATE', [qcNumber]
+    );
+    const current = inspectionResult.rows[0];
+    if (!current) throw Object.assign(new Error(`Quality Check ${qcNumber} was not found.`), { status: 404 });
+    const currentPayload = current.payload || {};
+    if (currentPayload.reportDocument?.id === input.id &&
+        Number(currentPayload.reportDocument?.version) === Number(input.version)) {
+      await client.query('COMMIT');
+      return res.json({ record: inspectionView(current), duplicate: true });
+    }
+    if (Number(current.version) !== expected) {
+      throw conflict('Quality Check changed in PostgreSQL. Reload before saving its report.', inspectionView(current));
+    }
+    const nextVersion = Number(currentPayload.reportDocument?.version || 0) + 1;
+    if (Number(input.version) !== nextVersion) throw conflict('Quality Check report version changed. Reload and retry.');
+    const storedFile = await client.query(
+      'SELECT file_name,mime_type,scope,metadata,checksum_sha256 FROM file_blobs WHERE id=$1',
+      [String(input.id)]
+    );
+    const file = storedFile.rows[0];
+    if (!file || file.scope !== 'quality-report' || file.mime_type !== 'application/pdf' ||
+        String(file.metadata?.qcNumber || '') !== qcNumber ||
+        Number(file.metadata?.reportVersion) !== nextVersion ||
+        String(file.checksum_sha256 || '').toLowerCase() !== String(input.checksum).toLowerCase()) {
+      throw conflict('The uploaded PDF does not match the Quality Check report reference.');
+    }
+
+    const previous = currentPayload.reportDocument;
+    const recordVersion = Number(current.version) + 1;
+    const reportDocument = { ...input, recordVersion };
+    const payload = {
+      ...currentPayload,
+      reportDocument,
+      reportHistory: previous
+        ? [...(Array.isArray(currentPayload.reportHistory) ? currentPayload.reportHistory : []), previous]
+        : (Array.isArray(currentPayload.reportHistory) ? currentPayload.reportHistory : []),
+      updatedAt: new Date().toISOString(),
+      version: recordVersion,
+      recordVersion
+    };
+    const updated = await client.query(
+      `UPDATE material_receipt_inspections
+       SET payload=$2::jsonb,version=version+1,updated_at=now(),updated_by=$3
+       WHERE qc_number=$1 AND version=$4 RETURNING *`,
+      [qcNumber, JSON.stringify(payload), req.user.email, expected]
+    );
+    if (!updated.rowCount) throw conflict('Quality Check changed while its report was being saved. Reload and retry.');
+    await inspectionAudit(
+      client, req, qcNumber, current.receipt_number, 'REPORT_GENERATED',
+      currentPayload, payload, `Incoming Material Inspection Report v${nextVersion}`
+    );
+    await client.query('COMMIT');
+    res.json({ record: inspectionView(updated.rows[0]), duplicate: false });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally { client.release(); }
 });
 router.post('/material-receipt-quality-checks/:qcNumber/post-stock', async (req, res) => {
   authorize(req, 'receipt.create');
@@ -397,77 +478,11 @@ router.post('/material-receipt-quality-checks/:qcNumber/post-stock', async (req,
     res.json({ record: inspectionView(qcUpdated.rows[0]), receipt: view(receiptUpdated.rows[0]), movements, inventoryItems: movements.map((movement) => movement.inventoryItem), stockTransactions: movements.map((movement) => movement.transaction), duplicate: false });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
 });
-router.get('/material-receipts/migration-preview', (req, res, next) => {
-  if (!admin(req)) return res.status(403).json({ error: 'Administrator access is required.' });
-  next();
-}, async (req, res) => {
-  const [legacy, current] = await Promise.all([
-    getPool().query("SELECT data FROM erp_state WHERE storage_key='materialReceipts'"),
-    getPool().query('SELECT receipt_number,payload FROM material_receipts')
-  ]);
-  const rows = Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : [];
-  const byId = new Map(current.rows.map((row) => [row.receipt_number, row.payload]));
-  const invoiceOwners = new Map(current.rows.map((row) => [String(row.payload?.invoiceNumber || '').trim().toLowerCase(), row.receipt_number]).filter(([invoice]) => invoice));
-  const result = { eligible: [], existing: [], conflicts: [], invalid: [] };
-  for (const record of rows) {
-    const id = ref(record?.receiptNumber);
-    try { validateReceipt(record); }
-    catch (error) { result.invalid.push({ record, reason: error.message }); continue; }
-    if (!Array.isArray(record.items) || !record.items.length) { result.invalid.push({ record, reason: 'At least one receipt item line is required.' }); continue; }
-    if (!byId.has(id)) {
-      const invoice = String(record.invoiceNumber).trim().toLowerCase();
-      const owner = invoiceOwners.get(invoice);
-      if (owner && owner !== id) result.conflicts.push({ record, reason: `Invoice ${record.invoiceNumber} is already assigned to receipt ${owner}.` });
-      else { result.eligible.push(record); invoiceOwners.set(invoice, id); }
-    } else if (canonical(comparable(byId.get(id))) === canonical(comparable(record))) result.existing.push(record);
-    else result.conflicts.push({ record, databaseRecord: byId.get(id), reason: 'The receipt number exists in PostgreSQL with different content.' });
-  }
-  res.json({ counts: Object.fromEntries(Object.entries(result).map(([key, rows]) => [key, rows.length])), ...result });
-});
 router.get('/material-receipts/:id', async (req, res) => {
   authorize(req, 'receipt.view');
   const result = await getPool().query('SELECT * FROM material_receipts WHERE receipt_number=$1 AND deleted_at IS NULL', [req.params.id]);
   if (!result.rowCount) return res.status(404).json({ error: 'Material Receipt not found.' });
   res.json({ record: view(result.rows[0]) });
-});
-router.post('/material-receipts/migration-preview/import-missing', async (req, res) => {
-  if (!admin(req)) return res.status(403).json({ error: 'Administrator access is required.' });
-  const ids = req.body?.records;
-  if (!Array.isArray(ids) || !ids.length || ids.length > 1000) throw bad('Select Material Receipts from the Admin migration preview.');
-  const client = await getPool().connect();
-  try {
-    await client.query('BEGIN');
-    const source = await client.query("SELECT data FROM erp_state WHERE storage_key='materialReceipts' FOR SHARE");
-    const legacy = Array.isArray(source.rows[0]?.data) ? source.rows[0].data : [];
-    const imported = []; const conflicts = []; const skipped = [];
-    for (const id of [...new Set(ids.map(String))]) {
-      const record = legacy.find((row) => String(row?.receiptNumber) === id);
-      if (!record) { skipped.push({ receiptNumber: id, reason: 'Receipt is no longer present in the preserved legacy snapshot.' }); continue; }
-      const existing = await client.query('SELECT payload FROM material_receipts WHERE receipt_number=$1 FOR UPDATE', [id]);
-      if (existing.rowCount) {
-        if (canonical(comparable(existing.rows[0].payload)) === canonical(comparable(record))) skipped.push({ receiptNumber: id, reason: 'Already exists identically in PostgreSQL.' });
-        else conflicts.push({ receiptNumber: id, reason: 'Existing PostgreSQL receipt differs; left unchanged.' });
-        continue;
-      }
-      const { po, invoice } = validateReceipt(record);
-      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`material-receipt-po:${po}`]);
-      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`material-receipt-invoice:${invoice.toLowerCase()}`]);
-      const invoiceExists = await client.query('SELECT receipt_number FROM material_receipts WHERE lower(invoice_number)=lower($1) AND deleted_at IS NULL', [invoice]);
-      if (invoiceExists.rowCount) { conflicts.push({ receiptNumber: id, reason: `Invoice ${invoice} is already on receipt ${invoiceExists.rows[0].receipt_number}.` }); continue; }
-      if ((Array.isArray(legacy) ? legacy : []).some((row) => String(row?.receiptNumber) !== id && String(row?.invoiceNumber || '').trim().toLowerCase() === invoice.toLowerCase())) { conflicts.push({ receiptNumber: id, reason: `Invoice ${invoice} is duplicated in preserved legacy receipt data.` }); continue; }
-      await validateQuantities(client, po, record, id);
-      const vendor = String(record.vendor || '-');
-      const token = `legacy-receipt:${createHash('sha256').update(id).digest('hex')}`;
-      const inserted = await client.query('INSERT INTO material_receipts(receipt_number,po_number,invoice_number,vendor_name,status,payload,create_token,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$8) RETURNING *', [id, po, invoice, vendor, String(record.status || 'Received'), JSON.stringify({ ...record, version: 1 }), token, req.user.email]);
-      await persistReceiptItems(client, id, record.items);
-      await audit(client, req, id, 'LEGACY_IMPORT', null, inserted.rows[0].payload, 'Explicit Admin import from migration preview');
-      imported.push(view(inserted.rows[0]));
-    }
-    for (const receipt of imported) {
-      await reconcilePurchaseOrderProgress(client, req, receipt.poNumber, `Legacy Material Receipt ${receipt.receiptNumber} imported`);
-    }
-    await client.query('COMMIT'); res.json({ imported, conflicts, skipped });
-  } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
 });
 router.post('/material-receipts', async (req, res) => {
   authorize(req, 'receipt.create');
@@ -487,8 +502,6 @@ router.post('/material-receipts', async (req, res) => {
     }
     const duplicate = await client.query('SELECT receipt_number FROM material_receipts WHERE lower(invoice_number)=lower($1) AND deleted_at IS NULL', [invoice]);
     if (duplicate.rowCount) throw conflict(`Invoice ${invoice} already exists on Material Receipt ${duplicate.rows[0].receipt_number}.`);
-    const legacy = await client.query("SELECT data FROM erp_state WHERE storage_key='materialReceipts' FOR SHARE");
-    if ((Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : []).some((r) => String(r?.invoiceNumber || '').trim().toLowerCase() === invoice.toLowerCase())) throw conflict(`Invoice ${invoice} already exists in preserved legacy receipt history.`);
     await validateQuantities(client, po, record);
     const vendor = String(record.vendor || '-');
     const inserted = await client.query('INSERT INTO material_receipts(receipt_number,po_number,invoice_number,vendor_name,status,payload,create_token,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$8) RETURNING *', [id, po, invoice, vendor, String(record.status || 'Received'), JSON.stringify({ ...record, version: 1 }), token, req.user.email]);
@@ -511,6 +524,123 @@ router.post('/material-receipts', async (req, res) => {
     await client.query('COMMIT'); res.status(201).json({ record: view(inserted.rows[0]) });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
 });
+router.post('/vendor-delivery-records', async (req, res) => {
+  authorize(req, 'receipt.create');
+  const input = req.body?.data;
+  const poNumber = ref(input?.poNumber);
+  const invoiceNumber = ref(input?.invoiceNumber);
+  const invoiceDate = String(input?.invoiceDate || '').trim();
+  const contactNumber = String(input?.contactNumber || '').trim();
+  if (input?.documents != null && !Array.isArray(input.documents)) throw bad('Vendor Delivery Record documents must be a list of uploaded files.');
+  const documents = Array.isArray(input?.documents) ? input.documents : [];
+  const createToken = String(req.body?.createToken || '').trim();
+  if (!poNumber || !invoiceNumber || !invoiceDate) throw bad('Purchase Order, supplier invoice number and invoice date are required.');
+  if (!/^\d{10}$/.test(contactNumber)) throw bad('Contact number must contain exactly 10 digits.');
+  if (!createToken || createToken.length > 200) throw bad('A Vendor Delivery Record idempotency token is required.');
+  if (documents.some((document) =>
+    !document?.id || !document?.name || !/^(application\/pdf|image\/)/i.test(String(document.type || ''))
+  )) throw bad('Vendor Delivery Record attachments must be uploaded PDF or image files.');
+  const inputBytes = Buffer.byteLength(JSON.stringify(input));
+  if (inputBytes > 8 * 1024 * 1024) throw Object.assign(new Error('Vendor Delivery Record exceeds the 8 MB limit.'), { status: 413 });
+
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    const found = await client.query(
+      'SELECT * FROM purchase_orders WHERE po_number=$1 AND deleted_at IS NULL FOR UPDATE',
+      [poNumber]
+    );
+    const po = found.rows[0];
+    if (!po) throw conflict(`Purchase Order ${poNumber} is not present in PostgreSQL.`);
+    const currentPayload = po.payload || {};
+    const existing = Array.isArray(currentPayload.vendorDeliveryRecords) ? currentPayload.vendorDeliveryRecords : [];
+    const duplicate = existing.find((record) => record.createToken === createToken);
+    if (duplicate) {
+      if (vendorDeliverySignature(duplicate) !== vendorDeliverySignature(input)) {
+        throw conflict('This idempotency token was already used for different Vendor Delivery Record details.');
+      }
+      await client.query('COMMIT');
+      return res.json({ record: duplicate, duplicate: true });
+    }
+    const sameInvoice = existing.find((record) =>
+      String(record.invoiceNumber || '').trim().toLowerCase() === invoiceNumber.toLowerCase()
+    );
+    if (sameInvoice) {
+      if (vendorDeliverySignature(sameInvoice) !== vendorDeliverySignature(input)) {
+        throw conflict(`Invoice ${invoiceNumber} already belongs to Vendor Delivery Record ${sameInvoice.recordNumber}.`);
+      }
+      await client.query('COMMIT');
+      return res.json({ record: sameInvoice, duplicate: true });
+    }
+    const progress = (await measurePurchaseOrder(client, po)).progress;
+    if (!(Number(progress.ordered) > 0) || Number(progress.pending) !== 0) {
+      throw conflict(`Vendor Delivery Record can only be saved for a fully received Purchase Order. Pending quantity: ${Number(progress.pending) || 0}.`, { progress });
+    }
+
+    const linkedReceiptResult = await client.query(
+      `SELECT receipt_number,payload,created_at FROM material_receipts
+       WHERE po_number=$1 AND lower(invoice_number)=lower($2) AND deleted_at IS NULL
+       ORDER BY created_at DESC LIMIT 1`,
+      [poNumber, invoiceNumber]
+    );
+    const linkedReceipt = linkedReceiptResult.rows[0] || null;
+    const linkedReceiptItems = Array.isArray(linkedReceipt?.payload?.items) ? linkedReceipt.payload.items : [];
+    const linkedReceiptDate = linkedReceipt?.payload?.receiptDate ||
+      linkedReceipt?.created_at?.toISOString?.().slice(0, 10) ||
+      String(linkedReceipt?.created_at || '').slice(0, 10);
+
+    const documentIds = [...new Set(documents.map((document) => String(document.id)))];
+    if (documentIds.length) {
+      const stored = await client.query(
+        "SELECT id,scope,file_name,mime_type FROM file_blobs WHERE id=ANY($1::text[]) AND scope='workflow'",
+        [documentIds]
+      );
+      if (stored.rowCount !== documentIds.length) throw conflict('Upload each PDF or image before saving the Vendor Delivery Record.');
+      const byId = new Map(stored.rows.map((file) => [String(file.id), file]));
+      if (documents.some((document) => {
+        const file = byId.get(String(document.id));
+        return !file || file.file_name !== String(document.name) ||
+          String(file.mime_type).toLowerCase() !== String(document.type).toLowerCase();
+      })) throw conflict('Vendor Delivery Record file details do not match the stored PDF or image.');
+    }
+
+    const record = {
+      recordNumber: `VDR-${randomUUID()}`,
+      recordType: 'Vendor Delivery Record',
+      poNumber,
+      receiptNumber: linkedReceipt?.receipt_number || '',
+      receiptDate: linkedReceiptDate,
+      invoiceNumber,
+      invoiceDate,
+      dcNumber: String(input.dcNumber || '').trim(),
+      dcDate: String(input.dcDate || '').trim(),
+      vehicleNumber: String(input.vehicleNumber || '').trim(),
+      deliveredBy: String(input.deliveredBy || '').trim(),
+      contactNumber,
+      transporter: String(input.transporter || '').trim(),
+      remarks: String(input.remarks || '').trim(),
+      quantityReceived: linkedReceiptItems.reduce((sum, item) => sum + (Number(item.receivedQty) || 0), 0),
+      qualityCheckStatus: linkedReceipt ? linkedReceipt.payload?.qcStatus || 'Pending Quality Check' : '',
+      documents,
+      createToken,
+      createdAt: new Date().toISOString(),
+      createdBy: req.user?.name || req.user?.email || 'ERP user'
+    };
+    const nextPayload = { ...currentPayload, vendorDeliveryRecords: [...existing, record] };
+    const updated = await client.query(
+      'UPDATE purchase_orders SET payload=$2::jsonb,version=version+1,updated_at=now(),updated_by=$3 WHERE po_number=$1 RETURNING version',
+      [poNumber, JSON.stringify(nextPayload), req.user?.email || 'system']
+    );
+    await client.query(
+      `INSERT INTO purchase_order_audit(po_number,actor_id,actor_email,actor_role,action,reason,before_values,after_values)
+       VALUES($1,$2,$3,$4,'VENDOR_DELIVERY_RECORD_CREATED','Documents-only vendor delivery record',$5::jsonb,$6::jsonb)`,
+      [poNumber, req.user?.id || null, req.user?.email || '', req.user?.role || req.user?.roleKey || '',
+        JSON.stringify({ recordCount: existing.length }), JSON.stringify({ record, version: Number(updated.rows[0].version) })]
+    );
+    await client.query('COMMIT');
+    res.status(201).json({ record, version: Number(updated.rows[0].version) });
+  } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+});
 router.put('/material-receipts/:id', async (req, res) => {
   authorize(req, 'receipt.create');
   const expected = Number(req.body?.version); const patch = req.body?.data;
@@ -528,11 +658,7 @@ router.put('/material-receipts/:id', async (req, res) => {
     if (po !== old.po_number) throw bad('A receipt cannot be moved to another Purchase Order.');
     const duplicate = await client.query('SELECT 1 FROM material_receipts WHERE lower(invoice_number)=lower($1) AND receipt_number<>$2 AND deleted_at IS NULL', [invoice, req.params.id]);
     if (duplicate.rowCount) throw conflict(`Invoice ${invoice} is already on another receipt.`);
-    const [legacy, linkedInvoice] = await Promise.all([
-      client.query("SELECT data FROM erp_state WHERE storage_key='materialReceipts' FOR SHARE"),
-      client.query('SELECT 1 FROM supplier_invoices WHERE receipt_number=$1 AND deleted_at IS NULL', [req.params.id])
-    ]);
-    if ((Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : []).some((r) => String(r?.receiptNumber) !== req.params.id && String(r?.invoiceNumber || '').trim().toLowerCase() === invoice.toLowerCase())) throw conflict(`Invoice ${invoice} exists in preserved legacy receipt history.`);
+    const linkedInvoice = await client.query('SELECT 1 FROM supplier_invoices WHERE receipt_number=$1 AND deleted_at IS NULL', [req.params.id]);
     if (linkedInvoice.rowCount && invoice !== old.invoice_number) throw conflict('A Supplier Invoice is linked; the vendor invoice number cannot be changed.');
     await validateQuantities(client, po, merged, req.params.id);
     const updated = await client.query('UPDATE material_receipts SET invoice_number=$2,status=$3,payload=$4::jsonb,version=version+1,updated_at=now(),updated_by=$5 WHERE receipt_number=$1 RETURNING *', [req.params.id, invoice, String(merged.status || old.status), JSON.stringify(merged), req.user.email]);
@@ -554,17 +680,16 @@ router.delete('/material-receipts/:id', async (req, res) => {
     if (!old || old.deleted_at) throw Object.assign(new Error('Material Receipt not found.'), { status: 404 });
     if (Number(old.version) !== expected) throw conflict('Material Receipt changed in PostgreSQL. Reload before deleting.', view(old));
     if (old.payload.postedToInventory || old.payload.inventoryPosted) throw conflict('Receipt has already been posted to inventory and cannot be deleted.');
-    const [invoice, debitNotes] = await Promise.all([
+    const [invoice, debitNote] = await Promise.all([
       client.query('SELECT invoice_number FROM supplier_invoices WHERE receipt_number=$1 AND deleted_at IS NULL LIMIT 1', [req.params.id]),
-      client.query("SELECT data FROM erp_state WHERE storage_key='debitNotes' FOR SHARE")
+      client.query("SELECT 1 FROM debit_notes WHERE deleted_at IS NULL AND status NOT IN ('Cancelled','Voided') AND payload->'sourceStamp'->>'receiptNumber'=$1 LIMIT 1", [req.params.id])
     ]);
     if (invoice.rowCount || old.payload.supplierInvoiceNumber) throw conflict('A Supplier Invoice is linked to this receipt; void it with Purchase first.');
-    const notes = Array.isArray(debitNotes.rows[0]?.data) ? debitNotes.rows[0].data : [];
-    if (notes.some((row) => String(row?.receiptNumber) === req.params.id && !['Cancelled', 'Voided'].includes(row.status))) throw conflict('An active Debit Note depends on this receipt.');
+    if (debitNote.rowCount) throw conflict('An active Debit Note depends on this receipt.');
     if (old.payload.postedToInventory || old.payload.inventoryPosted) throw conflict('Receipt is already posted to inventory.');
     const linkedQC = await readLinkedRecord(client, 'qualityChecks', 'qcNumber', req.params.id, "data->>'receiptNumber'");
     if (linkedQC?.data?.postedToInventory) throw conflict(`Quality Check ${linkedQC.data.qcNumber} is posted to inventory; the receipt cannot be deleted.`);
-    if (linkedQC && !linkedQC.legacy) {
+    if (linkedQC) {
       const before = linkedQC.data;
       const updatedQC = {
         ...before,
@@ -576,7 +701,7 @@ router.delete('/material-receipts/:id', async (req, res) => {
     }
     if (old.payload.isReplacement && old.payload.rejectionNumber) {
       const linkedReport = await readLinkedRecord(client, 'rejectionReports', 'rejectionNumber', old.payload.rejectionNumber);
-      if (linkedReport && !linkedReport.legacy) {
+      if (linkedReport) {
         const before = linkedReport.data;
         const report = { ...before };
         const own = new Map((old.payload.items || []).map((line) => [lineKey(line), Number(line.receivedQty || 0)]));

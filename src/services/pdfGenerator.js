@@ -1,5 +1,5 @@
-import jsPDF from "jspdf";
-import autoTable from "jspdf-autotable";
+import { jsPDF } from "jspdf";
+import autoTableImport from "jspdf-autotable";
 import html2canvas from "html2canvas";
 import { normalizeRouteCard, formatDateDMY, formatDateTimeDMY } from "../utils/routeCard.js";
 import { machineDisplay } from "../utils/storeService.js";
@@ -8,8 +8,11 @@ import { CLAIM_DRAWBACK_LINE, usdAmountInWords } from "../utils/exportInvoiceSer
 import { getPOByRef, getPOProgress, getSalesOrderByRef, getQualityCheckForIndent } from "../utils/workflowService.js";
 import { getReportCompanyProfile } from '../utils/reportData.js';
 import { getCompanyLegalName, getCompanyLogoDataUri, NEUTRAL_LOGO_DATA_URI as logoUrl } from '../utils/companyBranding.js';
+import { getCurrentUser } from '../utils/auth.js';
 import { OFFICIAL_COMPANY_PROFILE } from '../constants/companyProfile.js';
 import { ERP_REPORT_FOOTER } from '../constants/reportFooter.js';
+
+const autoTable = typeof autoTableImport === 'function' ? autoTableImport : autoTableImport.default;
 
 const getStandardDocumentCompany = () => {
   const profile = getReportCompanyProfile();
@@ -1194,7 +1197,6 @@ export const generatePurchaseIndentPDF = async (indent, options = {}) => {
     const company = getStandardDocumentCompany();
     const cname = company.companyName || getCompanyLegalName();
     const so = indent.soNumber ? getSalesOrderByRef(indent.soNumber) : null;
-    const po = indent.poNumber ? getPOByRef(indent.poNumber) : null;
     const qc = getQualityCheckForIndent(indent.indentNumber);
     const customer = so?.payload?.customerDetails || {};
     const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
@@ -1210,9 +1212,8 @@ export const generatePurchaseIndentPDF = async (indent, options = {}) => {
       ['Requirement / PR Reference', indent.requirementNumber], ['Sales Order Number', indent.soNumber],
       ['Customer', indent.customer || customer.companyName || customer.customerName],
       ['Production Job', indent.productionJob], ['Required Date', indent.requiredDate],
-      ['Delivery Date', indent.deliveryDate], ['Created By', [indent.createdBy, indent.createdByDept].filter(Boolean).join(' · ')],
-      ['Submitted At', indent.submittedAt], ['Linked Purchase Order', indent.poNumber],
-      ['PO Date', po?.date || po?.createdAt], ['PO Supplier', po?.payload?.vendorDetails?.companyName],
+      ['Created By', [indent.createdBy, indent.createdByDept].filter(Boolean).join(' · ')],
+      ['Submitted At', indent.submittedAt],
       ['Approval Status', indent.adminApprovedAt ? 'Approved' : (indent.status || 'Pending')],
       ['Approved By', indent.adminApprovedBy], ['Approved At', indent.adminApprovedAt],
       ['Approval Remarks', indent.adminApprovedRemarks], ['QC Status', qc?.status || indent.qcStatus],
@@ -1292,9 +1293,6 @@ export const generatePurchaseIndentPDF = async (indent, options = {}) => {
 
     const textBlocks = [
       ['Reason / Remarks', indent.reason], ['Store Remarks', indent.storeRemarks], ['Purchase Remarks', indent.purchaseRemarks],
-      ['Source Workflow', indent.requirementNumber
-        ? `Production Requirement ${indent.requirementNumber} | Store Review | Purchase Indent ${indent.indentNumber}${indent.poNumber ? ` | Purchase Order ${indent.poNumber}` : ''}`
-        : (indent.soNumber ? `Sales Order ${indent.soNumber} | Material Availability Check | Purchase Indent ${indent.indentNumber}${indent.poNumber ? ` | Purchase Order ${indent.poNumber}` : ''}` : indent.sourceType)],
       ['QC Reference', indent.qcNumber || indent.qcStatus],
       ['QC Information', indent.qcRemarks]
     ].filter(([, value]) => value);
@@ -1665,6 +1663,197 @@ export const generateMaterialReceiptPDF = async (receipt, options = {}) => {
     console.error('Error generating Material Receipt PDF:', error);
     if (typeof alert === 'function') alert('Error generating Material Receipt PDF. Check console for details.');
   }
+};
+
+export const generateQualityCheckReportPDF = async (qc, receipt = {}, options = {}) => {
+  if (!qc?.qcNumber) throw new Error('A saved Quality Check number is required to generate this report.');
+  const num = (value) => Number(value) || 0;
+  const company = getReportCompanyProfile();
+  const companyName = company.companyName || getCompanyLegalName();
+  const address = company.address || '';
+  const phone = company.phone || '';
+  const email = company.email || '';
+  const gstin = company.gstin || '';
+  const user = getCurrentUser();
+  const generatedBy = options.generatedBy || user.name || user.username || user.email || 'ERP user';
+  const generatedAt = options.generatedAt || new Date().toLocaleString('en-IN');
+  const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const W = pdf.internal.pageSize.getWidth();
+  const H = pdf.internal.pageSize.getHeight();
+  const M = 12;
+  const logo = await loadImage(getCompanyLogoDataUri() || logoUrl);
+  const drawHeader = () => {
+    if (logo?.dataUrl) pdf.addImage(logo.dataUrl, 'PNG', M, 7, 24, 14);
+    pdf.setTextColor(30, 58, 95);
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(12);
+    pdf.text(companyName, W / 2, 12, { align: 'center' });
+    const companyInfo = [address, [phone, email, gstin].filter(Boolean).join(' | ')].filter(Boolean).join('\n');
+    if (companyInfo) {
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(6.5);
+      pdf.text(pdf.splitTextToSize(companyInfo, W - 82), W / 2, 16, { align: 'center' });
+    }
+    pdf.setDrawColor(148, 163, 184);
+    pdf.line(M, 28, W - M, 28);
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(10);
+    pdf.setTextColor(15, 23, 42);
+    pdf.text('Incoming Material Inspection Report', W / 2, 34, { align: 'center' });
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(7.5);
+    pdf.text(`QC No: ${qc.qcNumber}    Inspection Date: ${qc.inspectionDate || '—'}`, W / 2, 39, { align: 'center' });
+  };
+  const ensureSpace = (height) => {
+    if (y + height > H - 19) {
+      pdf.addPage();
+      drawHeader();
+      y = 45;
+    }
+  };
+  const normalizedReceipt = receipt || {};
+  const items = Array.isArray(qc.items) ? qc.items : [];
+  const totalReceived = items.reduce((sum, item) => sum + num(item.receivedQty), 0);
+  const totalAccepted = items.reduce((sum, item) => sum + num(item.acceptedQty), 0);
+  const totalRejected = items.reduce((sum, item) => sum + num(item.rejectedQty), 0);
+  const overallResult = qc.status === 'Rejected' || totalAccepted === 0
+    ? 'Rejected'
+    : qc.status === 'Partially Approved' || totalRejected > 0
+      ? 'Partially Approved'
+      : 'Approved';
+  let y = 45;
+  drawHeader();
+  const metaRows = [
+    ['PO', qc.poNumber || normalizedReceipt.poNumber || '—', 'Receipt', qc.receiptNumber || normalizedReceipt.receiptNumber || '—'],
+    ['Sales Order', qc.soNumber || normalizedReceipt.soNumber || '—', 'Vendor', qc.vendor || normalizedReceipt.vendor || '—'],
+    ['Invoice No.', qc.invoiceNumber || normalizedReceipt.invoiceNumber || '—', 'Invoice Date', qc.invoiceDate || normalizedReceipt.invoiceDate || '—'],
+    ['Delivery Challan No.', qc.dcNumber || normalizedReceipt.dcNumber || '—', 'Delivered By', qc.deliveredBy || normalizedReceipt.deliveredBy || '—'],
+    ['Contact', qc.contactNumber || normalizedReceipt.contactNumber || '—', 'Inspector', qc.inspector || '—']
+  ];
+  autoTable(pdf, {
+    startY: y,
+    body: metaRows,
+    theme: 'grid',
+    margin: { left: M, right: M, top: 43, bottom: 20 },
+    styles: { font: 'helvetica', fontSize: 7, cellPadding: 1.8, lineColor: [203, 213, 225], lineWidth: 0.2, overflow: 'linebreak' },
+    columnStyles: { 0: { cellWidth: 31, fontStyle: 'bold' }, 1: { cellWidth: 63 }, 2: { cellWidth: 31, fontStyle: 'bold' }, 3: { cellWidth: 61 } },
+    didDrawPage: drawHeader
+  });
+  y = (pdf.lastAutoTable?.finalY || y) + 4;
+  autoTable(pdf, {
+    startY: y,
+    head: [['SL', 'Material', 'Code', 'Batch / Lot', 'Unit', 'Received', 'Accepted', 'Rejected', 'Quality Parameters', 'Result', 'Rejection Reason']],
+    body: items.map((item, index) => [
+      String(index + 1),
+      item.materialName || '—',
+      item.materialCode || '—',
+      [item.batchNumber, item.lotNumber].filter(Boolean).join(' / ') || '—',
+      item.unit || '—',
+      String(num(item.receivedQty)),
+      String(num(item.acceptedQty)),
+      String(num(item.rejectedQty)),
+      item.parameters || '—',
+      item.result || (num(item.rejectedQty) >= num(item.receivedQty) ? 'Rejected' : num(item.rejectedQty) > 0 ? 'Partially Accepted' : 'Accepted'),
+      item.rejectionReason || '—'
+    ]),
+    theme: 'grid',
+    margin: { left: M, right: M, top: 43, bottom: 20 },
+    styles: { font: 'helvetica', fontSize: 5.6, cellPadding: 1.4, lineColor: [203, 213, 225], lineWidth: 0.15, overflow: 'linebreak', valign: 'top' },
+    headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255], fontStyle: 'bold', halign: 'center' },
+    columnStyles: {
+      0: { cellWidth: 7 }, 1: { cellWidth: 25 }, 2: { cellWidth: 17 }, 3: { cellWidth: 18 },
+      4: { cellWidth: 10 }, 5: { cellWidth: 12 }, 6: { cellWidth: 12 }, 7: { cellWidth: 12 },
+      8: { cellWidth: 27 }, 9: { cellWidth: 16 }, 10: { cellWidth: 30 }
+    },
+    rowPageBreak: 'avoid',
+    didDrawPage: drawHeader
+  });
+  y = (pdf.lastAutoTable?.finalY || y) + 5;
+  ensureSpace(21);
+  pdf.setFont('helvetica', 'bold');
+  pdf.setFontSize(8);
+  pdf.setTextColor(15, 23, 42);
+  pdf.text(`Totals — Received: ${totalReceived}   Accepted: ${totalAccepted}   Rejected: ${totalRejected}`, M, y);
+  y += 6;
+  pdf.text(`Overall Result: ${overallResult}`, M, y);
+  pdf.setFont('helvetica', 'normal');
+  pdf.text(`Inventory posted: ${(qc.postedToInventory || qc.inventoryPosted || normalizedReceipt.postedToInventory) ? 'Yes' : 'No'}`, W - M, y, { align: 'right' });
+  y += 6;
+  if (qc.remarks) {
+    ensureSpace(12);
+    pdf.setFont('helvetica', 'bold');
+    pdf.text('Remarks:', M, y);
+    pdf.setFont('helvetica', 'normal');
+    const remarks = pdf.splitTextToSize(String(qc.remarks), W - 2 * M - 18);
+    ensureSpace(Math.max(12, remarks.length * 3.5 + 6));
+    pdf.text(remarks, M + 18, y);
+    y += Math.max(5, remarks.length * 3.5) + 3;
+  }
+  ensureSpace(23);
+  const signatureTop = y + 4;
+  const signatureWidth = (W - 2 * M) / 3;
+  ['Inspected by', 'Approved by', 'Store Incharge'].forEach((label, index) => {
+    const x = M + index * signatureWidth;
+    pdf.setDrawColor(100, 116, 139);
+    pdf.line(x + 2, signatureTop + 10, x + signatureWidth - 5, signatureTop + 10);
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(7);
+    pdf.text(label, x + signatureWidth / 2, signatureTop + 14, { align: 'center' });
+    const value = index === 0 ? qc.inspector : index === 1 ? qc.approvedBy || qc.approvedByName : '';
+    if (value) {
+      pdf.setFont('helvetica', 'normal');
+      pdf.text(String(value), x + signatureWidth / 2, signatureTop + 7, { align: 'center' });
+    }
+  });
+  y = signatureTop + 19;
+
+  const images = Array.isArray(options.images) ? options.images.filter((image) => image?.dataUrl) : [];
+  if (images.length) {
+    if (y + 22 > H - 19) {
+      pdf.addPage();
+      drawHeader();
+      y = 45;
+    }
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(10);
+    pdf.text('Annexure – Inspection Images', M, y);
+    y += 6;
+    for (const image of images) {
+      const properties = pdf.getImageProperties(image.dataUrl);
+      const maxWidth = W - 2 * M;
+      const maxHeight = 100;
+      const scale = Math.min(maxWidth / properties.width, maxHeight / properties.height);
+      const width = properties.width * scale;
+      const height = properties.height * scale;
+      const caption = String(image.caption || image.name || 'Inspection image');
+      const captionLines = pdf.splitTextToSize(caption, maxWidth);
+      const requiredHeight = height + captionLines.length * 4 + 8;
+      if (y + requiredHeight > H - 19) {
+        pdf.addPage();
+        drawHeader();
+        y = 45;
+      }
+      pdf.addImage(image.dataUrl, properties.fileType || 'PNG', M + (maxWidth - width) / 2, y, width, height);
+      y += height + 4;
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(8);
+      pdf.text(captionLines, M, y);
+      y += captionLines.length * 4 + 4;
+    }
+  }
+
+  const pageCount = pdf.internal.getNumberOfPages();
+  for (let page = 1; page <= pageCount; page += 1) {
+    pdf.setPage(page);
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(7);
+    pdf.setTextColor(71, 85, 105);
+    pdf.text(`Generated by ${generatedBy} · ${generatedAt}`, M, H - 8);
+    pdf.text(`Page ${page} of ${pageCount}`, W - M, H - 8, { align: 'right' });
+  }
+  addVyavasthaFooter(pdf);
+  if (options.download) pdf.save(`Incoming-Material-QC-${qc.qcNumber}.pdf`);
+  return pdf.output('blob');
 };
 
 /* ============================================================================
@@ -2103,7 +2292,9 @@ export const generateExportInvoicePDF = async (inv, options = {}) => {
     const buyer = inv?.buyer || {};
     const items = Array.isArray(inv?.items) ? inv.items : [];
     const cname = company.companyName || getCompanyLegalName();
-    const words = inv?.amountInWords || usdAmountInWords(inv?.totals?.amountUSD || 0);
+    const currency = String(inv?.currency || inv?.totals?.currency || 'USD').toUpperCase();
+    const totalAmount = inv?.totals?.grandTotal ?? inv?.totals?.amountUSD ?? 0;
+    const words = inv?.amountInWords || usdAmountInWords(totalAmount);
 
     const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
     const W = pdf.internal.pageSize.getWidth();
@@ -2368,8 +2559,8 @@ export const generateExportInvoicePDF = async (inv, options = {}) => {
       ['No. & Kind', 'of Packages'],
       ['Description of Goods'],
       ['Total', 'Quantity'],
-      ['RATE', 'USD'],
-      ['AMOUNT', 'USD']
+      ['RATE', currency],
+      ['AMOUNT', currency]
     ];
     setF('bold', 6.8);
     headerCells.forEach((lines, ci) => {
@@ -2452,7 +2643,7 @@ export const generateExportInvoicePDF = async (inv, options = {}) => {
       setF('normal', 6.8, [0, 0, 0], 'times');
       pdf.text('(in Words / currency)', FL + 1.4, y3 + 8.3);
       setF('bold', 8.6, [0, 0, 0], 'times');
-      const wordsFit = fitLine(pdf, `USD ${words}`, DESC_R - 43.8 - 2, 8.6, 6.2);
+      const wordsFit = fitLine(pdf, `${currency} ${words}`, DESC_R - 43.8 - 2, 8.6, 6.2);
       pdf.setFontSize(wordsFit.size);
       pdf.text(wordsFit.text, 43.8, y3 + 4.2);
       setF('bold', 8.6, [0, 0, 0], 'times');
@@ -2463,6 +2654,10 @@ export const generateExportInvoicePDF = async (inv, options = {}) => {
       setF('bold', 7.7, [0, 0, 0], 'times');
       pdf.text(`Bank Name : ${bank.bankName || '-'}. Branch : ${bank.branch || '-'}.`, FL + 1.4, y3 + 21.8);
       pdf.text(`A/c No  : ${bank.accountNumber || '-'}. SWIFT Code : ${bank.swiftCode || '-'}`, FL + 1.4, y3 + 25.5);
+      if (inv?.exchangeRate && inv?.conversionDate) {
+        setF('normal', 6.8, [0, 0, 0], 'times');
+        pdf.text(`Exchange rate: 1 ${currency} = ${inv.exchangeRate} INR. Conversion date: ${inv.conversionDate}`, FL + 1.4, y3 + 28.7);
+      }
 
       /* declaration */
       setF('bold', 6.8, [0, 0, 0], 'times');
@@ -2474,9 +2669,9 @@ export const generateExportInvoicePDF = async (inv, options = {}) => {
 
       /* total value + signature */
       setF('normal', 7.6);
-      pdf.text('Total Amount (USD)', AMT_X - 0.5, y3 + 4.3, { align: 'right' });
+      pdf.text(`Total Amount (${currency})`, AMT_X - 0.5, y3 + 4.3, { align: 'right' });
       setF('bold', 8.6, [0, 0, 0], 'times');
-      pdf.text(poMoney(inv?.totals?.amountUSD), FR - 4.3, y3 + 4.2, { align: 'right' });
+      pdf.text(poMoney(totalAmount), FR - 4.3, y3 + 4.2, { align: 'right' });
       setF('bold', 9.1);
       const nameW = pdf.getTextWidth(cname);
       pdf.text(cname, FR - 1.5, FB - 11.5, { align: 'right' });

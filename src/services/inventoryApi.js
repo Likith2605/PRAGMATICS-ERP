@@ -40,6 +40,15 @@ export const normalizeStockLedgerRecord = (row, itemNames = new Map()) => {
 };
 
 export const listInventoryItems = async (search = '') => (await request(`/inventory/items${search ? `?search=${encodeURIComponent(search)}` : ''}`)).records || [];
+export const listInventoryAvailability = async (codes = []) => {
+  const query = new URLSearchParams();
+  (Array.isArray(codes) ? codes : []).forEach((code) => {
+    if (String(code || '').trim()) query.append('codes', String(code).trim());
+  });
+  const search = query.toString();
+  return (await request(`/inventory/availability${search ? `?${search}` : ''}`)).records || [];
+};
+export const listInventoryItemLookup = async (search = '') => (await request(`/inventory/item-lookup${search ? `?search=${encodeURIComponent(search)}` : ''}`)).records || [];
 export const getInventoryItem = async (itemCode) => (await request(`/inventory/items/${encodeURIComponent(itemCode)}`)).record;
 export const saveInventoryItem = async (data, version) => (await request('/inventory/items', json('POST', { data, version }))).record;
 export const deleteInventoryItem = async (itemCode, version, reason) => (await request(`/inventory/items/${encodeURIComponent(itemCode)}`, json('DELETE', { version, reason }))).record;

@@ -487,11 +487,15 @@ router.delete('/:poNumber', requireAdmin, async (req, res, next) => {
       const current = await client.query('SELECT * FROM customer_purchase_orders WHERE lower(po_number)=lower($1) AND deleted_at IS NULL FOR UPDATE', [poNumber]);
       if (!current.rowCount) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Customer PO not found.' }); }
       if (Number(current.rows[0].version) !== version) { await client.query('ROLLBACK'); return res.status(409).json({ error: 'Customer PO changed on the server. Reload before deleting.' }); }
-      const [linkedState, linkedRecords] = await Promise.all([
-        client.query("SELECT storage_key,data FROM erp_state WHERE storage_key=ANY($1::text[])", [['salesOrderHistory', 'deliveryChallanHistory', 'customerInvoiceHistory', 'productionJobCards']]),
+      const referencePattern = `%${poNumber}%`;
+      const [salesOrders, deliveries, invoices, jobCards, linkedRecords] = await Promise.all([
+        client.query('SELECT 1 FROM sales_orders WHERE lower(customer_po_number)=lower($1) AND deleted_at IS NULL LIMIT 1', [poNumber]),
+        client.query('SELECT 1 FROM delivery_challans WHERE payload::text LIKE $1 AND deleted_at IS NULL LIMIT 1', [referencePattern]),
+        client.query('SELECT 1 FROM customer_invoices WHERE payload::text LIKE $1 AND deleted_at IS NULL LIMIT 1', [referencePattern]),
+        client.query('SELECT 1 FROM job_cards WHERE lower(customer_po_number)=lower($1) AND deleted_at IS NULL LIMIT 1', [poNumber]),
         client.query('SELECT data FROM module_records')
       ]);
-      const isReferenced = linkedState.rows.some((row) => containsExactReference(row.data, poNumber)) || linkedRecords.rows.some((row) => containsExactReference(row.data, poNumber));
+      const isReferenced = salesOrders.rowCount || deliveries.rowCount || invoices.rowCount || jobCards.rowCount || linkedRecords.rows.some((row) => containsExactReference(row.data, poNumber));
       if (isReferenced) { await client.query('ROLLBACK'); return res.status(409).json({ error: 'Customer PO is referenced by another ERP record and cannot be moved to the Recycle Bin.' }); }
       const reason = String(req.body?.reason || '').trim();
       await client.query('UPDATE customer_purchase_orders SET deleted_at=now(),deleted_by=$2,delete_reason=$3,version=version+1,updated_at=now() WHERE id=$1', [current.rows[0].id, req.user.email, reason]);

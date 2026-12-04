@@ -1,6 +1,8 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { isAdmin } from '../utils/auth.js';
-import { createMaster, deleteMaster, listMasters, newMasterToken, updateMaster } from '../services/masterApi.js';
+import { createMachineBatch, createMaster, deleteMaster, getMasterReferences, listMasters, newMasterToken, updateMaster } from '../services/masterApi.js';
+import * as XLSX from 'xlsx';
+import { buildMachineImportTemplateWorkbook, isMachineExcelFile, parseMachineImportWorkbook, submitMachineImport } from '../utils/machineExcelImport.js';
 
 const EMPTY_FORM = {
   machineId: '',
@@ -25,6 +27,12 @@ const MachineMasterPage = () => {
   const [form, setForm] = useState(EMPTY_FORM);
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
+  const [importPreview, setImportPreview] = useState(null);
+  const [importResult, setImportResult] = useState(null);
+  const [importError, setImportError] = useState('');
+  const [importBusy, setImportBusy] = useState(false);
+  const [showImportDialog, setShowImportDialog] = useState(false);
+  const importInputRef = useRef(null);
   const admin = isAdmin();
 
   const refresh = async () => {
@@ -115,6 +123,80 @@ const MachineMasterPage = () => {
     } finally { setBusy(false); }
   };
 
+  const downloadTemplate = () => {
+    try {
+      const workbook = buildMachineImportTemplateWorkbook();
+      XLSX.writeFile(workbook, 'machine-master-import-template.xlsx');
+    } catch (downloadError) {
+      setLoadError(downloadError.message || 'The Machine Master Excel template could not be downloaded.');
+    }
+  };
+
+  const openImportPicker = () => {
+    setShowImportDialog(true);
+    setImportPreview(null);
+    setImportResult(null);
+    setImportError('');
+    importInputRef.current?.click();
+  };
+
+  const handleImportFile = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setImportPreview(null);
+    setImportResult(null);
+    setImportError('');
+    if (!isMachineExcelFile(file.name)) {
+      setImportError('Choose an Excel workbook with an .xlsx or .xls extension.');
+      return;
+    }
+
+    setImportBusy(true);
+    try {
+      const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: false });
+      const [existingMachines, references] = await Promise.all([
+        listMasters('machines', { includeDeleted: true }),
+        getMasterReferences()
+      ]);
+      const parsed = parseMachineImportWorkbook(workbook, {
+        existingMachines,
+        departments: references.departments || [],
+        generateMachineId: () => newMasterToken('MC').slice(0, 28).toUpperCase()
+      });
+      if (parsed.fileError) {
+        setImportError(parsed.fileError);
+        return;
+      }
+      setImportPreview({ fileName: file.name, ...parsed });
+    } catch (parseError) {
+      setImportError(parseError.message || 'The selected file could not be read as an Excel workbook.');
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  const confirmImport = async () => {
+    if (!importPreview || importBusy) return;
+    setImportBusy(true);
+    try {
+      const summary = await submitMachineImport(
+        importPreview.rows,
+        (records) => createMachineBatch(records)
+      );
+      if (summary.imported) {
+        try {
+          await refresh();
+        } catch (refreshFailure) {
+          setLoadError(refreshFailure.message || 'Machines were imported, but the list could not be refreshed.');
+        }
+      }
+      setImportResult(summary);
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return machines;
@@ -134,7 +216,21 @@ const MachineMasterPage = () => {
           <h1 className="page-title">Machine Master</h1>
         </div>
         <div className="header-actions">
-          {admin && <button type="button" className="button-primary" onClick={openAdd} disabled={loading || busy}>+ Add Machine</button>}
+          {admin && (
+            <>
+              <button type="button" className="button-primary" onClick={openAdd} disabled={loading || busy || importBusy}>+ Add Machine</button>
+              <button type="button" className="button-secondary" onClick={openImportPicker} disabled={loading || busy || importBusy}>Import Excel</button>
+              <button type="button" className="button-secondary" onClick={downloadTemplate} disabled={importBusy}>Download Excel Template</button>
+              <input
+                ref={importInputRef}
+                type="file"
+                accept=".xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
+                onChange={handleImportFile}
+                style={{ display: 'none' }}
+                aria-label="Select Machine Master Excel file"
+              />
+            </>
+          )}
         </div>
       </div>
 
@@ -188,11 +284,11 @@ const MachineMasterPage = () => {
                     {admin && (
                       <td>
                         <div className="table-actions">
-                          <button type="button" className="button-secondary button-small" onClick={() => openEdit(m)} disabled={busy}>Edit</button>
-                          <button type="button" className="button-secondary button-small" onClick={() => toggleStatus(m)} disabled={busy}>
+                          <button type="button" className="button-secondary button-small" onClick={() => openEdit(m)} disabled={busy || importBusy}>Edit</button>
+                          <button type="button" className="button-secondary button-small" onClick={() => toggleStatus(m)} disabled={busy || importBusy}>
                             {m.status === 'Inactive' ? 'Activate' : 'Deactivate'}
                           </button>
-                          <button type="button" className="button-secondary button-small danger" onClick={() => handleDelete(m)} disabled={busy}>Delete</button>
+                          <button type="button" className="button-secondary button-small danger" onClick={() => handleDelete(m)} disabled={busy || importBusy}>Delete</button>
                         </div>
                       </td>
                     )}
@@ -261,6 +357,151 @@ const MachineMasterPage = () => {
               <button type="submit" className="button-primary" disabled={busy}>{busy ? 'Saving…' : 'Save Machine'}</button>
             </div>
           </form>
+        </div>
+      )}
+
+      {admin && showImportDialog && (
+        <div
+          className="template-modal-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !importBusy) setShowImportDialog(false);
+          }}
+        >
+          <div
+            className="template-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="machine-import-title"
+            style={{ width: 'min(1100px, 96vw)', maxWidth: '1100px' }}
+            onMouseDown={(event) => event.stopPropagation()}
+          >
+            <div className="template-modal-header">
+              <h3 id="machine-import-title">Import Machines from Excel</h3>
+              <button
+                type="button"
+                className="template-modal-close"
+                onClick={() => setShowImportDialog(false)}
+                disabled={importBusy}
+                aria-label="Close"
+              >&times;</button>
+            </div>
+
+            <p className="muted-text">
+              Select an .xlsx or .xls workbook. Review the preview before importing. Invalid rows are skipped and never submitted.
+            </p>
+            {importBusy && <p role="status">Reading workbook or importing machine records…</p>}
+            {importError && <div className="form-error" role="alert">{importError}</div>}
+
+            {!importPreview && !importBusy && (
+              <div className="form-actions" style={{ justifyContent: 'flex-start' }}>
+                <button type="button" className="button-secondary" onClick={() => importInputRef.current?.click()}>
+                  Choose Excel File
+                </button>
+              </div>
+            )}
+
+            {importPreview && (
+              <>
+                <div className="block-header" style={{ marginTop: 16 }}>
+                  <h4 className="block-title">{importPreview.fileName}</h4>
+                </div>
+                <div className="store-metric-grid" style={{ margin: '12px 0' }}>
+                  <div className="content-block"><strong>Total records:</strong> {importPreview.total}</div>
+                  <div className="content-block"><strong>Valid records:</strong> {importPreview.valid}</div>
+                  <div className="content-block"><strong>Invalid records:</strong> {importPreview.total - importPreview.valid}</div>
+                  <div className="content-block"><strong>Duplicate records:</strong> {importPreview.duplicates}</div>
+                </div>
+                <div className="history-table-wrapper" style={{ maxHeight: '42vh', overflow: 'auto' }}>
+                  <table className="history-table">
+                    <thead>
+                      <tr>
+                        <th>Excel Row</th>
+                        <th>Machine ID</th>
+                        <th>Machine Name</th>
+                        <th>Type</th>
+                        <th>Work Center</th>
+                        <th>Department</th>
+                        <th>Location</th>
+                        <th>Capacity</th>
+                        <th>Status</th>
+                        <th>Remarks</th>
+                        <th>Validation</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {importPreview.rows.map((row) => (
+                        <tr key={row.rowNumber}>
+                          <td>{row.rowNumber}</td>
+                          <td>{row.data.machineId}</td>
+                          <td>{row.data.name || '—'}</td>
+                          <td>{row.data.type}</td>
+                          <td>{row.data.workCenter}</td>
+                          <td>{row.data.department}</td>
+                          <td>{row.data.location}</td>
+                          <td>{row.data.capacity}</td>
+                          <td>{row.data.status}</td>
+                          <td>{row.data.remarks}</td>
+                          <td style={{ color: row.errors.length ? '#b91c1c' : '#166534', minWidth: 240 }}>
+                            {row.errors.length ? row.errors.join(' ') : 'Valid'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+
+            {importResult && (
+              <div className="content-block" role="status" style={{ marginTop: 16 }}>
+                <h4>Import result</h4>
+                <p>
+                  Total rows: {importResult.total} · Successfully imported: {importResult.imported} ·
+                  Skipped: {importResult.skipped} · Failed: {importResult.failed} · Duplicates: {importResult.duplicates}
+                </p>
+                {importResult.issues.length > 0 && (
+                  <div className="history-table-wrapper">
+                    <table className="history-table">
+                      <thead><tr><th>Excel Row</th><th>Result</th><th>Reason</th></tr></thead>
+                      <tbody>
+                        {importResult.issues.map((issue) => (
+                          <tr key={`${issue.rowNumber}-${issue.status}`}>
+                            <td>{issue.rowNumber}</td><td>{issue.status}</td><td>{issue.reason}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="template-modal-actions">
+              <button
+                type="button"
+                className="button-secondary"
+                onClick={() => importInputRef.current?.click()}
+                disabled={importBusy}
+              >
+                Choose Another File
+              </button>
+              {importPreview && !importResult && (
+                <button
+                  type="button"
+                  className="button-primary"
+                  onClick={confirmImport}
+                  disabled={importBusy || importPreview.valid === 0}
+                >
+                  {importBusy
+                    ? 'Importing…'
+                    : `Import ${importPreview.valid} Valid Record${importPreview.valid === 1 ? '' : 's'}${importPreview.total > importPreview.valid ? ` · Skip ${importPreview.total - importPreview.valid} Invalid` : ''}`}
+                </button>
+              )}
+              <button type="button" className="button-secondary" onClick={() => setShowImportDialog(false)} disabled={importBusy}>
+                Close
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </section>

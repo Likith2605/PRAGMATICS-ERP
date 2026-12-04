@@ -24,8 +24,41 @@ globalThis.localStorage = {
   }
 };
 
+/* Audit events are PostgreSQL-backed now. Capture the API writes instead of
+ * expecting the legacy browser collection to be mutated. */
+const storeAuditEntries = [];
+const upstreamFetch = globalThis.fetch;
+globalThis.fetch = async (input, options = {}) => {
+  const url = new URL(String(input), 'http://localhost');
+  if (url.pathname === '/api/store/audit' && options.method === 'POST') {
+    storeAuditEntries.push(JSON.parse(options.body || '{}'));
+    return { ok: true, status: 201, json: async () => ({ record: storeAuditEntries.at(-1) }) };
+  }
+  if (upstreamFetch) return upstreamFetch(input, options);
+  throw new Error(`Unexpected fetch in debitnote.test.mjs: ${url.pathname}`);
+};
+
 const W = await import('../src/utils/workflowService.js');
 const S = await import('../src/utils/storeService.js');
+
+/* This suite exercises the legacy localStorage-backed mutation API. Public
+ * relationship reads are now PostgreSQL-authority shaped, so mirror each
+ * legacy mutation into that authority cache before asserting on the reads. */
+const syncDebitAuthority = () => W.setDebitNoteAuthorityCache(JSON.parse(localStorage.getItem('debitNotes') || '[]'));
+const WA = new Proxy(W, {
+  get(target, prop) {
+    const value = target[prop];
+    if (typeof value === 'function' &&
+      /^(createDebitNote|issueDebitNote|submitDebitNoteRequest|approveDebitNoteByAdmin)$/.test(String(prop))) {
+      return (...args) => {
+        const result = value(...args);
+        syncDebitAuthority();
+        return result;
+      };
+    }
+    return value;
+  }
+});
 
 /* --------------------------------- test runner --------------------------------- */
 let passed = 0;
@@ -67,7 +100,7 @@ const section = (name) => console.log(`\n== ${name}`);
 
 const ls = (key, fallback) => JSON.parse(localStorage.getItem(key) ?? JSON.stringify(fallback));
 const notifications = () => ls('notifications', []);
-const auditLog = () => ls('storeAuditLog', []);
+const auditLog = () => storeAuditEntries;
 
 const loginAs = (department, roleKey, name) => {
   localStorage.setItem(
@@ -228,7 +261,7 @@ check(ctx.totalRejectedQty === 4 && ctx.totalRemainingQty === 4, 'total rejected
 section('3. Permission gating');
 loginAs('Sales Department', 'sales_employee', 'Ravi Sales');
 expectThrows(
-  () => W.createDebitNote({ rejectionNumber: rejection.rejectionNumber, items: [{ materialCode: 'RAW-002', debitQty: 1 }] }),
+  () => WA.createDebitNote({ rejectionNumber: rejection.rejectionNumber, items: [{ materialCode: 'RAW-002', debitQty: 1 }] }),
   /Permission denied/,
   'sales cannot raise a Debit Note'
 );
@@ -236,27 +269,27 @@ expectThrows(
 section('4. Validation guards (missing receipt / no qty / over-debit / no PO rate)');
 loginAs('Store Department', 'store_manager', 'Suresh Store');
 expectThrows(
-  () => W.createDebitNote({ rejectionNumber: 'RRN-999999', items: [{ materialCode: 'RAW-002', debitQty: 1 }] }),
+  () => WA.createDebitNote({ rejectionNumber: 'RRN-999999', items: [{ materialCode: 'RAW-002', debitQty: 1 }] }),
   /not found/,
   'unknown rejection report rejected'
 );
 expectThrows(
-  () => W.createDebitNote({ rejectionNumber: rejection.rejectionNumber, items: [] }),
+  () => WA.createDebitNote({ rejectionNumber: rejection.rejectionNumber, items: [] }),
   /at least one material/,
   'a Debit Note with no quantity is rejected'
 );
 expectThrows(
-  () => W.createDebitNote({ rejectionNumber: rejection.rejectionNumber, items: [{ materialCode: 'RAW-002', debitQty: 4 }] }),
+  () => WA.createDebitNote({ rejectionNumber: rejection.rejectionNumber, items: [{ materialCode: 'RAW-002', debitQty: 4 }] }),
   /only 3 Nos of the 3 rejected is still unclaimed/,
   'debit qty above the rejected qty is rejected'
 );
 expectThrows(
-  () => W.createDebitNote({ rejectionNumber: rejection.rejectionNumber, items: [{ materialCode: 'RAW-002', debitQty: 1 }, { materialCode: 'RAW-002', debitQty: 1 }] }),
+  () => WA.createDebitNote({ rejectionNumber: rejection.rejectionNumber, items: [{ materialCode: 'RAW-002', debitQty: 1 }, { materialCode: 'RAW-002', debitQty: 1 }] }),
   /listed twice/,
   'the same material cannot be listed twice'
 );
 expectThrows(
-  () => W.createDebitNote({ rejectionNumber: rejection.rejectionNumber, items: [{ materialCode: 'RAW-001', materialName: 'MS Plate 10mm', debitQty: 1 }] }),
+  () => WA.createDebitNote({ rejectionNumber: rejection.rejectionNumber, items: [{ materialCode: 'RAW-001', materialName: 'MS Plate 10mm', debitQty: 1 }] }),
   /not a rejected line/,
   'a non-rejected material cannot be debited'
 );
@@ -279,7 +312,7 @@ loginAs('Store Department', 'store_manager', 'Suresh Store');
 const ctx2 = W.getDebitNoteContext(rejection2.rejectionNumber);
 check(ctx2.lines[0].priceMissing === true, 'context flags the missing PO rate');
 expectThrows(
-  () => W.createDebitNote({ rejectionNumber: rejection2.rejectionNumber, items: [{ materialCode: 'RAW-009', debitQty: 1 }] }),
+  () => WA.createDebitNote({ rejectionNumber: rejection2.rejectionNumber, items: [{ materialCode: 'RAW-009', debitQty: 1 }] }),
   /has no rate for "Special Bearing"/,
   'a Debit Note cannot be raised without the PO rate'
 );
@@ -307,7 +340,7 @@ const ctx3 = W.getDebitNoteContext(rejection3.rejectionNumber);
 check(ctx3.lines[0].priceMissing === false, 'context does not flag a missing rate on PO-300');
 check(ctx3.lines[0].gstMissing === true, 'context flags the missing PO GST rate');
 expectThrows(
-  () => W.createDebitNote({ rejectionNumber: rejection3.rejectionNumber, items: [{ materialCode: 'RAW-011', debitQty: 1 }] }),
+  () => WA.createDebitNote({ rejectionNumber: rejection3.rejectionNumber, items: [{ materialCode: 'RAW-011', debitQty: 1 }] }),
   /has no GST rate for "Alloy Rivet"/,
   'a Debit Note cannot be raised without the PO GST rate'
 );
@@ -316,7 +349,7 @@ check(ls('debitNotes', []).length === 0, 'still no Debit Note was persisted by t
 section('5. Create the Debit Note — prices and GST come from the PO only');
 /* Baseline captured here: both receipts now exist and stay exactly as they are. */
 const receiptCountBefore = ls('materialReceipts', []).length;
-const note = W.createDebitNote({
+const note = WA.createDebitNote({
   rejectionNumber: rejection.rejectionNumber,
   debitNoteDate: '2026-09-12',
   remarks: 'Credit note for material failed at inspection.',
@@ -348,19 +381,24 @@ check(note.cgst === 81 && note.sgst === 81, 'GST split evenly into CGST / SGST l
 check(note.grandTotal === 1062, `grand total = ${note.grandTotal}`);
 check(/One Thousand Sixty Two Rupees only/i.test(note.amountInWords), `amount in words: "${note.amountInWords}"`);
 check(note.totalDebitQty === 3, 'total debit quantity = 3');
+const draftSummary = W.getDebitNoteSummaryForRejection(rejection.rejectionNumber);
+check(draftSummary.draftQty === 3 && draftSummary.committedQty === 0 &&
+  draftSummary.totalClaimedQty === 3 && draftSummary.numbers[0].status === W.DEBIT_NOTE_STATUS.DRAFT,
+'summary exposes Draft reservations and their status');
 
 section('6. A Draft cannot be issued; Admin approval is mandatory');
 const ctxDraft = W.getDebitNoteContext(rejection.rejectionNumber);
-check(ctxDraft.lines.find((l) => l.materialCode === 'RAW-002').remainingQty === 3, 'a Draft leaves the full balance available');
+check(ctxDraft.lines.find((l) => l.materialCode === 'RAW-002').remainingQty === 1, 'a Draft reserves its claimed quantity against the remaining balance');
+check(ctxDraft.totalDebitedQty === 3, 'Draft quantities count as claimed in the client context');
 
 expectThrows(
-  () => W.issueDebitNote(note.debitNoteNumber),
+  () => WA.issueDebitNote(note.debitNoteNumber),
   /submit it for Admin approval/,
   'a Draft cannot be issued directly — the Draft → Issue shortcut is closed'
 );
 
 /* Store submits → straight to the Admin (not to Purchase). */
-const submitted = W.submitDebitNoteRequest(note.debitNoteNumber);
+const submitted = WA.submitDebitNoteRequest(note.debitNoteNumber);
 check(submitted.status === W.DEBIT_NOTE_STATUS.ADMIN_REVIEW, `submitted → ${submitted.status} (awaiting Admin approval)`);
 check(
   ls('notifications', []).some((n) => n.targetDept === 'Admin' && /approval/i.test(n.title || '')),
@@ -373,20 +411,20 @@ check(
 
 /* Purchase may NOT act before the Admin approves. */
 expectThrows(
-  () => W.issueDebitNote(note.debitNoteNumber),
+  () => WA.issueDebitNote(note.debitNoteNumber),
   /awaiting Admin approval/,
   'Purchase cannot issue a Debit Note the Admin has not approved'
 );
 loginAs('Purchase Department', 'purchase_manager', 'Priya Purchase');
 expectThrows(
-  () => W.issueDebitNote(note.debitNoteNumber),
+  () => WA.issueDebitNote(note.debitNoteNumber),
   /awaiting Admin approval/,
   'Purchase Manager cannot bypass the Admin approval either'
 );
 
 /* Admin approves → handed over to Purchase, with the rejection reasons. */
 loginAs('Admin', 'admin', 'Ravi Admin');
-const approved = W.approveDebitNoteByAdmin(note.debitNoteNumber);
+const approved = WA.approveDebitNoteByAdmin(note.debitNoteNumber);
 check(approved.status === W.DEBIT_NOTE_STATUS.APPROVED, `Admin approved → ${approved.status}`);
 check(
   ls('notifications', []).some((n) => n.targetDept === 'Purchase Department' && /Rejection reasons:/i.test(n.message || '')),
@@ -394,7 +432,7 @@ check(
 );
 
 loginAs('Purchase Department', 'purchase_manager', 'Priya Purchase');
-const issued = W.issueDebitNote(note.debitNoteNumber);
+const issued = WA.issueDebitNote(note.debitNoteNumber);
 check(issued.status === W.DEBIT_NOTE_STATUS.ISSUED, `Debit Note issued (status ${issued.status})`);
 check(issued.issuedBy === 'Priya Purchase', 'issuing user recorded (Purchase)');
 check(
@@ -410,10 +448,12 @@ check(ctxAfter.totalRemainingQty === 1, 'total remaining = 1');
 check(ctxAfter.fullyDebited === false, 'the rejection is not fully debited yet');
 
 const summary = W.getDebitNoteSummaryForRejection(rejection.rejectionNumber);
-check(summary.count === 1 && summary.committedQty === 3, 'summary reports the committed quantity');
+check(summary.count === 1 && summary.draftQty === 0 && summary.committedQty === 3 &&
+  summary.totalClaimedQty === 3 && summary.numbers[0].status === W.DEBIT_NOTE_STATUS.ISSUED,
+'summary reports claimed quantities and note status');
 check(summary.committedValue === 1062, `summary committed value = ${summary.committedValue}`);
 
-expectThrows(() => W.issueDebitNote(note.debitNoteNumber), /already issued/, 'an issued Debit Note cannot be issued twice');
+expectThrows(() => WA.issueDebitNote(note.debitNoteNumber), /already issued/, 'an issued Debit Note cannot be issued twice');
 expectThrows(
   () => W.updateDebitNote(note.debitNoteNumber, { items: [{ materialCode: 'RAW-002', debitQty: 1 }] }),
   /can no longer be edited/,
@@ -422,35 +462,35 @@ expectThrows(
 
 section('7. Duplicate prevention across multiple Debit Notes');
 expectThrows(
-  () => W.createDebitNote({ rejectionNumber: rejection.rejectionNumber, items: [{ materialCode: 'RAW-003', debitQty: 1 }] }),
+  () => WA.createDebitNote({ rejectionNumber: rejection.rejectionNumber, items: [{ materialCode: 'RAW-003', debitQty: 1 }] }),
   /only 0 Nos of the 1 rejected is still unclaimed/,
   'a fully debited material cannot be claimed again'
 );
 expectThrows(
-  () => W.createDebitNote({ rejectionNumber: rejection.rejectionNumber, items: [{ materialCode: 'RAW-002', debitQty: 3 }] }),
+  () => WA.createDebitNote({ rejectionNumber: rejection.rejectionNumber, items: [{ materialCode: 'RAW-002', debitQty: 3 }] }),
   /only 1 Nos of the 3 rejected is still unclaimed/,
   'a second Debit Note cannot re-claim the already debited quantity'
 );
 
 section('8. Partial Debit Notes accumulate to the rejected quantity exactly');
-const partial = W.createDebitNote({
+const partial = WA.createDebitNote({
   rejectionNumber: rejection.rejectionNumber,
   debitNoteDate: '2026-09-14',
   items: [{ materialCode: 'RAW-002', materialName: 'SS 304 Sheet', debitQty: 1 }]
 });
 check(partial.debitNoteNumber === 'DN-000002', `second debit note numbered ${partial.debitNoteNumber}`);
-W.submitDebitNoteRequest(partial.debitNoteNumber);
+WA.submitDebitNoteRequest(partial.debitNoteNumber);
 loginAs('Admin', 'admin', 'Ravi Admin');
-W.approveDebitNoteByAdmin(partial.debitNoteNumber);
+WA.approveDebitNoteByAdmin(partial.debitNoteNumber);
 loginAs('Purchase Department', 'purchase_manager', 'Priya Purchase');
-W.issueDebitNote(partial.debitNoteNumber);
+WA.issueDebitNote(partial.debitNoteNumber);
 
 const ctxFinal = W.getDebitNoteContext(rejection.rejectionNumber);
 check(ctxFinal.totalDebitedQty === 4, 'cumulative debited = 4');
 check(ctxFinal.totalRemainingQty === 0, 'nothing left to claim');
 check(ctxFinal.fullyDebited === true, 'the rejection is now fully debited');
 expectThrows(
-  () => W.createDebitNote({ rejectionNumber: rejection.rejectionNumber, items: [{ materialCode: 'RAW-002', debitQty: 1 }] }),
+  () => WA.createDebitNote({ rejectionNumber: rejection.rejectionNumber, items: [{ materialCode: 'RAW-002', debitQty: 1 }] }),
   /only 0 Nos of the 3 rejected is still unclaimed/,
   'no further Debit Note can be raised once everything is claimed'
 );
@@ -484,6 +524,7 @@ const stockTxs = ls('stockTransactions', []);
 check(!stockTxs.some((t) => String(t.reference || '').startsWith('DN-')), 'no stock transaction was created for a Debit Note');
 
 section('10. Lookups, audit trail and notifications');
+await new Promise((resolve) => setImmediate(resolve));
 check(W.getDebitNote('DN-000001').debitNoteNumber === 'DN-000001', 'getDebitNote by number');
 check(W.getDebitNotes().length === 2, 'two Debit Notes stored');
 check(W.getDebitNotesForRejection(rejection.rejectionNumber).length === 2, 'lookup by rejection report');
@@ -517,7 +558,7 @@ check(
   'an issued Debit Note keeps its stored figures after migration'
 );
 
-check(S.getInventoryItems().length >= 1, 'inventory module still readable — no side effects');
+check(ls('inventoryItems', []).length >= 1, 'inventory master remains present — no side effects');
 
 /* ---------------------------------- summary ---------------------------------- */
 console.log(`\n${passed} passed, ${failed} failed`);

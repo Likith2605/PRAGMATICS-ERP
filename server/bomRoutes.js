@@ -4,11 +4,10 @@ import { requireAdmin } from './auth.js';
 import {
   bad, conflict, notFound, text, num, dateOnly, idempotencyToken, readVersion,
   assertVersion, payloadSize, requirePermissions, writeAudit, bomNumber,
-  legacyRows, auditRows, historyEntry
+  auditRows, historyEntry
 } from './productionSupport.js';
 
 const router = express.Router();
-const SAFE_NUMBER = /^[A-Za-z0-9._:-]{1,80}$/;
 
 const normalizeLine = (raw, index) => {
   const item = raw || {};
@@ -79,54 +78,6 @@ const insertBom = async (client, req, payload, number, options = {}) => {
 const findExisting = async (client, number) => client.query(
   'SELECT * FROM bom_headers WHERE bom_number=$1 FOR UPDATE', [number]
 );
-
-router.get('/migration-preview', requireAdmin, async (_req, res) => {
-  const [legacy, current] = await Promise.all([
-    legacyRows(getPool(), 'bomMasterList'),
-    getPool().query('SELECT bom_number,payload,version,deleted_at FROM bom_headers')
-  ]);
-  const byNumber = new Map(current.rows.map((row) => [String(row.bom_number).toLowerCase(), row]));
-  const eligible = [], existing = [], conflicts = [], deleted = [], seen = new Set();
-  for (const entry of legacy) {
-    const number = text(entry?.id || entry?.bomNumber || entry?.reference);
-    if (!number || !SAFE_NUMBER.test(number)) { if (number) conflicts.push({ number, reason: 'Invalid BOM number' }); continue; }
-    if (seen.has(number.toLowerCase())) { conflicts.push({ number, reason: 'Duplicate legacy ID' }); continue; }
-    seen.add(number.toLowerCase());
-    const row = byNumber.get(number.toLowerCase());
-    if (row?.deleted_at) { deleted.push({ number }); continue; }
-    if (row) {
-      (Number(row.version) === Number(entry?.version || 1) ? existing : conflicts).push({ number, reason: 'Existing PostgreSQL BOM has a different version' });
-      continue;
-    }
-    try { eligible.push({ number, payload: normalizePayload(entry, number) }); }
-    catch (error) { conflicts.push({ number, reason: error.message }); }
-  }
-  res.json({ eligible, existing, conflicts, deleted, counts: { eligible: eligible.length, existing: existing.length, conflicts: conflicts.length, deleted: deleted.length } });
-});
-
-router.post('/migration-preview/import-missing', requireAdmin, async (req, res) => {
-  const records = Array.isArray(req.body?.records) ? req.body.records : [];
-  if (!records.length || records.length > 1000) throw bad('Select between 1 and 1000 BOMs to import.');
-  const client = await getPool().connect();
-  try {
-    await client.query('BEGIN');
-    const imported = [], conflicts = [];
-    for (const entry of records) {
-      const number = text(entry?.id || entry?.bomNumber || entry?.reference);
-      if (!SAFE_NUMBER.test(number)) { conflicts.push({ number, reason: 'Invalid BOM number' }); continue; }
-      await client.query("SELECT pg_advisory_xact_lock(hashtext('bom:' || $1))", [number]);
-      const existing = await findExisting(client, number);
-      if (existing.rowCount) { conflicts.push({ number, reason: existing.rows[0].deleted_at ? 'Deleted record is protected' : 'Record already exists' }); continue; }
-      const payload = normalizePayload(entry, number);
-      payload.createdBy = String(req.user?.email || payload.createdBy || '');
-      await insertBom(client, req, payload, number);
-      await writeAudit(client, req, { table: 'bom_audit', idColumn: 'bom_number', id: number, action: 'IMPORT', after: payload, reason: 'Admin-confirmed legacy migration', module: 'bom' });
-      imported.push(number);
-    }
-    await client.query('COMMIT');
-    res.json({ imported, conflicts });
-  } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
-});
 
 router.get('/effective', async (req, res) => {
   requirePermissions(req, 'production.view', 'material_request.create', 'job_card.view');

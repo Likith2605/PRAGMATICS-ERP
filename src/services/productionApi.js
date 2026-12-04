@@ -28,6 +28,15 @@ const request = async (path, options = {}) => {
 
 const mutation = (path, method, body) => request(path, { method, body });
 
+export const listProductionInventoryItems = async () =>
+  (await request('/inventory-availability')).records || [];
+export const listProductionSalesOrderReferences = async () =>
+  (await request('/sales-order-references')).records || [];
+export const getProductionSalesOrderReference = async (number) =>
+  (await request(`/sales-order-references/${encodeURIComponent(number)}`)).record;
+export const listProductionCustomerOrderReferences = async () =>
+  (await request('/customer-order-references')).records || [];
+
 /* Job Cards */
 export const listJobCards = async () => cacheJobCards((await request('/job-cards')).records || []);
 export const getJobCard = async (number) => {
@@ -140,7 +149,3 @@ export const markDispatchRequestDispatched = (id, version, challanNumber) =>
   mutation(`/dispatch-requests/${encodeURIComponent(id)}/dispatched`, 'POST', { version, challanNumber });
 export const releaseDispatchRequestChallan = (id, version, challanNumber) =>
   mutation(`/dispatch-requests/${encodeURIComponent(id)}/release`, 'POST', { version, challanNumber });
-
-/* Admin migration tools */
-export const productionMigrationPreview = async () => request('/migration-preview');
-export const importProductionMissing = (kind, records) => mutation('/migration-preview/import-missing', 'POST', { kind, records });

@@ -36,29 +36,12 @@ export const employeeRecordFromRow = (row) => ({
   hasLoginPassword: Boolean(row.password_hash)
 });
 
-export const getLegacyEmployeeRecords = async (executor = getPool()) => {
-  const result = await executor.query("SELECT data FROM erp_state WHERE storage_key='employees'");
-  return Array.isArray(result.rows[0]?.data) ? result.rows[0].data : [];
-};
-
-const sameIdentity = (left, right) => {
-  const leftIds = [left.id, left.employeeId, left.email].filter(Boolean).map((value) => String(value).trim().toLowerCase());
-  const rightIds = [right.id, right.employeeId, right.email].filter(Boolean).map((value) => String(value).trim().toLowerCase());
-  return leftIds.some((value) => rightIds.includes(value));
-};
-
 export const getEmployeeRecordsForMasterReferences = async (executor = getPool(), { includeDeleted = false } = {}) => {
   const result = await executor.query(
     'SELECT * FROM employees ORDER BY lower(name), lower(employee_id)'
   );
   const allCurrent = result.rows.map(employeeRecordFromRow);
-  const current = includeDeleted ? allCurrent : allCurrent.filter((employee) => employee.deletedAt == null);
-  const legacy = await getLegacyEmployeeRecords(executor);
-  for (const employee of legacy) {
-    if (!employee || typeof employee !== 'object' || allCurrent.some((record) => sameIdentity(record, employee))) continue;
-    current.push(withoutCredentials(employee));
-  }
-  return current;
+  return includeDeleted ? allCurrent : allCurrent.filter((employee) => employee.deletedAt == null);
 };
 
 export const getEmployeeRecordsForAssignmentChecks = async (executor = getPool()) => {
@@ -74,22 +57,14 @@ export const findEmployeeForAuthentication = async ({ userId, email }, executor 
      LIMIT 1`,
     [String(userId || ''), String(email || '').toLowerCase()]
   );
-  if (result.rowCount) {
-    const row = result.rows[0];
-    return {
-      source: 'postgresql',
-      employee: employeeRecordFromRow(row),
-      passwordHash: row.password_hash,
-      deleted: Boolean(row.deleted_at)
-    };
-  }
-
-  const legacy = await getLegacyEmployeeRecords(executor);
-  const employee = legacy.find((record) =>
-    String(record?.id || record?.employeeId || '').toLowerCase() === String(userId || '').toLowerCase() &&
-    String(record?.email || '').toLowerCase() === String(email || '').toLowerCase()
-  );
-  return employee ? { source: 'legacy', employee, password: employee.password, deleted: false } : null;
+  if (!result.rowCount) return null;
+  const row = result.rows[0];
+  return {
+    source: 'postgresql',
+    employee: employeeRecordFromRow(row),
+    passwordHash: row.password_hash,
+    deleted: Boolean(row.deleted_at)
+  };
 };
 
 export const employeeDirectoryReferences = async (executor = getPool()) => {

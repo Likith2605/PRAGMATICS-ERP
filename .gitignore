@@ -20,6 +20,8 @@ npm-debug.log*
 *.db
 data/
 data_development_backup/
+# Server-generated PostgreSQL backups and their audit logs
+server-backups/
 
 # Temporary files
 .tmp/

@@ -9,9 +9,9 @@
  *    / notification entries) instead of throwing a raw DOMException
  *  - a friendly, actionable error when nothing can be freed
  *  - launch-time enforceStorageBudget()
- *  - createVendorEnquiry succeeding while storage is full of snapshots
+ *  - createVendorEnquiry succeeding while storage is full of retained caches
  *  - audit log / notification caps
- *  - performAutoSystemBackup keeping the snapshot archive inside its budget
+ *  - removal of the browser archive/snapshot generator
  */
 
 let QUOTA = 3 * 1024 * 1024;
@@ -53,7 +53,9 @@ const origWarn = console.warn;
 console.warn = () => {};
 
 const S = await import('../src/utils/storeService.js');
-const B = await import('../src/utils/backupManager.js');
+const { existsSync, readFileSync } = await import('node:fs');
+const backupManagerRemoved = !existsSync(new URL('../src/utils/backupManager.js', import.meta.url));
+const storeSource = readFileSync(new URL('../src/utils/storeService.js', import.meta.url), 'utf8');
 
 /* --------------------------------- runner --------------------------------- */
 let passed = 0;
@@ -140,7 +142,7 @@ check(
 check(ls('erpDailySnapshots', []).length <= 1, '1a: backup snapshots trimmed to the latest copy');
 check(bytes() < QUOTA, '1a: space was actually freed', `${bytes()} of ${QUOTA}`);
 
-/* 1b — full of audit log entries only */
+/* 1b — browser audit cache is no longer a quota-reclaim source */
 reset();
 QUOTA = 3 * 1024 * 1024;
 seedAudit(600);
@@ -151,8 +153,8 @@ try {
 } catch (err) {
   threw = err;
 }
-check(!threw, '1b: writeLS did not throw', threw ? `→ ${threw.message}` : '');
-check(ls('storeAuditLog', []).length === 500, '1b: audit log trimmed to its 500-entry cap', `${ls('storeAuditLog', []).length}`);
+check(Boolean(threw) && /Browser storage is full/i.test(threw.message), '1b: stale browser audit cache is not silently deleted', threw?.message || '');
+check(ls('storeAuditLog', []).length === 600, '1b: browser audit cache is left untouched', `${ls('storeAuditLog', []).length}`);
 
 /* 1c — full of notifications only */
 reset();
@@ -226,28 +228,14 @@ check(ls('erpDailySnapshots', []).length <= 1, 'snapshots reduced to the latest 
 reset();
 check(S.enforceStorageBudget() === null, 'nothing to do when comfortably under budget');
 
-section('5. audit log and notification caps');
-reset();
-QUOTA = 3 * 1024 * 1024;
-for (let i = 0; i < 600; i += 1) S.appendAuditLog({ action: `ACT ${i}`, reference: `R-${i}` });
-check(ls('storeAuditLog', []).length === 500, 'audit log capped at 500 entries', `${ls('storeAuditLog', []).length}`);
-check(ls('storeAuditLog', '')[0]?.action === 'ACT 599', 'newest audit entries are kept');
+section('5. PostgreSQL audit authority and notification cap');
+check(/appendStoreAudit\(/.test(storeSource), 'audit events are written to PostgreSQL');
 for (let i = 0; i < 250; i += 1) S.pushNotification({ title: `N ${i}`, message: 'm' });
 check(ls('notifications', []).length === 200, 'notifications capped at 200 entries', `${ls('notifications', []).length}`);
 
-section('6. auto backup snapshot archive stays inside its byte budget');
-reset();
-QUOTA = 3 * 1024 * 1024;
-seedSnapshots(7, 100); // 7 days of ~100 KB copies = ~700 KB, over the 600 KB budget
-localStorage.setItem('inventoryItems', JSON.stringify([{ itemCode: 'RAW-001', itemName: 'MS Plate 10mm' }]));
-const entry = B.performAutoSystemBackup('Unit Test');
-check(Boolean(entry), 'auto backup ran', JSON.stringify(entry?.sizeKb || ''));
-const snaps = ls('erpDailySnapshots', []);
-const snapBytes = JSON.stringify(snaps).length;
-check(snaps.length <= 7, 'no more than 7 snapshots kept', `${snaps.length}`);
-check(snapBytes <= 600 * 1024 || snaps.length === 1, 'archive within the 600 KB budget', `${snapBytes} bytes`);
-check(bytes() < 1024 * 1024, 'storage footprint stays modest', `${bytes()} bytes`);
-check(ls('erpBackupAuditLogs', []).length <= 50, 'backup audit log capped');
+section('6. browser archive snapshot generator is removed');
+check(backupManagerRemoved, 'browser backupManager utility no longer exists');
+check(!/performAutoSystemBackup|erpBackupAuditLogs/.test(storeSource), 'store bootstrap no longer creates browser backup snapshots');
 
 /* --------------------------------- report --------------------------------- */
 console.warn = origWarn;

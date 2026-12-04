@@ -63,7 +63,7 @@
   border-right: 1px solid rgba(255,255,255,.08);
 }
 .app-shell .brand-block { display: flex; align-items: center; gap: 12px; flex: 0 0 auto; padding: 0 8px 16px; border-bottom: 1px solid rgba(255,255,255,.12); }
-.app-shell .brand-logo { display: block; width: 84px; max-height: 38px; object-fit: contain; }
+.app-shell .brand-logo { display: block; width: 108px; max-height: 49px; object-fit: contain; object-position: center; }
 .app-shell .brand-copy { flex: 1 1 0; min-width: 0; }
 .app-shell .brand-copy h1 { margin: 0; color: #fff; font-size: 16px; font-weight: 600; line-height: 20px; letter-spacing: 0; text-align: left; overflow-wrap: anywhere; hyphens: auto; }
 .app-shell .brand-copy p { margin: 2px 0 0; color: #bdccda; font-size: 12px; line-height: 16px; }
@@ -146,6 +146,12 @@
 .employee-modal .form-grid > .form-field:not(.form-field--wide) { order: 1; }
 .employee-modal .form-field--wide { grid-column: 1 / -1; order: 2; }
 .employee-modal .action-select, .employee-modal .form-input { width: 100%; min-width: 0; box-sizing: border-box; }
+.employee-modal .employee-catalog-toggle { display: inline-flex; align-self: flex-start; padding: 0; border: 0; background: none; color: #374151; font: inherit; font-size: calc(1em + 2.6667px); font-weight: 600; cursor: pointer; }
+.employee-modal .employee-catalog-toggle:hover, .employee-modal .employee-catalog-toggle:focus-visible { color: #2563eb; text-decoration: underline; outline: none; }
+.employee-modal .employee-catalog-toggle[aria-pressed="true"] { color: #2563eb; }
+.page-section .employee-deleted-toggle { display: inline-flex; align-self: flex-start; margin-bottom: 8px; padding: 0; border: 0; background: none; color: #374151; font: inherit; font-size: calc(1em + 2.6667px); font-weight: 600; cursor: pointer; }
+.page-section .employee-deleted-toggle:hover, .page-section .employee-deleted-toggle:focus-visible { color: #2563eb; text-decoration: underline; outline: none; }
+.page-section .employee-deleted-toggle[aria-pressed="true"] { color: #2563eb; }
 .employee-master-backdrop { z-index: 110; }
 .employee-master-dialog { width: min(500px, calc(100vw - 32px)); display: grid; gap: 12px; }
 .employee-delete-backdrop { z-index: 120; }

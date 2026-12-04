@@ -4,13 +4,8 @@ import { getPool } from './database.js';
 import { requireAdmin, safeAuditValues } from './auth.js';
 import { DEPARTMENT_ROLE_OPTIONS, normalizeDepartment, normalizeEmployeeAssignments, ALLOWED_PERMISSION_KEYS } from './departmentAccess.js';
 import { getEmployeeRecordsForAssignmentChecks } from './employeeStore.js';
-import {
-  departmentRoleLegacyId,
-  readDepartmentRoleCatalogs,
-  readLegacyDepartmentRoleSnapshots,
-  resolveRolePermission
-} from './departmentRoleCatalogStore.js';
-import { permissionAssignmentKey, stableDepartmentId, stableRoleId } from '../shared/roleIdentity.js';
+import { readDepartmentRoleCatalogs, resolveRolePermission } from './departmentRoleCatalogStore.js';
+import { stableDepartmentId, stableRoleId } from '../shared/roleIdentity.js';
 
 const router = express.Router();
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$/;
@@ -87,7 +82,7 @@ const mapDepartment = (row) => ({
   createdAt: row.created_at?.toISOString?.() || row.created_at,
   updatedAt: row.updated_at?.toISOString?.() || row.updated_at,
   deletedAt: row.deleted_at?.toISOString?.() || row.deleted_at || null,
-  deletedBy: row.deleted_by || null, deleteReason: row.delete_reason || '', legacy: false
+  deletedBy: row.deleted_by || null, deleteReason: row.delete_reason || ''
 });
 const mapRole = (row) => ({
   id: row.id, departmentId: row.department_id, department: row.department,
@@ -95,7 +90,7 @@ const mapRole = (row) => ({
   createdAt: row.created_at?.toISOString?.() || row.created_at,
   updatedAt: row.updated_at?.toISOString?.() || row.updated_at,
   deletedAt: row.deleted_at?.toISOString?.() || row.deleted_at || null,
-  deletedBy: row.deleted_by || null, deleteReason: row.delete_reason || '', legacy: false
+  deletedBy: row.deleted_by || null, deleteReason: row.delete_reason || ''
 });
 const catalogListing = (records, includeDeleted) => records.filter((record) =>
   includeDeleted || (record.active !== false && !record.deletedAt)
@@ -206,9 +201,7 @@ router.post('/departments', route(async (req, res) => {
     const claim = await claimIdempotency(client, req, { kind: 'departments', recordId: id, action: 'CREATE', body: payload });
     if (claim.replay) return { replay: true, body: claim.response };
     const duplicate = await client.query('SELECT 1 FROM department_catalog WHERE id=$1 OR lower(name)=lower($2) AND deleted_at IS NULL', [id, name]);
-    const catalogs = await readDepartmentRoleCatalogs(client);
-    const legacyDuplicate = catalogs.departments.some((record) => record.legacy && normalizeDepartment(record.name).toLowerCase() === normalizeDepartment(name).toLowerCase());
-    if (duplicate.rowCount || legacyDuplicate) throw fail('A department with this ID or name already exists, including in the preserved legacy catalog.', 409);
+    if (duplicate.rowCount) throw fail('A department with this ID or name already exists.', 409);
     const saved = await client.query(
       `INSERT INTO department_catalog(id,name,active,created_by,updated_by)
        VALUES($1,$2,$3,$4,$4) RETURNING *`,
@@ -247,11 +240,7 @@ router.post('/roles', route(async (req, res) => {
       `SELECT 1 FROM role_catalog WHERE id=$1 OR (department_id=$2 AND (lower(name)=lower($3) OR lower(role_key)=lower($4)) AND deleted_at IS NULL)`,
       [id, departmentId, name, roleKey]
     );
-    const legacyDuplicate = catalogs.roles.some((record) =>
-      record.legacy && record.departmentId === departmentId &&
-      (record.name.toLowerCase() === name.toLowerCase() || record.roleKey.toLowerCase() === roleKey.toLowerCase())
-    );
-    if (duplicate.rowCount || legacyDuplicate) throw fail('A role with this ID, name, or role key already exists in the department, including in the preserved legacy catalog.', 409);
+    if (duplicate.rowCount) throw fail('A role with this ID, name, or role key already exists in the department.', 409);
     const saved = await client.query(
       `INSERT INTO role_catalog(id,department_id,department,name,role_key,active,created_by,updated_by)
        VALUES($1,$2,$3,$4,$5,$6,$7,$7) RETURNING *`,
@@ -287,10 +276,6 @@ router.put('/departments/:id', route(async (req, res) => {
       const roles = await client.query('SELECT 1 FROM role_catalog WHERE department_id=$1 AND deleted_at IS NULL LIMIT 1', [id]);
       if (users.length || roles.rowCount) throw fail('A department assigned to employees or containing roles cannot be renamed.', 409);
     }
-    const legacyNameConflict = (await readDepartmentRoleCatalogs(client)).departments.some((record) =>
-      record.legacy && normalizeDepartment(record.name).toLowerCase() === normalizeDepartment(name).toLowerCase()
-    );
-    if (legacyNameConflict) throw fail('A preserved legacy department already uses this name; import or reconcile it first.', 409);
     const active = data.active === undefined ? before.active : Boolean(data.active);
     const reason = text(req.body?.reason, 1000);
     if (active !== before.active && !reason) throw fail('A reason is required to change department status.');
@@ -334,11 +319,6 @@ router.put('/roles/:id', route(async (req, res) => {
     if ((DEPARTMENT_ROLE_OPTIONS[before.department] || []).some((item) => item.roleKey === roleKey || item.role.toLowerCase() === name.toLowerCase())) {
       throw fail(`Built-in role '${name}' cannot be used as a custom role.`, 409);
     }
-    const legacyNameConflict = (await readDepartmentRoleCatalogs(client)).roles.some((record) =>
-      record.legacy && record.departmentId === before.department_id &&
-      (record.name.toLowerCase() === name.toLowerCase() || record.roleKey.toLowerCase() === roleKey.toLowerCase())
-    );
-    if (legacyNameConflict) throw fail('A preserved legacy role already uses this name or identifier; import or reconcile it first.', 409);
     if (active !== before.active && !text(req.body?.reason, 1000)) throw fail('A reason is required to change role status.');
     const saved = await client.query(
       `UPDATE role_catalog SET name=$2,role_key=$3,active=$4,version=version+1,updated_by=$5,updated_at=now()
@@ -440,10 +420,7 @@ router.post('/departments/:id/restore', route(async (req, res) => {
     if (!beforeRow || !beforeRow.deleted_at) throw fail('Deleted department not found.', 404);
     assertVersion(version, beforeRow.version, 'Department');
     const duplicate = await client.query('SELECT 1 FROM department_catalog WHERE lower(name)=lower($1) AND deleted_at IS NULL', [beforeRow.name]);
-    const legacyConflict = (await readDepartmentRoleCatalogs(client)).departments.some((record) =>
-      record.legacy && normalizeDepartment(record.name).toLowerCase() === normalizeDepartment(beforeRow.name).toLowerCase()
-    );
-    if (duplicate.rowCount || legacyConflict) throw fail('A department with this name already exists; resolve the conflict before restoring.', 409);
+    if (duplicate.rowCount) throw fail('A department with this name already exists; resolve the conflict before restoring.', 409);
     const saved = await client.query(
       `UPDATE department_catalog SET active=true,deleted_at=NULL,deleted_by=NULL,delete_reason=NULL,
        version=version+1,updated_by=$2,updated_at=now() WHERE id=$1 AND version=$3 RETURNING *`,
@@ -476,11 +453,7 @@ router.post('/roles/:id/restore', route(async (req, res) => {
        AND deleted_at IS NULL`,
       [beforeRow.department_id, beforeRow.name, beforeRow.role_key]
     );
-    const legacyConflict = (await readDepartmentRoleCatalogs(client)).roles.some((record) =>
-      record.legacy && record.departmentId === beforeRow.department_id &&
-      (record.name.toLowerCase() === beforeRow.name.toLowerCase() || record.roleKey.toLowerCase() === beforeRow.role_key.toLowerCase())
-    );
-    if (duplicate.rowCount || legacyConflict) throw fail('A role with this name or identifier already exists; resolve the conflict before restoring.', 409);
+    if (duplicate.rowCount) throw fail('A role with this name or identifier already exists; resolve the conflict before restoring.', 409);
     const saved = await client.query(
       `UPDATE role_catalog SET active=true,deleted_at=NULL,deleted_by=NULL,delete_reason=NULL,
        version=version+1,updated_by=$2,updated_at=now() WHERE id=$1 AND version=$3 RETURNING *`,
@@ -507,8 +480,7 @@ router.get('/role-permissions/:departmentId/:roleId', route(async (req, res) => 
   res.json({
     departmentId, roleId, department: departmentName, roleKey,
     permissions: permission?.permissions || null,
-    version: Number(dedicated.rows[0]?.version || 0),
-    legacy: Boolean(permission?.legacy)
+    version: Number(dedicated.rows[0]?.version || 0)
   });
 }));
 
@@ -537,7 +509,7 @@ router.put('/role-permissions/:departmentId/:roleId', route(async (req, res) => 
     assertVersion(expectedVersion, actualVersion, 'Role permissions');
     const after = {
       departmentId, roleId, department: departmentName, roleKey, permissions: uniquePermissions,
-      version: actualVersion + 1, legacy: false
+      version: actualVersion + 1
     };
     await client.query(
       `INSERT INTO role_permission_catalog(department_id,role_id,department,role_key,permissions,version,updated_by)
@@ -552,158 +524,6 @@ router.put('/role-permissions/:departmentId/:roleId', route(async (req, res) => 
     return { replay: false, body };
   });
   res.json(result.body);
-}));
-
-const permissionIdentityForLegacy = (record, departments, roles) => {
-  const departmentId = String(record.departmentId || stableDepartmentId(record.department, departments));
-  const roleId = String(record.roleId || stableRoleId(record.department, record.roleKey, roles, departments));
-  return permissionAssignmentKey(departmentId, roleId);
-};
-
-router.get('/legacy/preview', route(async (_req, res) => {
-  const legacy = await readLegacyDepartmentRoleSnapshots();
-  const catalogs = await readDepartmentRoleCatalogs();
-  const entries = [];
-  for (const record of Array.isArray(legacy.departmentCatalog) ? legacy.departmentCatalog : []) {
-    const id = departmentRoleLegacyId('department', record);
-    const imported = await getPool().query("SELECT id FROM department_catalog WHERE source_key='departmentCatalog' AND legacy_id=$1", [id]);
-    const conflict = catalogs.departments.some((item) => item.id === id && !item.legacy) ||
-      catalogs.departments.some((item) => !item.legacy && item.name.toLowerCase() === String(record?.name || '').toLowerCase());
-    entries.push({ kind: 'department', key: id, record: { ...record, id }, status: imported.rowCount ? 'already-imported' : conflict ? 'conflict' : 'eligible' });
-  }
-  for (const record of Array.isArray(legacy.roleCatalog) ? legacy.roleCatalog : []) {
-    const id = departmentRoleLegacyId('role', record);
-    const imported = await getPool().query("SELECT id FROM role_catalog WHERE source_key='roleCatalog' AND legacy_id=$1", [id]);
-    const conflict = catalogs.roles.some((item) => item.id === id && !item.legacy) ||
-      catalogs.roles.some((item) => !item.legacy && item.department === normalizeDepartment(record?.department) &&
-        (item.name.toLowerCase() === String(record?.name || '').toLowerCase() || item.roleKey.toLowerCase() === String(record?.roleKey || '').toLowerCase()));
-    entries.push({ kind: 'role', key: id, record: { ...record, id }, status: imported.rowCount ? 'already-imported' : conflict ? 'conflict' : 'eligible' });
-  }
-  for (const record of Array.isArray(legacy.rolePermissions) ? legacy.rolePermissions : []) {
-    const key = permissionIdentityForLegacy(record, catalogs.departments, catalogs.roles);
-    const imported = await getPool().query("SELECT 1 FROM role_permission_catalog WHERE source_key='rolePermissions' AND legacy_id=$1", [key]);
-    const exists = catalogs.permissions.some((item) => permissionAssignmentKey(item.departmentId, item.roleId) === key && !item.legacy);
-    entries.push({ kind: 'permission', key, record, status: imported.rowCount ? 'already-imported' : exists ? 'conflict' : 'eligible' });
-  }
-  res.json({ entries });
-}));
-
-router.post('/legacy/import', route(async (req, res) => {
-  const selected = Array.isArray(req.body?.selected) ? req.body.selected : [];
-  if (!selected.length) throw fail('Select at least one legacy catalog record to import.');
-  const normalizedSelection = [...new Map(selected.filter((item) => item && ['department', 'role', 'permission'].includes(item.kind) && item.key)
-    .map((item) => [`${item.kind}:${item.key}`, { kind: item.kind, key: String(item.key) }])).values()];
-  if (!normalizedSelection.length) throw fail('Selected legacy catalog records are invalid.');
-  const input = { selected: normalizedSelection };
-  const imported = await withTransaction(async (client) => {
-    const claim = await claimIdempotency(client, req, { kind: 'legacy-import', recordId: 'department-role-catalog', action: 'IMPORT', body: input });
-    if (claim.replay) return { replay: true, body: claim.response };
-    const snapshots = await readLegacyDepartmentRoleSnapshots(client);
-    const recordsByKind = {
-      department: (Array.isArray(snapshots.departmentCatalog) ? snapshots.departmentCatalog : []).map((record) => ({ ...record, id: departmentRoleLegacyId('department', record) })),
-      role: (Array.isArray(snapshots.roleCatalog) ? snapshots.roleCatalog : []).map((record) => ({ ...record, id: departmentRoleLegacyId('role', record) })),
-      permission: Array.isArray(snapshots.rolePermissions) ? snapshots.rolePermissions : []
-    };
-    const bySelection = new Map();
-    for (const [kind, records] of Object.entries(recordsByKind)) {
-      for (const record of records) {
-        const key = kind === 'permission'
-          ? permissionIdentityForLegacy(record, (await readDepartmentRoleCatalogs(client)).departments, (await readDepartmentRoleCatalogs(client)).roles)
-          : record.id;
-        bySelection.set(`${kind}:${key}`, record);
-      }
-    }
-    const toImport = normalizedSelection.map((item) => {
-      const record = bySelection.get(`${item.kind}:${item.key}`);
-      if (!record) throw fail(`Legacy ${item.kind} record '${item.key}' no longer exists in the preserved snapshot.`, 409);
-      return { ...item, record };
-    });
-    const importedRecords = [];
-    for (const item of toImport.filter((entry) => entry.kind === 'department')) {
-      const record = item.record;
-      const id = assertValidId(record.id, 'department');
-      const legacyId = id;
-      const existing = await client.query("SELECT id FROM department_catalog WHERE source_key='departmentCatalog' AND legacy_id=$1", [legacyId]);
-      if (existing.rowCount) continue;
-      const name = text(record.name, 120);
-      if (!name || isBuiltInDepartment(name) || normalizeDepartment(name) === 'Admin') throw fail(`Legacy department '${name || id}' is invalid or conflicts with a built-in department.`, 409);
-      const duplicate = await client.query('SELECT 1 FROM department_catalog WHERE id=$1 OR lower(name)=lower($2) AND deleted_at IS NULL', [id, name]);
-      if (duplicate.rowCount) throw fail(`Legacy department '${name}' conflicts with a PostgreSQL record.`, 409);
-      const saved = await client.query(
-        `INSERT INTO department_catalog(id,name,active,source_key,legacy_id,created_by,updated_by)
-         VALUES($1,$2,$3,'departmentCatalog',$4,$5,$5) RETURNING *`,
-        [id, name, record.active !== false, legacyId, String(req.user.id)]
-      );
-      const output = mapDepartment(saved.rows[0]);
-      await audit(client, req, { module: 'departmentCatalog', id, label: name, action: 'LEGACY_IMPORT', reason: 'Admin-selected legacy import.', after: output });
-      importedRecords.push({ kind: item.kind, record: output });
-    }
-    for (const item of toImport.filter((entry) => entry.kind === 'role')) {
-      const record = item.record;
-      const id = assertValidId(record.id, 'role');
-      const legacyId = id;
-      const existing = await client.query("SELECT id FROM role_catalog WHERE source_key='roleCatalog' AND legacy_id=$1", [legacyId]);
-      if (existing.rowCount) continue;
-      const department = normalizeDepartment(record.department);
-      const name = text(record.name, 120);
-      const roleKey = text(record.roleKey, 100).toLowerCase();
-      const catalogs = await readDepartmentRoleCatalogs(client);
-      const departmentId = record.departmentId || stableDepartmentId(department, catalogs.departments);
-      if (!name || !roleKey || !department) throw fail(`Legacy role '${id}' is missing its department, name, or role key.`, 409);
-      await ensureDepartmentReference(client, departmentId, department);
-      if ((DEPARTMENT_ROLE_OPTIONS[department] || []).some((role) => role.roleKey === roleKey || role.role.toLowerCase() === name.toLowerCase())) {
-        throw fail(`Legacy role '${name}' conflicts with a built-in role.`, 409);
-      }
-      const duplicate = await client.query(
-        `SELECT 1 FROM role_catalog WHERE id=$1 OR (department_id=$2 AND (lower(name)=lower($3) OR lower(role_key)=lower($4)) AND deleted_at IS NULL)`,
-        [id, departmentId, name, roleKey]
-      );
-      if (duplicate.rowCount) throw fail(`Legacy role '${name}' conflicts with a PostgreSQL role.`, 409);
-      const saved = await client.query(
-        `INSERT INTO role_catalog(id,department_id,department,name,role_key,active,source_key,legacy_id,created_by,updated_by)
-         VALUES($1,$2,$3,$4,$5,$6,'roleCatalog',$7,$8,$8) RETURNING *`,
-        [id, departmentId, department, name, roleKey, record.active !== false, legacyId, String(req.user.id)]
-      );
-      const output = mapRole(saved.rows[0]);
-      await audit(client, req, { module: 'roleCatalog', id, label: `${department} · ${name}`, action: 'LEGACY_IMPORT', reason: 'Admin-selected legacy import.', after: output });
-      importedRecords.push({ kind: item.kind, record: output });
-    }
-    for (const item of toImport.filter((entry) => entry.kind === 'permission')) {
-      const record = item.record;
-      const catalogs = await readDepartmentRoleCatalogs(client);
-      const key = permissionIdentityForLegacy(record, catalogs.departments, catalogs.roles);
-      const [departmentId, roleId] = key.split('::');
-      const legacyId = key;
-      const existing = await client.query("SELECT 1 FROM role_permission_catalog WHERE source_key='rolePermissions' AND legacy_id=$1", [legacyId]);
-      if (existing.rowCount) continue;
-      const valid = await validateRolePair(client, departmentId, roleId);
-      if (!Array.isArray(record.permissions) || record.permissions.some((permission) => !ALLOWED_PERMISSION_KEYS.includes(permission))) {
-        throw fail(`Legacy permissions '${key}' contain invalid permission identifiers.`, 409);
-      }
-      if (resolveRolePermission(valid.catalogs, departmentId, roleId) && !resolveRolePermission(valid.catalogs, departmentId, roleId).legacy) {
-        throw fail(`Legacy permissions '${key}' conflict with a PostgreSQL permission record.`, 409);
-      }
-      const permissions = [...new Set(record.permissions)];
-      const saved = await client.query(
-        `INSERT INTO role_permission_catalog(department_id,role_id,department,role_key,permissions,version,source_key,legacy_id,updated_by)
-         VALUES($1,$2,$3,$4,$5::jsonb,1,'rolePermissions',$6,$7)
-         ON CONFLICT(department_id,role_id) DO NOTHING RETURNING *`,
-        [departmentId, roleId, valid.departmentName, valid.roleKey, JSON.stringify(permissions), legacyId, String(req.user.id)]
-      );
-      if (!saved.rowCount) throw fail(`Legacy permissions '${key}' conflict with a PostgreSQL permission record.`, 409);
-      const output = {
-        departmentId, roleId, department: valid.departmentName, roleKey: valid.roleKey,
-        permissions, version: 1
-      };
-      await audit(client, req, { module: 'rolePermissions', id: key, label: `${valid.departmentName} · ${valid.roleKey}`, action: 'LEGACY_IMPORT', reason: 'Admin-selected legacy import.', after: output });
-      importedRecords.push({ kind: item.kind, record: output });
-    }
-    if (!importedRecords.length) throw fail('The selected catalog records were already imported.', 409);
-    const body = { imported: importedRecords, legacySnapshotPreserved: true };
-    await completeIdempotency(client, claim.token, body);
-    return { replay: false, body };
-  });
-  res.status(imported.replay ? 200 : 201).json(imported.body);
 }));
 
 export default router;

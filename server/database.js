@@ -62,9 +62,10 @@ export const runMigrations = async (targetPool = getPool()) => {
     const db = targetPool;
 
     if (process.env.ERP_TEST_MODE === '1') {
+        const expectedDatabase = process.env.ERP_TEST_DATABASE_NAME || 'vyavastha_test';
         const identity = await db.query('SELECT current_database() AS name');
-        if (identity.rows[0]?.name !== 'vyavastha_test') {
-            throw new Error('Refusing test-mode database operation: current_database() must be exactly vyavastha_test.');
+        if (identity.rows[0]?.name !== expectedDatabase) {
+            throw new Error(`Refusing test-mode database operation: current_database() must be exactly ${expectedDatabase}.`);
         }
     }
 

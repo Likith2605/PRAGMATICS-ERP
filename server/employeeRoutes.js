@@ -3,8 +3,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { getPool } from './database.js';
 import { requireAdmin, safeAuditValues } from './auth.js';
 import { hasPermissionForRole, normalizeDepartment, validateEmployeeAssignments, DEPARTMENT_ROLE_OPTIONS } from './departmentAccess.js';
-import { getLegacyEmployeeRecords, employeeDirectoryReferences, employeeRecordFromRow, publicEmployee } from './employeeStore.js';
-import { hashEmployeePassword, hashLegacyEmployeePassword } from './employeeCredentials.js';
+import { employeeDirectoryReferences, employeeRecordFromRow, publicEmployee } from './employeeStore.js';
+import { hashEmployeePassword } from './employeeCredentials.js';
 import { validateEmployeeCatalogAssignments } from './departmentRoleCatalogStore.js';
 
 const router = express.Router();
@@ -126,8 +126,6 @@ const normalizeEmployee = (input, existing = {}) => {
 
 const auditView = (employee) => publicEmployee(employee);
 const databaseRecord = (row) => employeeRecordFromRow(row);
-const legacyIdentity = (employee) => text(employee?.id || employee?.employeeId, 120);
-
 router.get('/', requireEmployeeView, async (req, res) => {
   const includeDeleted = isAdmin(req) && req.query.includeDeleted === '1';
   const result = await getPool().query(
@@ -143,73 +141,6 @@ router.get('/directory', requireEmployeePicker, async (_req, res) => {
       id, employeeId, name, department, designation, mobile
     }))
   });
-});
-
-router.get('/legacy/preview', requireAdmin, async (_req, res) => {
-  const [legacy, current] = await Promise.all([
-    getLegacyEmployeeRecords(),
-    getPool().query('SELECT id,employee_id,email FROM employees')
-  ]);
-  const existing = new Set(current.rows.flatMap((row) => [row.id, row.employee_id, row.email].filter(Boolean).map((value) => String(value).toLowerCase())));
-  const entries = legacy.map((employee) => {
-    const identity = legacyIdentity(employee);
-    const duplicated = [identity, employee?.employeeId, employee?.email].filter(Boolean).some((value) => existing.has(String(value).toLowerCase()));
-    return {
-      key: identity,
-      employee: auditView(employee),
-      status: duplicated ? 'already-imported' : 'eligible'
-    };
-  });
-  res.json({ entries });
-});
-
-router.post('/legacy/import', requireAdmin, async (req, res) => {
-  const selected = Array.isArray(req.body?.selected) ? [...new Set(req.body.selected.map((value) => text(value, 120)).filter(Boolean))] : [];
-  if (!selected.length || selected.some((id) => !ID_PATTERN.test(id))) return res.status(400).json({ error: 'Select one or more valid legacy employee IDs.' });
-  const client = await getPool().connect();
-  try {
-    await client.query('BEGIN');
-    const token = requireToken(req);
-    const claimed = await claimToken(client, token, 'IMPORT', selected.join(','), requestHash({ selected }));
-    if (claimed.replay) {
-      await client.query('COMMIT');
-      return res.json(claimed.response);
-    }
-    const legacy = await getLegacyEmployeeRecords(client);
-    const imported = [];
-    for (const key of selected) {
-      const source = legacy.find((employee) => legacyIdentity(employee) === key);
-      if (!source) throw Object.assign(new Error(`Legacy employee '${key}' was not found.`), { status: 404 });
-      const employee = normalizeEmployee(source);
-      await client.query("SELECT pg_advisory_xact_lock(hashtext('employee-assignment-catalog'))");
-      const validationError = await validateAssignmentCatalogs(employee, client);
-      if (validationError) throw Object.assign(new Error(`${employee.employeeId}: ${validationError}`), { status: 400 });
-      if (isManagedEmployee(employee, req)) throw Object.assign(new Error('The server-managed Administrator account cannot be imported.'), { status: 409 });
-      if (employee.email && !source.password) throw Object.assign(new Error(`${employee.employeeId}: a login password is required before importing this account.`), { status: 400 });
-      const passwordHash = source.password ? await hashLegacyEmployeePassword(source.password) : '';
-      const row = await client.query(
-        `INSERT INTO employees(id,employee_id,name,email,password_hash,active,department,role,role_key,mobile,designation,joined_date,department_assignments,payload,version,source_key,legacy_id,created_by,updated_by)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14::jsonb,1,'erp_state/employees',$15,$16,$16)
-         RETURNING *`,
-        [employee.id || `emp-${randomUUID()}`, employee.employeeId, employee.name, employee.email, passwordHash, employee.active, employee.department, employee.role, employee.roleKey,
-          employee.mobile, employee.designation, employee.joinedDate, JSON.stringify(employee.departmentAssignments), JSON.stringify(employee.payload), key, req.user.id]
-      );
-      const record = databaseRecord(row.rows[0]);
-      await audit(client, req, record, 'IMPORT', 'Administrator selected legacy employee import.', null, auditView(record));
-      imported.push(auditView(record));
-    }
-    const response = { imported };
-    await completeToken(client, token, response);
-    await client.query('COMMIT');
-    return res.status(201).json(response);
-  } catch (error) {
-    await client.query('ROLLBACK');
-    if (error.status) return res.status(error.status).json({ error: error.message });
-    if (error.code === '23505') return res.status(409).json({ error: 'Employee ID or login email conflicts with an existing employee.' });
-    throw error;
-  } finally {
-    client.release();
-  }
 });
 
 router.get('/:employeeId/history', requireAdmin, async (req, res) => {

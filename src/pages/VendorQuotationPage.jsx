@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { NEUTRAL_LOGO_DATA_URI as defaultLogoUrl } from '../utils/companyBranding.js';
 import { useCompanyBranding } from '../utils/companyBranding.js';
-import { hasPermission, isAdmin, getCurrentUserInfo } from '../utils/permissions.js';
+import { hasPermission, isAdmin } from '../utils/permissions.js';
 import {
   QUOTATION_STATUS,
   QUOTATION_ACCEPTED_STATUSES,
@@ -15,13 +15,23 @@ import {
   getPOForQuotation,
   getSalesOrderByRef
 } from '../utils/workflowService.js';
-import { createProcurementRecord, deleteProcurementRecord, listProcurementRecords, reserveProcurementNumber, updateProcurementRecord } from '../services/procurementIntakeApi.js';
+import {
+  createProcurementRecord,
+  createVendorEnquiryFollowup,
+  deleteProcurementRecord,
+  listProcurementRecords,
+  reserveProcurementNumber,
+  requestVendorQuotationRevision,
+  submitVendorQuotationRevision,
+  updateProcurementRecord
+} from '../services/procurementIntakeApi.js';
 import { listMasters } from '../services/masterApi.js';
-import ProcurementMigrationReview from '../components/ProcurementMigrationReview.jsx';
+import { approveVendorQuotation, rejectVendorQuotation } from '../services/vendorQuotationApproval.js';
 import VendorMasterAutocomplete from '../components/VendorMasterAutocomplete.jsx';
 import RecordSearchBar from '../components/RecordSearchBar.jsx';
 import { filterMaterialRecords } from '../utils/historySearch.js';
 import { enrichCustomerDetails } from '../utils/customerMaster.js';
+import './vendor-quotation.css';
 import {
   getQuotationFormVendorChoices,
   hasPendingEnquiryVendor,
@@ -32,6 +42,7 @@ import {
 const STATUS_COLORS = {
   Received: { bg: '#eff6ff', color: '#1d4ed8' },
   Accepted: { bg: '#f0fdf4', color: '#166534' },
+  Approved: { bg: '#f0fdf4', color: '#166534' },
   'PO Created': { bg: '#ecfdf5', color: '#065f46' },
   Ordered: { bg: '#ecfdf5', color: '#065f46' },
   Rejected: { bg: '#fef2f2', color: '#991b1b' },
@@ -59,6 +70,7 @@ const VendorQuotationPage = () => {
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const canCreate = hasPermission('purchase_request.create') || hasPermission('purchase_request.approve');
+  const canFollowup = isAdmin() || hasPermission('vendor_quotation.revision');
   /* Quotations are recorded by Purchase but approved only by the Admin. */
   const canApprove = isAdmin();
 
@@ -68,6 +80,7 @@ const VendorQuotationPage = () => {
   const [creating, setCreating] = useState(false);
   const [selectedEnquiry, setSelectedEnquiry] = useState(null);
   const [editingQuotation, setEditingQuotation] = useState(null);
+  const [revisingQuotation, setRevisingQuotation] = useState(false);
   const [vqItems, setVqItems] = useState([]);
   const [vendorName, setVendorName] = useState('');
   const [vendorId, setVendorId] = useState('');
@@ -85,6 +98,11 @@ const VendorQuotationPage = () => {
   const [compareList, setCompareList] = useState([]);
   const [viewDetail, setViewDetail] = useState(null);
   const [vendorMasterError, setVendorMasterError] = useState('');
+  const [followupQuotation, setFollowupQuotation] = useState(null);
+  const [followupVendor, setFollowupVendor] = useState(null);
+  const [followupReason, setFollowupReason] = useState('');
+  const [followupLines, setFollowupLines] = useState([]);
+  const [followupBusy, setFollowupBusy] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -121,6 +139,7 @@ const VendorQuotationPage = () => {
 
   const handleSelectEnquiry = (enq) => {
     setEditingQuotation(null);
+    setRevisingQuotation(false);
     setSelectedEnquiry(enq);
     // A stale preview link or legacy route can still open a completed enquiry.
     // Keep its vendor details visible instead of rendering blank fields.
@@ -134,13 +153,16 @@ const VendorQuotationPage = () => {
     setEnquiryVendorChoices(choices);
     setSelectedVendorKey(enquiryVendor.key);
     setVqItems((enq.items || []).map((it) => ({
+      sourceLineNumber: it.sourceLineNumber,
+      allocatedQty: Number(it.allocatedQty) || Number(it.shortageQty) || Number(it.requiredQty) || 0,
       materialId: it.materialId,
       materialCode: it.materialCode || '',
       materialName: it.materialName,
       description: it.description || '',
+      specification: it.specification || it.specifications || '',
       unit: it.unit,
-      requiredQty: it.shortageQty || it.requiredQty,
-      quotedQty: it.shortageQty || it.requiredQty,
+      requiredQty: Number(it.allocatedQty) || Number(it.shortageQty) || Number(it.requiredQty) || 0,
+      quotedQty: Number(it.allocatedQty) || Number(it.shortageQty) || Number(it.requiredQty) || 0,
       unitPrice: '',
       discount: 0,
       taxPct: 0,
@@ -178,13 +200,14 @@ const VendorQuotationPage = () => {
     setVendorEmail(vendor.email || '');
   };
 
-  const handleEditQuotation = (quotation) => {
+  const handleEditQuotation = (quotation, asRevision = false) => {
     const enquiry = enquiries.find((entry) => entry.enquiryNumber === quotation.enquiryNumber);
     if (!enquiry) {
       alert(`Vendor Enquiry ${quotation.enquiryNumber} could not be found.`);
       return;
     }
     setEditingQuotation(quotation);
+    setRevisingQuotation(asRevision);
     setSelectedEnquiry(enquiry);
     setEnquiryVendorChoices([]);
     setSelectedVendorKey('');
@@ -224,6 +247,7 @@ const VendorQuotationPage = () => {
   const handleBackToList = () => {
     setCreating(false);
     setEditingQuotation(null);
+    setRevisingQuotation(false);
     setSelectedEnquiry(null);
     setViewDetail(null);
   };
@@ -256,6 +280,62 @@ const VendorQuotationPage = () => {
     if (validItems.length === 0) return alert('Enter unit price for at least one material.');
     try {
       setBusy(true);
+      const lines = validItems.map((it) => {
+        const quotedQty = Number(it.quotedQty) || Number(it.requiredQty) || 0;
+        const unitPrice = Number(it.unitPrice) || 0;
+        const taxPct = Number(it.taxPct ?? it.tax) || 0;
+        const discount = Number(it.discount) || 0;
+        const lineTotal = Number(it.totalPrice) || quotedQty * unitPrice;
+        return {
+          ...it,
+          quotedQty,
+          unitPrice,
+          taxPct,
+          taxAmount: Number(it.taxAmount) || lineTotal * taxPct / 100,
+          discount,
+          discountAmount: Number(it.discountAmount) || 0,
+          totalPrice: lineTotal,
+          deliveryDays: Number(it.deliveryDays) || Number(deliveryDays) || 0,
+          deliveryDate: it.deliveryDate || validItems[0]?.deliveryDate || '',
+          paymentTerms: it.paymentTerms || paymentTerms.trim()
+        };
+      });
+      const subtotal = lines.reduce((sum, item) => sum + item.quotedQty * item.unitPrice, 0);
+      const discountAmount = lines.reduce((sum, item) => sum + (Number(item.discountAmount) || 0), 0);
+      const taxAmount = lines.reduce((sum, item) => sum + item.taxAmount, 0);
+      if (revisingQuotation) {
+        const revised = {
+          ...editingQuotation,
+          vendorId,
+          vendorName: vendorName.trim(),
+          vendorContact: vendorContact.trim(),
+          vendorEmail: vendorEmail.trim(),
+          items: lines,
+          subtotal,
+          totalAmount,
+          discountAmount,
+          taxAmount,
+          totalWithTax: totalAmount + taxAmount,
+          deliveryDays: Number(deliveryDays) || 0,
+          deliveryDate: lines[0]?.deliveryDate || '',
+          paymentTerms: paymentTerms.trim(),
+          validity: validity.trim(),
+          quotationDate,
+          otherTerms: otherTerms.trim(),
+          remarks: vqRemarks.trim(),
+          status: QUOTATION_STATUS.RECEIVED
+        };
+        await submitVendorQuotationRevision(
+          editingQuotation.quotationNumber,
+          revised,
+          editingQuotation.version,
+          `vendor-quotation-revision:${crypto.randomUUID()}`
+        );
+        setBusy(false);
+        setQuotations(await listProcurementRecords('vendorQuotation'));
+        handleBackToList();
+        return;
+      }
       if (editingQuotation) {
         const subtotal = validItems.reduce((sum, item) => sum + (Number(item.quotedQty) || 0) * (Number(item.unitPrice) || 0), 0);
         const discountAmount = validItems.reduce((sum, item) => sum + (Number(item.discountAmount) || 0), 0);
@@ -287,17 +367,6 @@ const VendorQuotationPage = () => {
         return updated;
       }
       const quotationNumber = await reserveProcurementNumber('vendorQuotation');
-      const lines = validItems.map((it) => {
-        const quotedQty = Number(it.quotedQty) || Number(it.requiredQty) || 0;
-        const unitPrice = Number(it.unitPrice) || 0;
-        const taxPct = Number(it.taxPct ?? it.tax) || 0;
-        const discount = Number(it.discount) || 0;
-        const lineTotal = Number(it.totalPrice) || quotedQty * unitPrice;
-        return { ...it, quotedQty, unitPrice, taxPct, taxAmount: Number(it.taxAmount) || lineTotal * taxPct / 100, discount, discountAmount: Number(it.discountAmount) || 0, totalPrice: lineTotal, deliveryDays: Number(it.deliveryDays) || Number(deliveryDays) || 0, deliveryDate: it.deliveryDate || validItems[0]?.deliveryDate || '', paymentTerms: it.paymentTerms || paymentTerms.trim() };
-      });
-      const subtotal = lines.reduce((sum, item) => sum + item.quotedQty * item.unitPrice, 0);
-      const discountAmount = lines.reduce((sum, item) => sum + item.quotedQty * item.unitPrice * item.discount / 100, 0);
-      const taxAmount = lines.reduce((sum, item) => sum + item.taxAmount, 0);
       const record = {
         quotationNumber, enquiryNumber: selectedEnquiry.enquiryNumber, indentNumber: selectedEnquiry.indentNumber || '',
         soNumber: selectedEnquiry.soNumber || '', projectId: selectedEnquiry.projectId || '', customer: selectedEnquiry.customer || '',
@@ -346,15 +415,8 @@ const VendorQuotationPage = () => {
     }
     if (!window.confirm(`Approve vendor quotation ${quotationNumber}? This will reject other quotations for the same enquiry.`)) return;
     try {
-      const info = getCurrentUserInfo();
       const selected = quotations.find((q) => q.quotationNumber === quotationNumber);
-      const now = new Date();
-      await updateProcurementRecord('vendorQuotation', quotationNumber, {
-        status: QUOTATION_STATUS.ACCEPTED,
-        acceptedBy: info.employee?.name || info.auth?.username || 'Administrator',
-        acceptedDate: now.toISOString().slice(0, 10),
-        acceptedTime: now.toTimeString().slice(0, 8)
-      }, selected.version);
+      await approveVendorQuotation(selected);
       const vq = quotations.find((q) => q.quotationNumber === quotationNumber);
       if (!vq) return;
       setQuotations(await listProcurementRecords('vendorQuotation'));
@@ -444,12 +506,67 @@ const VendorQuotationPage = () => {
       return;
     }
     if (!window.confirm(`Reject vendor quotation ${quotationNumber}?`)) return;
+    const rejectionReason = window.prompt(`Enter a reason for rejecting ${quotationNumber}:`);
+    if (!rejectionReason?.trim()) return;
     try {
       const selected = quotations.find((q) => q.quotationNumber === quotationNumber);
-      await updateProcurementRecord('vendorQuotation', quotationNumber, { status: QUOTATION_STATUS.REJECTED }, selected.version);
+      await rejectVendorQuotation(selected, rejectionReason);
       setQuotations(await listProcurementRecords('vendorQuotation'));
     } catch (err) {
       alert(err.message);
+    }
+  };
+
+  const handleBeginRevision = async (quotation) => {
+    if (!canFollowup || quotation.status !== 'Rejected') return;
+    const reason = window.prompt(`What should the vendor revise for ${quotation.quotationNumber}?`);
+    if (!reason?.trim()) return;
+    try {
+      await requestVendorQuotationRevision(quotation.quotationNumber, reason);
+      handleEditQuotation(quotation, true);
+    } catch (error) {
+      alert(error.message);
+    }
+  };
+
+  const handleBeginFollowup = (quotation) => {
+    const lines = (quotation.items || []).map((item, index) => ({
+      sourceLineNumber: Number(item.sourceLineNumber || item.indentLineNumber || index + 1),
+      quantity: Number(item.quotedQty || item.requiredQty || 0),
+      selected: false,
+      item
+    }));
+    setFollowupQuotation(quotation);
+    setFollowupVendor(null);
+    setFollowupReason('');
+    setFollowupLines(lines);
+  };
+
+  const handleCreateFollowup = async () => {
+    const selected = followupLines.filter((line) => line.selected && Number(line.quantity) > 0);
+    if (!followupQuotation || !followupVendor || !followupReason.trim() || !selected.length) {
+      alert('Select another Vendor Master vendor, at least one material quantity, and the reason for changing vendors.');
+      return;
+    }
+    try {
+      setFollowupBusy(true);
+      await createVendorEnquiryFollowup(
+        followupQuotation.enquiryNumber,
+        followupQuotation.quotationNumber,
+        followupReason.trim(),
+        String(followupVendor.id || followupVendor.vendorCode || followupVendor.seq || ''),
+        selected.map(({ sourceLineNumber, quantity }) => ({ sourceLineNumber, quantity: Number(quantity) })),
+        `vendor-enquiry-followup:${crypto.randomUUID()}`
+      );
+      setEnquiries(await listProcurementRecords('vendorEnquiry'));
+      setFollowupQuotation(null);
+      setFollowupVendor(null);
+      setFollowupLines([]);
+      setFollowupReason('');
+    } catch (error) {
+      alert(error.message);
+    } finally {
+      setFollowupBusy(false);
     }
   };
 
@@ -482,7 +599,7 @@ const VendorQuotationPage = () => {
     if (!action) return;
     if (action === 'viewPreview') {
       handleViewPreview(vq);
-    } else if (action === 'edit' && canCreate && vq.status === QUOTATION_STATUS.RECEIVED && !isConvertedQuotation(vq)) {
+    } else if (action === 'edit' && canCreate && vq.status === QUOTATION_STATUS.DRAFT && !isConvertedQuotation(vq)) {
       handleEditQuotation(vq);
     } else if (action === 'createPO') {
       handleCreatePO(vq.quotationNumber);
@@ -504,12 +621,12 @@ const VendorQuotationPage = () => {
 
   if (creating && selectedEnquiry) {
     return (
-      <div className="page-section">
+      <div className="page-section vendor-quotation-page">
         <div className="page-header">
           <div>
-            <h1>{editingQuotation ? 'Edit Vendor Quotation' : 'Receive Vendor Quotation'}</h1>
+            <h1>{revisingQuotation ? 'Submit Vendor Quotation Revision' : editingQuotation ? 'Edit Vendor Quotation' : 'Receive Vendor Quotation'}</h1>
             <p className="page-description">
-              {editingQuotation ? `Quotation: ${editingQuotation.quotationNumber}` : `Enquiry: ${selectedEnquiry.enquiryNumber}`}
+              {editingQuotation ? `${revisingQuotation ? 'Revision for ' : 'Quotation: '}${editingQuotation.quotationNumber}` : `Enquiry: ${selectedEnquiry.enquiryNumber}`}
             </p>
           </div>
           <div className="header-actions">
@@ -589,8 +706,8 @@ const VendorQuotationPage = () => {
             <div className="section-heading">
               <h3>Quoted Prices</h3>
             </div>
-            <div className="history-table-wrapper">
-              <table className="history-table">
+            <div className="history-table-wrapper vq-table-wrapper">
+              <table className="history-table vq-items-table">
                 <thead>
                   <tr>
                     <th>SL.No</th>
@@ -685,7 +802,7 @@ const VendorQuotationPage = () => {
           </div>
 
           <div className="form-actions" style={{ marginTop: '20px' }}>
-            <button type="button" className="button-primary" onClick={handleCreateVQ} disabled={busy}>{busy ? 'Saving...' : editingQuotation ? 'Update Vendor Quotation' : 'Save Vendor Quotation'}</button>
+            <button type="button" className="button-primary" onClick={handleCreateVQ} disabled={busy}>{busy ? 'Saving...' : revisingQuotation ? 'Submit Revision for Admin Review' : editingQuotation ? 'Update Vendor Quotation' : 'Save Vendor Quotation'}</button>
             <button type="button" className="button-secondary" onClick={handleBackToList}>Cancel</button>
           </div>
         </div>
@@ -694,7 +811,7 @@ const VendorQuotationPage = () => {
   }
 
   return (
-    <div className="page-section">
+    <div className="page-section vendor-quotation-page">
       <div className="page-header">
         <div>
           <h1>Vendor Quotations</h1>
@@ -709,12 +826,6 @@ const VendorQuotationPage = () => {
         </div>
       </div>
       {vendorMasterError && <div role="alert" className="form-error">{vendorMasterError}</div>}
-      <ProcurementMigrationReview kinds={['purchaseIndent', 'vendorEnquiry', 'vendorQuotation']} onImported={async (kind) => {
-        if (kind === 'vendorEnquiry') setEnquiries(await listProcurementRecords(kind));
-        if (kind === 'vendorQuotation') setQuotations(await listProcurementRecords(kind));
-        if (kind === 'purchaseIndent') await listProcurementRecords(kind);
-      }} />
-
       {/* Enquiries Ready for VQ */}
       {sentEnquiries.length > 0 && (
         <div className="content-block">
@@ -725,8 +836,8 @@ const VendorQuotationPage = () => {
             </div>
             <span className="count-badge">{sentEnquiries.length} Enquiries</span>
           </div>
-          <div className="history-table-wrapper">
-            <table className="history-table">
+          <div className="history-table-wrapper vq-table-wrapper">
+            <table className="history-table vq-enquiry-table">
               <thead>
                 <tr>
                   <th>Enquiry No</th>
@@ -763,6 +874,91 @@ const VendorQuotationPage = () => {
         </div>
       )}
 
+      {quotations.some((quotation) => quotation.status === 'Rejected') && (
+        <div className="content-block">
+          <div className="block-header">
+            <div>
+              <h2>Rejected Vendor Quotations</h2>
+              <p className="section-description">Review the rejection and choose a follow-up action. Purchase cannot approve quotations.</p>
+            </div>
+            <span className="count-badge">{quotations.filter((quotation) => quotation.status === 'Rejected').length} Rejected</span>
+          </div>
+          <div className="history-table-wrapper vq-table-wrapper">
+            <table className="history-table vq-history-table">
+              <thead><tr>
+                <th>Quotation</th><th>Vendor</th><th>Enquiry / Indent</th>
+                <th>Rejection Reason</th><th>Actions</th>
+              </tr></thead>
+              <tbody>
+                {quotations.filter((quotation) => quotation.status === 'Rejected').map((quotation) => (
+                  <tr key={quotation.quotationNumber}>
+                    <td><strong>{quotation.quotationNumber}</strong><div><StatusBadge status={quotation.status} /></div></td>
+                    <td>{quotation.vendorName}</td>
+                    <td>{quotation.enquiryNumber}<div className="vq-secondary-text">{quotation.indentNumber || '—'}</div></td>
+                    <td>{quotation.rejectionReason || 'No reason recorded'}</td>
+                    <td>
+                      <div className="vq-action-stack">
+                        <button type="button" className="button-secondary button-small" onClick={() => setViewDetail(quotation.quotationNumber)}>View</button>
+                        {canFollowup && <button type="button" className="button-primary button-small" onClick={() => handleBeginRevision(quotation)}>Request Revision from Same Vendor</button>}
+                        {canFollowup && <button type="button" className="button-secondary button-small" onClick={() => handleBeginFollowup(quotation)}>Create Follow-up Enquiry with Another Vendor</button>}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {followupQuotation && (
+        <section className="content-block" aria-labelledby="vq-followup-title">
+          <div className="block-header">
+            <div>
+              <h2 id="vq-followup-title">Create Follow-up Enquiry</h2>
+              <p className="section-description">Rejected quotation {followupQuotation.quotationNumber}; select only the material lines to transfer to another vendor.</p>
+            </div>
+            <button type="button" className="button-secondary" onClick={() => setFollowupQuotation(null)}>Cancel</button>
+          </div>
+          <div className="section-grid">
+            <div className="field-group">
+              <label>Alternate Vendor from Vendor Master *</label>
+              <VendorMasterAutocomplete
+                className="action-select"
+                value={followupVendor?.name || ''}
+                onChange={(name) => {
+                  if (!followupVendor || followupVendor.name !== name) setFollowupVendor(null);
+                }}
+                onSelect={setFollowupVendor}
+                placeholder="Search another vendor..."
+              />
+            </div>
+            <div className="field-group">
+              <label>Reason for changing vendor *</label>
+              <textarea className="action-select" rows={2} value={followupReason} onChange={(event) => setFollowupReason(event.target.value)} />
+            </div>
+          </div>
+          <div className="history-table-wrapper vq-table-wrapper">
+            <table className="history-table">
+              <thead><tr><th>Select</th><th>Material</th><th>Required / Quoted Qty</th><th>Follow-up Qty</th></tr></thead>
+              <tbody>
+                {followupLines.map((line, index) => (
+                  <tr key={`${line.sourceLineNumber}-${index}`}>
+                    <td><input aria-label={`Select ${line.item.materialName || 'material'} line`} type="checkbox" checked={line.selected} onChange={(event) => setFollowupLines((rows) => rows.map((row, rowIndex) => rowIndex === index ? { ...row, selected: event.target.checked } : row))} /></td>
+                    <td>{line.item.materialName || line.item.materialCode || line.item.materialId}</td>
+                    <td>{line.item.quotedQty || line.item.requiredQty || line.item.allocatedQty || 0}</td>
+                    <td><input className="action-select" type="number" min="0" max={line.item.quotedQty || line.item.requiredQty || line.item.allocatedQty} value={line.quantity} disabled={!line.selected} onChange={(event) => setFollowupLines((rows) => rows.map((row, rowIndex) => rowIndex === index ? { ...row, quantity: event.target.value } : row))} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="form-actions">
+            <button type="button" className="button-primary" onClick={handleCreateFollowup} disabled={followupBusy}>{followupBusy ? 'Creating...' : 'Create Follow-up Enquiry'}</button>
+          </div>
+        </section>
+      )}
+
       {/* Compare Section */}
       {compareList.length >= 2 && (
         <div className="content-block">
@@ -776,15 +972,15 @@ const VendorQuotationPage = () => {
               <span className="count-badge">{compareList.length} Selected</span>
             </div>
           </div>
-          <div className="history-table-wrapper">
-            <table className="history-table">
+          <div className="history-table-wrapper vq-table-wrapper">
+            <table className="history-table vq-comparison-table">
               <thead>
                 <tr>
                   <th>Vendor</th>
                   <th>Quotation No</th>
                   {compareList[0]?.items?.map((it, idx) => <th key={idx}>{it.materialName}</th>)}
-                  <th>Total Amount</th>
-                  <th>Delivery</th>
+                  <th className="vq-total-cell">Total Amount</th>
+                  <th className="vq-delivery-cell">Delivery</th>
                   <th>Payment</th>
                   <th>Action</th>
                 </tr>
@@ -795,19 +991,21 @@ const VendorQuotationPage = () => {
                     <td><strong>{vq.vendorName}</strong></td>
                     <td>{vq.quotationNumber}</td>
                     {vq.items?.map((it, idx) => (
-                      <td key={idx}>₹{Number(it.unitPrice || 0).toFixed(2)} x {it.quotedQty}</td>
+                      <td key={idx} className="vq-comparison-item-cell">₹{Number(it.unitPrice || 0).toFixed(2)} x {it.quotedQty}</td>
                     ))}
-                    <td style={{ fontWeight: 700 }}>₹{Number(vq.totalAmount || 0).toFixed(2)}</td>
-                    <td>{vq.deliveryDays || '-'} days</td>
+                    <td className="vq-total-cell">₹{Number(vq.totalAmount || 0).toFixed(2)}</td>
+                    <td className="vq-delivery-cell">{Number(vq.deliveryDays) > 0 ? `${vq.deliveryDays} days` : '—'}</td>
                     <td>{vq.paymentTerms || '-'}</td>
                     <td>
-                      {vq.status === 'Accepted' ? (
-                        <span style={{ color: '#16a34a', fontWeight: 600 }}>Accepted</span>
-                      ) : canApprove ? (
+                      {['Accepted', 'Approved'].includes(vq.status) ? (
+                        <span style={{ color: '#16a34a', fontWeight: 600 }}>Approved</span>
+                      ) : vq.status === 'Rejected' ? (
+                        <span style={{ color: '#991b1b', fontWeight: 600 }}>Rejected</span>
+                      ) : canApprove && vq.status === 'Received' ? (
                         <button type="button" className="button-small" style={{ background: '#16a34a', color: '#ffffff', borderColor: '#15803d' }} onClick={() => handleAccept(vq.quotationNumber)}>Approve</button>
-                      ) : (
+                      ) : vq.status === 'Received' ? (
                         <span style={{ color: '#64748b', fontSize: '12px' }}>Awaiting Admin approval</span>
-                      )}
+                      ) : <StatusBadge status={vq.status} />}
                     </td>
                   </tr>
                 ))}
@@ -844,20 +1042,17 @@ const VendorQuotationPage = () => {
         ) : filteredQuotations.length === 0 ? (
           <div className="empty-state"><h3>No vendor quotations match your search</h3><p>Clear the search to see all quotations.</p></div>
         ) : (
-          <div className="history-table-wrapper">
-            <table className="history-table">
+          <div className="history-table-wrapper vq-table-wrapper">
+            <table className="history-table vq-history-table">
               <thead>
                 <tr>
-                  <th>Date</th>
-                  <th>VQ No</th>
-                  <th>Enquiry</th>
-                  <th>Indent</th>
-                  <th>Sales Order</th>
-                  <th>Project ID</th>
+                  <th>Quotation</th>
+                  <th>Enquiry / Indent</th>
+                  <th>Sales Order / Project</th>
                   <th>Vendor</th>
-                  <th>Materials</th>
-                  <th>Total</th>
-                  <th>Delivery</th>
+                  <th className="vq-count-cell">Items</th>
+                  <th className="vq-total-cell">Total</th>
+                  <th className="vq-delivery-cell">Delivery</th>
                   <th>Status</th>
                   <th>PO</th>
                   <th>Action</th>
@@ -869,65 +1064,74 @@ const VendorQuotationPage = () => {
                   const canCreatePO = canCreatePOFromQuotation(vq.quotationNumber).allowed;
                   return (
                   <tr key={vq.quotationNumber}>
-                    <td>{dateOnly(vq.quotationDate || vq.createdAt) || '-'}</td>
-                    <td><strong>{vq.quotationNumber}</strong></td>
-                    <td>{vq.enquiryNumber}</td>
-                    <td>{vq.indentNumber || '-'}</td>
-                    <td>{vq.soNumber || '-'}</td>
-                    <td>{vq.projectId || '-'}</td>
-                    <td>{vq.vendorName}</td>
-                    <td>{vq.items?.length || 0}</td>
-                    <td style={{ fontWeight: 600 }}>₹{Number(vq.totalAmount || 0).toFixed(2)}</td>
-                    <td>{vq.deliveryDays || '-'} days</td>
+                    <td className="vq-quotation-cell">
+                      <strong className="vq-id-value">{vq.quotationNumber}</strong>
+                      <small className="vq-secondary-text">{dateOnly(vq.quotationDate || vq.createdAt) || '—'}</small>
+                    </td>
+                    <td className="vq-id-cell">
+                      <span>{vq.enquiryNumber || '—'}</span>
+                      <small className="vq-secondary-text">{vq.indentNumber || '—'}</small>
+                    </td>
+                    <td className="vq-id-cell">
+                      <span>{vq.soNumber || '—'}</span>
+                      <small className="vq-secondary-text">{vq.projectId || '—'}</small>
+                    </td>
+                    <td className="vq-vendor-cell" title={vq.vendorName}>
+                      <span className="vq-vendor-name">{vq.vendorName}</span>
+                    </td>
+                    <td className="vq-count-cell">{vq.items?.length || 0}</td>
+                    <td className="vq-total-cell">₹ {Number(vq.totalAmount || 0).toFixed(2)}</td>
+                    <td className="vq-delivery-cell">{Number(vq.deliveryDays) > 0 ? `${vq.deliveryDays} days` : '—'}</td>
                     <td>
                       <StatusBadge status={vq.status} />
                       {vq.status === QUOTATION_STATUS.RECEIVED && !canApprove && (
-                        <div style={{ fontSize: '10px', color: '#64748b', marginTop: '2px' }}>
+                        <div className="vq-secondary-text vq-status-note">
                           Awaiting Admin approval
                         </div>
                       )}
                       {vq.acceptedBy && (
-                        <div style={{ fontSize: '10px', color: '#64748b', marginTop: '2px' }}>
+                        <div className="vq-secondary-text vq-status-note">
                           {vq.acceptedBy} · {dateOnly(vq.acceptedDate)} {vq.acceptedTime || ''}
                         </div>
                       )}
                     </td>
-                    <td>{poNumber ? <strong>{poNumber}</strong> : '-'}</td>
-                    <td>
-                      {poNumber && (
-                        <button
-                          type="button"
-                          className="button-secondary button-small"
-                          onClick={() => handleViewPO(vq.quotationNumber)}
-                          style={{ marginRight: '6px' }}
+                    <td className="vq-id-value">{poNumber ? <strong>{poNumber}</strong> : '—'}</td>
+                    <td className="vq-action-cell">
+                      <div className="vq-action-stack">
+                        {poNumber && (
+                          <button
+                            type="button"
+                            className="button-secondary button-small"
+                            onClick={() => handleViewPO(vq.quotationNumber)}
+                          >
+                            View Purchase Order
+                          </button>
+                        )}
+                        <select
+                          className="action-select"
+                          defaultValue=""
+                          onChange={(e) => {
+                            handleActionChange(vq, e.target.value);
+                            e.target.value = '';
+                          }}
                         >
-                          View Purchase Order
-                        </button>
-                      )}
-                      <select
-                        className="action-select"
-                        defaultValue=""
-                        onChange={(e) => {
-                          handleActionChange(vq, e.target.value);
-                          e.target.value = '';
-                        }}
-                      >
-                        <option value="" disabled>Action</option>
-                        {canCreatePO && <option value="createPO">Create Purchase Order</option>}
-                        <option value="viewPreview">View / Print Preview</option>
-                        <option value="customerPO">Customer Purchase Order</option>
-                        {canCreate && vq.status === QUOTATION_STATUS.RECEIVED && !isConvertedQuotation(vq) && (
-                          <option value="edit">Edit Quotation Prices</option>
-                        )}
-                        {vq.status === QUOTATION_STATUS.RECEIVED && canApprove && <option value="accept">Approve Quotation</option>}
-                        {vq.status === QUOTATION_STATUS.RECEIVED && canApprove && <option value="reject" style={{ color: '#dc2626' }}>Reject Quotation</option>}
-                        {vq.status === QUOTATION_STATUS.RECEIVED && !canApprove && (
-                          <option value="awaiting" disabled>Awaiting Admin approval</option>
-                        )}
-        {isAdmin() && vq.status === QUOTATION_STATUS.DRAFT && (
-                          <option value="delete" style={{ color: '#dc2626' }}>Delete Quotation</option>
-                        )}
-                      </select>
+                          <option value="" disabled>Action</option>
+                          {canCreatePO && <option value="createPO">Create Purchase Order</option>}
+                          <option value="viewPreview">View / Print Preview</option>
+                          <option value="customerPO">Customer Purchase Order</option>
+                          {canCreate && vq.status === QUOTATION_STATUS.DRAFT && !isConvertedQuotation(vq) && (
+                            <option value="edit">Edit Draft Quotation</option>
+                          )}
+                          {vq.status === QUOTATION_STATUS.RECEIVED && canApprove && <option value="accept">Approve Quotation</option>}
+                          {vq.status === QUOTATION_STATUS.RECEIVED && canApprove && <option value="reject" style={{ color: '#dc2626' }}>Reject Quotation</option>}
+                          {vq.status === QUOTATION_STATUS.RECEIVED && !canApprove && (
+                            <option value="awaiting" disabled>Awaiting Admin approval</option>
+                          )}
+                          {isAdmin() && vq.status === QUOTATION_STATUS.DRAFT && (
+                            <option value="delete" style={{ color: '#dc2626' }}>Delete Quotation</option>
+                          )}
+                        </select>
+                      </div>
                     </td>
                   </tr>
                   );
@@ -975,14 +1179,20 @@ const VendorQuotationPage = () => {
                   <div><strong>Purchase Order:</strong> {poNumber || '-'}</div>
                   {vq.acceptedBy && (
                     <div style={{ gridColumn: '1 / -1' }}>
-                      <strong>Accepted:</strong> ✓ {vq.acceptedBy} on {dateOnly(vq.acceptedDate)} at {vq.acceptedTime || '-'}
+                      <strong>Approved:</strong> ✓ {vq.acceptedBy} on {dateOnly(vq.acceptedDate)} at {vq.acceptedTime || '-'}
+                    </div>
+                  )}
+                  {vq.rejectedBy && (
+                    <div style={{ gridColumn: '1 / -1' }}>
+                      <strong>Rejected:</strong> {vq.rejectedBy} on {dateOnly(vq.rejectedDate || vq.rejectedAt)}
+                      {vq.rejectionReason ? ` · ${vq.rejectionReason}` : ''}
                     </div>
                   )}
                 </div>
 
                 <strong style={{ fontSize: '14px', color: '#0f172a' }}>Quoted Materials:</strong>
-                <div style={{ marginTop: '8px', border: '1px solid #e2e8f0', borderRadius: '6px', overflow: 'hidden' }}>
-                  <table className="history-table" style={{ margin: 0 }}>
+                <div className="vq-table-wrapper vq-modal-table-wrapper" style={{ marginTop: '8px', border: '1px solid #e2e8f0', borderRadius: '6px' }}>
+                  <table className="history-table vq-modal-items-table" style={{ margin: 0 }}>
                     <thead>
                       <tr>
                         <th>SL.No</th>
@@ -1031,6 +1241,11 @@ const VendorQuotationPage = () => {
                 {vq.status === QUOTATION_STATUS.RECEIVED && canApprove && (
                   <button className="button-primary" onClick={() => { setViewDetail(null); handleAccept(vq.quotationNumber); }}>
                     Approve Quotation
+                  </button>
+                )}
+                {vq.status === QUOTATION_STATUS.RECEIVED && canApprove && (
+                  <button className="button-secondary" onClick={() => { setViewDetail(null); handleReject(vq.quotationNumber); }}>
+                    Reject Quotation
                   </button>
                 )}
                 {vq.status === QUOTATION_STATUS.RECEIVED && !canApprove && (

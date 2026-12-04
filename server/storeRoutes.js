@@ -21,11 +21,11 @@ const WRITE_PERMISSIONS = [
   'store.module', 'material_issue.create', 'material_issue.confirm', 'material_request.create',
   'material_request.edit', 'material_return.create'
 ];
-const VIEW_PERMISSIONS = ['store.module', 'material_issue.view', 'inventory.view', 'production.view'];
+const VIEW_PERMISSIONS = ['store.module', 'material_issue.view', 'production.view'];
 
 const authorizeStore = (req, res, next) => {
   if (req.user?.roleKey === 'admin' || req.user?.role === 'Administrator') return next();
-  const permissions = req.user?.rolePermissions || [];
+  const permissions = req.user?.rolePermissions;
   if (hasPermissionForRole(req.user?.roleKey, WRITE_PERMISSIONS, permissions)) return next();
   if (req.method === 'GET' && hasPermissionForRole(req.user?.roleKey, VIEW_PERMISSIONS, permissions)) return next();
   return res.status(403).json({ error: 'Your department role does not allow this Store operation.' });
@@ -34,7 +34,7 @@ const requirePermission = (permission, adminOnly = false) => (req, res, next) =>
   if (adminOnly && (req.user?.roleKey === 'admin' || req.user?.role === 'Administrator')) return next();
   if (adminOnly) return res.status(403).json({ error: 'Administrator access is required.' });
   if (req.user?.roleKey === 'admin' || req.user?.role === 'Administrator') return next();
-  if (hasPermissionForRole(req.user?.roleKey, [permission], req.user?.rolePermissions || [])) return next();
+  if (hasPermissionForRole(req.user?.roleKey, [permission], req.user?.rolePermissions)) return next();
   return res.status(403).json({ error: `Permission denied: ${permission}` });
 };
 router.use((req, res, next) => {
@@ -233,28 +233,92 @@ router.post('/requests/:mrNumber/submit', requirePermission('material_request.ed
 router.post('/requests/:mrNumber/approve', requirePermission('material_request.edit'), transitionRequest('Approved', 'MATERIAL_REQUEST_APPROVED'));
 router.post('/requests/:mrNumber/reject', requirePermission('material_request.edit'), transitionRequest('Rejected', 'MATERIAL_REQUEST_REJECTED'));
 
-const selectBatch = async (client, materialId, requested, batchInfo) => {
+const selectBatchAllocations = async (client, materialId, requested, batchInfo, location) => {
   const batches = (await client.query(
-    `SELECT * FROM inventory_batches WHERE item_code=$1 AND available_qty>0 ORDER BY expiry_date NULLS LAST,batch_number`,
-    [materialId]
-  )).rows;
+    `SELECT b.*,
+       lb.quantity AS location_qty,
+       EXISTS (
+         SELECT 1 FROM inventory_location_batch_balances any_lb WHERE any_lb.batch_id=b.id
+       ) AS has_location_balances
+     FROM inventory_batches b
+     LEFT JOIN inventory_location_batch_balances lb ON lb.batch_id=b.id AND lb.location=$2
+     WHERE b.item_code=$1 AND b.available_qty>0
+     ORDER BY b.expiry_date NULLS LAST,b.batch_number
+     FOR UPDATE OF b`,
+    [materialId, location]
+  )).rows.map((row) => ({
+    ...row,
+    availableAtLocation: row.location_qty != null
+      ? Math.min(num(row.location_qty), num(row.available_qty))
+      : row.has_location_balances ? 0 : num(row.available_qty)
+  }));
+  const asAllocation = (batch, quantity) => ({
+    batchId: batch.id,
+    batchNo: batch.batch_number,
+    lotNumber: text(batch.payload?.lotNumber) || text(batch.lot_number),
+    quantity
+  });
   const explicit = text(batchInfo?.receiptBatchId);
   const supplierBatch = text(batchInfo?.batchNo);
   let selected = null;
   if (explicit) {
     selected = batches.find((row) => row.id === explicit);
-    if (!selected) throw badRequest(`Selected receipt batch is unavailable for material ${materialId}.`);
+    if (!selected || selected.availableAtLocation < requested) {
+      throw badRequest(`Selected receipt batch is unavailable or has insufficient stock at ${location} for material ${materialId}.`);
+    }
   } else if (supplierBatch) {
     const matches = batches.filter((row) =>
       row.batch_number === supplierBatch || text(row.payload?.supplierBatchNumber) === supplierBatch);
     if (matches.length > 1) throw badRequest(`Supplier batch ${supplierBatch} is ambiguous for material ${materialId}. Select its receipt batch ID.`);
     selected = matches[0] || null;
-  } else if (batches.length === 1) selected = batches[0];
-  else if (batches.length > 1) throw badRequest(`Select the receipt batch for material ${materialId} before issuing stock.`);
-  if (selected && num(selected.available_qty) < requested) {
-    throw badRequest(`Selected batch ${selected.batch_number} has only ${selected.available_qty} available; issue a smaller quantity.`);
+    if (selected && selected.availableAtLocation < requested) {
+      throw badRequest(`Selected batch ${selected.batch_number} has only ${selected.availableAtLocation} available at ${location}; issue a smaller quantity.`);
+    }
   }
-  return selected;
+  if (selected) return [asAllocation(selected, requested)];
+  if (supplierBatch) return [];
+  if (!batches.length) return [];
+
+  const eligible = batches.filter((row) => row.availableAtLocation > 0 &&
+    (!dateText(row.expiry_date) || dateText(row.expiry_date) >= today()));
+  let remaining = requested;
+  const allocations = [];
+  for (const batch of eligible) {
+    const quantity = Math.min(remaining, batch.availableAtLocation);
+    if (quantity > 0) allocations.push(asAllocation(batch, quantity));
+    remaining -= quantity;
+    if (remaining <= 1e-9) break;
+  }
+  if (remaining > 1e-9) {
+    const available = requested - remaining;
+    throw badRequest(`Only ${available} non-expired batch stock is available at ${location} for material ${materialId}; ${requested} requested.`);
+  }
+  return allocations;
+};
+
+const issueFingerprint = (mrNumber, receiver, mrItems, issueQtyById) => JSON.stringify({
+  mrNumber,
+  receiver: { name: receiver.name, employeeId: receiver.employeeId },
+  lines: mrItems.map((item) => ({
+    materialId: text(item.material_id),
+    quantity: num(issueQtyById[text(item.material_id)])
+  })).filter((line) => line.quantity > 0)
+});
+
+const duplicateIssueResponse = async (client, res, existingIssue, fingerprint, body) => {
+  if (text(body.issueNumber) && text(body.issueNumber) !== existingIssue.issue_number) {
+    throw conflict(`Store Issue ${text(body.issueNumber)} already exists for a different request.`);
+  }
+  const token = text(body.createToken);
+  const previousToken = text(existingIssue.payload?.createToken);
+  if (token && previousToken && token !== previousToken) {
+    throw conflict(`Store Issue ${existingIssue.issue_number} already exists for a different request.`);
+  }
+  if (text(existingIssue.payload?.fingerprint) !== fingerprint) {
+    throw conflict(`Store Issue ${existingIssue.issue_number} already exists for a different request.`);
+  }
+  await client.query('COMMIT');
+  return res.json({ duplicate: true, record: await issueView(client, existingIssue), stockMovements: [] });
 };
 
 router.post('/issue', requirePermission('material_issue.confirm'), async (req, res) => {
@@ -270,12 +334,39 @@ router.post('/issue', requirePermission('material_issue.confirm'), async (req, r
   const client = await getPool().connect();
   try {
     await client.query('BEGIN');
+    const createToken = text(body.createToken);
+    if (createToken) {
+      await client.query("SELECT pg_advisory_xact_lock(hashtext('store-issue-token:' || $1))", [createToken]);
+    }
     const mrResult = await client.query('SELECT * FROM material_requests WHERE mr_number=$1 AND deleted_at IS NULL FOR UPDATE', [mrNumber]);
     if (!mrResult.rowCount) throw notFound(`Material Request ${mrNumber} not found.`);
     const mr = mrResult.rows[0];
-    if (!issuableStatuses.has(String(mr.status))) throw conflict(`Cannot issue material: request status is ${mr.status}.`);
     const mrItems = await requestItems(client, mrNumber);
+    const fingerprint = issueFingerprint(mrNumber, receiver, mrItems, issueQtyById);
     if (!mrItems.length) throw badRequest('Material Request has no item lines.');
+
+    let existingIssue = null;
+    const requestedIssueNumber = text(body.issueNumber);
+    if (requestedIssueNumber) {
+      existingIssue = (await client.query(
+        'SELECT * FROM store_issues WHERE issue_number=$1 FOR UPDATE',
+        [requestedIssueNumber]
+      )).rows[0] || null;
+    }
+    if (createToken) {
+      const tokenIssue = (await client.query(
+        "SELECT * FROM store_issues WHERE payload->>'createToken'=$1 AND deleted_at IS NULL FOR UPDATE",
+        [createToken]
+      )).rows[0] || null;
+      if (existingIssue && tokenIssue && existingIssue.issue_number !== tokenIssue.issue_number) {
+        throw conflict('The Store Issue number and submission token identify different records.');
+      }
+      existingIssue = tokenIssue || existingIssue;
+    }
+    if (existingIssue) {
+      return await duplicateIssueResponse(client, res, existingIssue, fingerprint, body);
+    }
+    if (!issuableStatuses.has(String(mr.status))) throw conflict(`Cannot issue material: request status is ${mr.status}.`);
 
     const jobCardNumber = text(issueRefs.jobCardNumber) || text(mr.job_card_number);
     if (jobCardNumber && jobCardNumber !== text(mr.job_card_number)) {
@@ -285,10 +376,6 @@ router.post('/issue', requirePermission('material_issue.confirm'), async (req, r
         throw badRequest(`Cross-project linkage blocked: Job Card ${jobCardNumber} belongs to project ${entered.rows[0].project_id}, but Material Request ${mrNumber} belongs to ${mr.project_id}.`);
       }
     }
-
-    const issueNumber = text(body.issueNumber) || await sequenceNext(client, 'SI', 'storeIssue', 'store_issues', 'issue_number');
-    const existingIssueResult = await client.query('SELECT * FROM store_issues WHERE issue_number=$1 FOR UPDATE', [issueNumber]);
-    const existingIssue = existingIssueResult.rows[0];
 
     const prepared = [];
     for (const [index, mrItem] of mrItems.entries()) {
@@ -311,9 +398,15 @@ router.post('/issue', requirePermission('material_issue.confirm'), async (req, r
           throw conflict(`FEFO blocked for "${mrItem.material_name || materialId}": batch ${nearest.batch_number} expired on ${nearest.expiry_date}. Write it off before issuing.`);
         }
       }
-      const selected = await selectBatch(client, materialId, requested, batchInfo[materialId]);
-      const batchNo = text(batchInfo[materialId]?.batchNo) || text(selected?.batch_number) || text(mrItem.payload?.batchNo);
-      const lotNumber = text(batchInfo[materialId]?.lotNumber) || text(selected?.payload?.lotNumber);
+      const location = text(inventory.rows[0]?.location) || 'Unassigned';
+      const batchAllocations = await selectBatchAllocations(
+        client, materialId, requested, batchInfo[materialId], location
+      );
+      const singleAllocation = batchAllocations.length === 1 ? batchAllocations[0] : null;
+      const batchNo = batchAllocations.length > 1 ? '' :
+        text(batchInfo[materialId]?.batchNo) || text(singleAllocation?.batchNo) || text(mrItem.payload?.batchNo);
+      const lotNumber = batchAllocations.length > 1 ? '' :
+        text(batchInfo[materialId]?.lotNumber) || text(singleAllocation?.lotNumber) || text(mrItem.payload?.lotNumber);
       const line = {
         lineNumber: index + 1,
         materialId,
@@ -325,9 +418,10 @@ router.post('/issue', requirePermission('material_issue.confirm'), async (req, r
         totalIssued: num(mrItem.issued_qty) + requested,
         remainingQty: Math.max(0, balance - requested),
         batchNo,
-        receiptBatchId: selected?.id || '',
-        batchId: selected?.id || '',
+        receiptBatchId: singleAllocation?.batchId || '',
+        batchId: singleAllocation?.batchId || '',
         lotNumber,
+        batchAllocations,
         heatNumber: text(batchInfo[materialId]?.heatNumber),
         serialNumber: text(batchInfo[materialId]?.serialNumber)
       };
@@ -335,37 +429,43 @@ router.post('/issue', requirePermission('material_issue.confirm'), async (req, r
     }
     if (!prepared.length) throw badRequest('Enter an issue quantity for at least one material.');
 
-    const fingerprint = JSON.stringify({
-      mrNumber,
-      receiver: { name: receiver.name, employeeId: receiver.employeeId },
-      lines: prepared.map((line) => ({ materialId: line.materialId, quantity: line.currentIssueQty }))
-    });
-    if (existingIssue) {
-      const token = text(body.createToken);
-      const previousToken = text(existingIssue.payload?.createToken);
-      if (token && previousToken && token !== previousToken) throw conflict(`Store Issue ${issueNumber} already exists for a different request.`);
-      if (text(existingIssue.payload?.fingerprint) !== fingerprint) throw conflict(`Store Issue ${issueNumber} already exists for a different request.`);
-      await client.query('COMMIT');
-      return res.json({ duplicate: true, record: await issueView(client, existingIssue), stockMovements: [] });
+    const issueNumber = requestedIssueNumber ||
+      await sequenceNext(client, 'SI', 'storeIssue', 'store_issues', 'issue_number');
+    const issueNumberCollision = await client.query(
+      'SELECT * FROM store_issues WHERE issue_number=$1 FOR UPDATE',
+      [issueNumber]
+    );
+    if (issueNumberCollision.rowCount) {
+      return await duplicateIssueResponse(client, res, issueNumberCollision.rows[0], fingerprint, body);
     }
 
     for (const line of prepared) {
-      await postStockMovement(client, req, {
-        ledgerId: `issue-${issueNumber}-${line.lineNumber}`,
-        itemCode: line.materialId,
-        materialName: line.materialName,
-        movementType: 'OUT',
-        quantity: line.currentIssueQty,
-        unit: line.unit,
-        entryDate: text(body.issueDate) || today(),
-        sourceDocType: 'Store Issue',
-        sourceDocRef: issueNumber,
-        batchNo: line.batchNo,
-        batchId: line.batchId,
-        lotNumber: line.lotNumber,
-        reason: `Store Issue against ${mrNumber}`,
-        payload: { ...line, mrNumber, jobCardNumber, receiver }
-      });
+      const movements = line.batchAllocations.length > 0
+        ? line.batchAllocations
+        : [{
+          batchId: line.batchId,
+          batchNo: line.batchNo,
+          lotNumber: line.lotNumber,
+          quantity: line.currentIssueQty
+        }];
+      for (const [allocationIndex, allocation] of movements.entries()) {
+        await postStockMovement(client, req, {
+          ledgerId: `issue-${issueNumber}-${line.lineNumber}${movements.length > 1 ? `-${allocationIndex + 1}` : ''}`,
+          itemCode: line.materialId,
+          materialName: line.materialName,
+          movementType: 'OUT',
+          quantity: allocation.quantity,
+          unit: line.unit,
+          entryDate: text(body.issueDate) || today(),
+          sourceDocType: 'Store Issue',
+          sourceDocRef: issueNumber,
+          batchNo: allocation.batchNo,
+          batchId: allocation.batchId,
+          lotNumber: allocation.lotNumber,
+          reason: `Store Issue against ${mrNumber}`,
+          payload: { ...line, batchAllocation: allocation, mrNumber, jobCardNumber, receiver }
+        });
+      }
     }
 
     const payload = {
@@ -653,60 +753,6 @@ router.post('/audit', async (req, res) => {
     );
     res.status(201).json({ record: saved.rows[0] });
   } finally { client.release(); }
-});
-
-router.get('/migration-preview', requireAdmin, async (_req, res) => {
-  const [activeRequests, activeIssues, legacy] = await Promise.all([
-    getPool().query('SELECT mr_number,payload FROM material_requests'),
-    getPool().query('SELECT issue_number,payload FROM store_issues'),
-    getPool().query("SELECT storage_key,data FROM erp_state WHERE storage_key IN ('materialRequests','storeIssueHistory','materialReturnHistory')")
-  ]);
-  const requestNumbers = new Set(activeRequests.rows.map((row) => row.mr_number));
-  const issueNumbers = new Set(activeIssues.rows.map((row) => row.issue_number));
-  const eligible = [];
-  const identical = [];
-  const conflicting = [];
-  for (const row of legacy.rows) {
-    for (const item of Array.isArray(row.data) ? row.data : []) {
-      const number = text(item.mrNumber || item.issueNumber || item.returnNumber || item.id);
-      if (!number) continue;
-      const activeSet = row.storage_key === 'materialRequests' ? requestNumbers : issueNumbers;
-      const payload = { ...item, storageKey: row.storage_key };
-      if (!activeSet.has(number)) eligible.push(payload);
-      else identical.push(payload);
-    }
-  }
-  res.json({ eligible, identical, conflicting, invalid: [] });
-});
-
-router.post('/migration-preview/import-missing', requireAdmin, async (req, res) => {
-  const records = Array.isArray(req.body?.records) ? req.body.records : [];
-  if (!records.length) throw badRequest('Select at least one legacy record to import.');
-  const client = await getPool().connect();
-  try {
-    await client.query('BEGIN');
-    const imported = [];
-    for (const item of records) {
-      const mrNumber = text(item.mrNumber || item.id);
-      if (!mrNumber || item.storageKey !== 'materialRequests') continue;
-      const exists = await client.query('SELECT 1 FROM material_requests WHERE mr_number=$1 FOR UPDATE', [mrNumber]);
-      if (exists.rowCount) continue;
-      await client.query(
-        `INSERT INTO material_requests (mr_number,mr_date,department,requested_by,status,job_card_number,sales_order_ref,
-          project_id,project_name,customer,remarks,created_by,updated_by,version,payload)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'Migration','Migration',1,$12::jsonb)`,
-        [mrNumber, item.date || item.mrDate || today(), text(item.department, 'Production'),
-          text(item.requestedBy, 'Legacy User'), text(item.status, 'Draft'), item.jobCardNumber || null,
-          item.salesOrderRef || null, item.projectId || null, item.projectName || null, item.customer || null,
-          text(item.remarks), JSON.stringify(item)]
-      );
-      await insertRequestItems(client, mrNumber, Array.isArray(item.items) ? item.items : []);
-      await auditIssue(client, req, mrNumber, 'MIGRATION_IMPORT', null, item, 'Explicit Admin import');
-      imported.push(mrNumber);
-    }
-    await client.query('COMMIT');
-    res.json({ imported, count: imported.length });
-  } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
 });
 
 export default router;

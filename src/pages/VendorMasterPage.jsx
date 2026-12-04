@@ -1,12 +1,17 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { generateRegisterPDF } from '../services/pdfGenerator.js';
 import { VENDOR_CATEGORIES } from '../utils/vendorMaster.js';
-import { listMasters, createMaster, updateMaster, deleteMaster } from '../services/masterApi.js';
-import { getAllVendorEnquiries, getAllVendorQuotations } from '../utils/storeService.js';
-import { listPurchaseOrders, listSupplierInvoicesApi } from '../services/procurementIntakeApi.js';
+import { listMasters, createMaster, createVendorBatch, updateMaster, deleteMaster } from '../services/masterApi.js';
+import { listProcurementRecords, listPurchaseOrders, listSupplierInvoicesApi } from '../services/procurementIntakeApi.js';
 import { listAdvances } from '../services/advanceApi.js';
 import { listPurchaseReturns } from '../services/commercialReturnsApi.js';
 import { isAdmin } from '../utils/auth.js';
+import * as XLSX from 'xlsx';
+import {
+  isVendorExcelFile,
+  parseVendorImportWorkbook,
+  submitVendorImport
+} from '../utils/vendorExcelImport.js';
 
 const EMPTY_FORM = { product: '', name: '', vendorCode: '', address: '', contactPerson: '', phone: '', email: '' };
 
@@ -24,6 +29,12 @@ const VendorMasterPage = () => {
   const [editVersion, setEditVersion] = useState(0);
   const [form, setForm] = useState(EMPTY_FORM);
   const [error, setError] = useState('');
+  const [showImportDialog, setShowImportDialog] = useState(false);
+  const [importPreview, setImportPreview] = useState(null);
+  const [importResult, setImportResult] = useState(null);
+  const [importError, setImportError] = useState('');
+  const [importBusy, setImportBusy] = useState(false);
+  const importInputRef = useRef(null);
 
   const refresh = async () => {
     const records = await listMasters('vendors');
@@ -55,16 +66,27 @@ const VendorMasterPage = () => {
   const [serverInvoices, setServerInvoices] = useState([]);
   const [serverAdvances, setServerAdvances] = useState([]);
   const [serverReturns, setServerReturns] = useState([]);
+  const [serverEnquiries, setServerEnquiries] = useState([]);
+  const [serverQuotations, setServerQuotations] = useState([]);
   const [usageLoadError, setUsageLoadError] = useState('');
   useEffect(() => {
     let active = true;
-    Promise.all([listPurchaseOrders(), listSupplierInvoicesApi(), listAdvances('supplier'), listPurchaseReturns()])
-      .then(([orders, invoices, advances, returns]) => {
+    Promise.all([
+      listPurchaseOrders(),
+      listSupplierInvoicesApi(),
+      listAdvances('supplier'),
+      listPurchaseReturns(),
+      listProcurementRecords('vendorEnquiry'),
+      listProcurementRecords('vendorQuotation')
+    ])
+      .then(([orders, invoices, advances, returns, enquiries, quotations]) => {
         if (!active) return;
         setServerPOs(orders);
         setServerInvoices(invoices);
         setServerAdvances(advances);
         setServerReturns(returns);
+        setServerEnquiries(enquiries);
+        setServerQuotations(quotations);
         setUsageLoadError('');
       })
       .catch((error) => { if (active) setUsageLoadError(`Usage counts could not be loaded from PostgreSQL: ${error.message}`); });
@@ -77,11 +99,10 @@ const VendorMasterPage = () => {
       bills: serverInvoices,
       advances: serverAdvances,
       returns: serverReturns,
-      enquiries: getAllVendorEnquiries(),
-      quotations: getAllVendorQuotations()
+      enquiries: serverEnquiries,
+      quotations: serverQuotations
     }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [vendors, serverPOs, serverInvoices, serverAdvances, serverReturns]
+    [serverPOs, serverInvoices, serverAdvances, serverReturns, serverEnquiries, serverQuotations]
   );
 
   const usageFor = (name) => {
@@ -236,6 +257,87 @@ const VendorMasterPage = () => {
     });
   };
 
+  const downloadVendorTemplate = async () => {
+    setImportBusy(true);
+    try {
+      const { buildVendorImportTemplateWorkbook } = await import('../utils/vendorExcelTemplate.js');
+      const workbook = buildVendorImportTemplateWorkbook();
+      const buffer = await workbook.xlsx.writeBuffer();
+      const url = URL.createObjectURL(new Blob([buffer], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'vendor-master-import-template.xlsx';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    } catch (templateError) {
+      setLoadError(templateError.message || 'The Vendor Master Excel template could not be downloaded.');
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  const openImportPicker = () => {
+    setShowImportDialog(true);
+    setImportPreview(null);
+    setImportResult(null);
+    setImportError('');
+    importInputRef.current?.click();
+  };
+
+  const handleImportFile = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setImportPreview(null);
+    setImportResult(null);
+    setImportError('');
+    if (!isVendorExcelFile(file.name)) {
+      setImportError('Choose an .xlsx workbook.');
+      return;
+    }
+
+    setImportBusy(true);
+    try {
+      const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: false, formula: false });
+      const existingVendors = await listMasters('vendors', { includeDeleted: true });
+      const parsed = parseVendorImportWorkbook(workbook, { existingVendors });
+      if (parsed.fileError) {
+        setImportError(parsed.fileError);
+        return;
+      }
+      setImportPreview({ fileName: file.name, ...parsed });
+    } catch (readError) {
+      setImportError(readError.message || 'The selected file could not be read as a Vendor Master workbook.');
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  const confirmVendorImport = async () => {
+    if (!importPreview || importBusy) return;
+    setImportBusy(true);
+    try {
+      const summary = await submitVendorImport(
+        importPreview.rows,
+        (records) => createVendorBatch(records)
+      );
+      if (summary.imported) {
+        try {
+          await refresh();
+        } catch (refreshError) {
+          setLoadError(refreshError.message || 'Vendors were imported, but the list could not be refreshed.');
+        }
+      }
+      setImportResult(summary);
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
   return (
     <section className="page-section">
       {usageLoadError && <div role="alert" className="form-error" style={{ marginBottom: 12 }}>{usageLoadError}</div>}
@@ -245,9 +347,23 @@ const VendorMasterPage = () => {
           <h1 className="page-title">Vendor Master</h1>
         </div>
         <div className="header-actions">
-          <button type="button" className="button-primary" onClick={openAdd} disabled={loading || busy}>
+          <button type="button" className="button-primary" onClick={openAdd} disabled={loading || busy || importBusy}>
             + Add Vendor
           </button>
+          <button type="button" className="button-secondary" onClick={openImportPicker} disabled={loading || busy || importBusy}>
+            Import Excel
+          </button>
+          <button type="button" className="button-secondary" onClick={downloadVendorTemplate} disabled={importBusy}>
+            Download Excel Template
+          </button>
+          <input
+            ref={importInputRef}
+            hidden
+            type="file"
+            accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            onChange={handleImportFile}
+            aria-label="Select Vendor Master Excel file"
+          />
         </div>
       </div>
 
@@ -329,10 +445,10 @@ const VendorMasterPage = () => {
                       </td>
                       <td className="vendor-usage-cell">{usageLabel(u)}</td>
                       <td>
-                        <button type="button" className="button-secondary button-small" onClick={() => openEdit(v)} disabled={busy}>
+                        <button type="button" className="button-secondary button-small" onClick={() => openEdit(v)} disabled={busy || importBusy}>
                           Edit
                         </button>{' '}
-                        {isAdmin() && u.total === 0 && <button type="button" className="button-secondary button-small danger" onClick={() => handleDelete(v)} disabled={busy}>
+                        {isAdmin() && u.total === 0 && <button type="button" className="button-secondary button-small danger" onClick={() => handleDelete(v)} disabled={busy || importBusy}>
                           Delete
                         </button>}
                       </td>
@@ -448,6 +564,130 @@ const VendorMasterPage = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {showImportDialog && (
+        <div className="template-modal-backdrop" onClick={() => !importBusy && setShowImportDialog(false)}>
+          <div className="template-modal" style={{ width: 'min(1120px, 100%)' }} onClick={(event) => event.stopPropagation()}>
+            <div className="template-modal-header">
+              <div>
+                <h3>Import Vendors from Excel</h3>
+                <p>{importPreview?.fileName || 'Choose a Vendor Master .xlsx workbook to preview its records.'}</p>
+              </div>
+              <button
+                type="button"
+                className="template-modal-close"
+                onClick={() => !importBusy && setShowImportDialog(false)}
+                aria-label="Close import preview"
+                disabled={importBusy}
+              >
+                &times;
+              </button>
+            </div>
+
+            {importBusy && <p role="status">Reading or saving vendor records…</p>}
+            {importError && <div role="alert" className="form-error">{importError}</div>}
+
+            {importPreview && !importResult && (
+              <>
+                <div className="report-filter-bar" aria-live="polite">
+                  <strong>Total rows: {importPreview.total}</strong>
+                  <strong>Valid: {importPreview.valid}</strong>
+                  <strong>Invalid: {importPreview.total - importPreview.valid}</strong>
+                  <strong>Duplicate: {importPreview.duplicates}</strong>
+                </div>
+                <div className="history-table-wrapper" style={{ maxHeight: '52vh', overflow: 'auto' }}>
+                  <table className="history-table report-table">
+                    <thead>
+                      <tr>
+                        <th>Excel Row</th>
+                        <th>Vendor Name</th>
+                        <th>Vendor Code</th>
+                        <th>Product / Service</th>
+                        <th>Contact Person</th>
+                        <th>Address</th>
+                        <th>Phone</th>
+                        <th>Email</th>
+                        <th>GSTIN</th>
+                        <th>PAN</th>
+                        <th>Status</th>
+                        <th>Validation</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {importPreview.rows.map((row) => (
+                        <tr key={row.rowNumber}>
+                          <td>{row.rowNumber}</td>
+                          <td>{row.data.name || '—'}</td>
+                          <td>{row.data.vendorCode || '—'}</td>
+                          <td>{row.data.product || '—'}</td>
+                          <td>{row.data.contactPerson || '—'}</td>
+                          <td>{row.data.address || '—'}</td>
+                          <td>{row.data.phone || '—'}</td>
+                          <td>{row.data.email || '—'}</td>
+                          <td>{row.data.gstin || '—'}</td>
+                          <td>{row.data.pan || '—'}</td>
+                          <td>{row.data.status}</td>
+                          <td>
+                            {row.errors.length
+                              ? <span className="form-error">{row.errors.join(' ')}</span>
+                              : <span>Ready to import</span>}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="template-modal-actions">
+                  <button type="button" className="button-secondary" onClick={() => setShowImportDialog(false)} disabled={importBusy}>
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="button-primary"
+                    onClick={confirmVendorImport}
+                    disabled={importBusy || importPreview.valid === 0}
+                  >
+                    {importBusy ? 'Importing…' : `Import ${importPreview.valid} Valid Vendor(s)`}
+                  </button>
+                </div>
+              </>
+            )}
+
+            {importResult && (
+              <div>
+                <div role="status" className="report-filter-bar">
+                  <strong>Total rows: {importResult.total}</strong>
+                  <strong>Imported: {importResult.imported}</strong>
+                  <strong>Rejected: {importResult.rejected}</strong>
+                  <strong>Database failures: {importResult.failed}</strong>
+                  <strong>Duplicates: {importResult.duplicates}</strong>
+                </div>
+                {importResult.issues.length > 0 && (
+                  <div className="history-table-wrapper" style={{ maxHeight: '42vh', overflow: 'auto' }}>
+                    <table className="history-table report-table">
+                      <thead><tr><th>Excel Row</th><th>Result</th><th>Reason</th></tr></thead>
+                      <tbody>
+                        {importResult.issues.map((issue) => (
+                          <tr key={`${issue.rowNumber}-${issue.status}`}>
+                            <td>{issue.rowNumber}</td>
+                            <td>{issue.status}</td>
+                            <td>{issue.reason}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+                <div className="template-modal-actions">
+                  <button type="button" className="button-primary" onClick={() => setShowImportDialog(false)}>
+                    Done
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

@@ -1,6 +1,7 @@
 import express from 'express';
 import { getPool } from './database.js';
-import { requireDepartmentPermission, safeAuditValues } from './auth.js';
+import { safeAuditValues } from './auth.js';
+import { hasPermissionForRole } from './departmentAccess.js';
 import { postStockMovement } from './stockLedger.js';
 
 const router = express.Router();
@@ -19,6 +20,14 @@ const dateOnly = (value) => value instanceof Date
   ? value.toISOString().slice(0, 10)
   : String(value || '').slice(0, 10);
 const isAdmin = (req) => req.user?.roleKey === 'admin' || req.user?.roleKey === 'administrator' || req.user?.role === 'Administrator';
+const returnScopePermission = (type) => type === 'sales' ? 'invoice.view' : 'purchase.supplier_invoice';
+const requireCommercialReturnScope = (type, mutation = false) => (req, res, next) => {
+  if (isAdmin(req)) return next();
+  const scoped = hasPermissionForRole(req.user?.roleKey, returnScopePermission(type), req.user?.rolePermissions);
+  const canCreate = !mutation || hasPermissionForRole(req.user?.roleKey, 'material_return.create', req.user?.rolePermissions);
+  if (scoped && canCreate) return next();
+  return res.status(403).json({ error: `Your department role does not allow ${type} return access.` });
+};
 
 const settings = {
   sales: {
@@ -593,28 +602,28 @@ const approveReturn = async (req, res, type) => {
 };
 
 for (const type of Object.keys(settings)) {
-  router.get(`/${type}`, requireDepartmentPermission('material_return.view'), async (_req, res) => {
+  router.get(`/${type}`, requireCommercialReturnScope(type), async (_req, res) => {
     res.json({ records: await listRecords(type) });
   });
-  router.get(`/${type}/:number`, requireDepartmentPermission('material_return.view'), async (req, res) => {
+  router.get(`/${type}/:number`, requireCommercialReturnScope(type), async (req, res) => {
     res.json({ record: (await listRecords(type, req.params.number))[0] });
   });
-  router.post(`/${type}`, requireDepartmentPermission('material_return.create'), async (req, res) => {
+  router.post(`/${type}`, requireCommercialReturnScope(type, true), async (req, res) => {
     await createReturn(req, res, type);
   });
-  router.put(`/${type}/:number`, requireDepartmentPermission('material_return.create'), async (req, res) => {
+  router.put(`/${type}/:number`, requireCommercialReturnScope(type, true), async (req, res) => {
     await updateReturn(req, res, type);
   });
-  router.delete(`/${type}/:number`, requireDepartmentPermission('material_return.create'), async (req, res) => {
+  router.delete(`/${type}/:number`, requireCommercialReturnScope(type, true), async (req, res) => {
     await deleteReturn(req, res, type);
   });
-  router.post(`/${type}/:number/submit`, requireDepartmentPermission('material_return.create'), async (req, res) => {
+  router.post(`/${type}/:number/submit`, requireCommercialReturnScope(type, true), async (req, res) => {
     await submitReturn(req, res, type);
   });
-  router.post(`/${type}/:number/approve`, requireDepartmentPermission('material_return.view'), async (req, res) => {
+  router.post(`/${type}/:number/approve`, requireCommercialReturnScope(type), async (req, res) => {
     await approveReturn(req, res, type);
   });
-  router.post(`/${type}/:number/reject`, requireDepartmentPermission('material_return.view'), async (req, res) => {
+  router.post(`/${type}/:number/reject`, requireCommercialReturnScope(type), async (req, res) => {
     await rejectReturn(req, res, type);
   });
 }

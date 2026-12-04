@@ -1,4 +1,5 @@
 import { getCurrentUser, isAdmin } from './auth.js';
+import { STORE_MANAGER_PERMISSION_MATRIX, withStoreManagerPermissions } from '../../shared/storeRolePermissions.js';
 
 export { isAdmin };
 
@@ -198,6 +199,7 @@ export const ROLE_PERMISSIONS = {
   administrator: ['*'],
   production_manager: [
     'production.view',
+    'inventory.item.lookup',
     'production.requirement.manage',
     'job_card.view',
     'job_card.create',
@@ -220,6 +222,7 @@ export const ROLE_PERMISSIONS = {
     'ht_outsource.create',
     'indent.view',
     'indent.additional',
+    'receipt.view',
     'rejection.view',
     'ballooning.view',
     'ballooning.manage',
@@ -227,6 +230,7 @@ export const ROLE_PERMISSIONS = {
   ],
   production_employee: [
     'production.view',
+    'inventory.item.lookup',
     'job_card.view',
     'job_card.update_progress',
     'job_card.dispatch_request',
@@ -243,47 +247,18 @@ export const ROLE_PERMISSIONS = {
     'ht_outsource.create',
     'indent.view',
     'indent.additional',
+    'receipt.view',
     'rejection.view',
     'ballooning.view',
     'ballooning.manage'
   ],
-  store_manager: [
-    'store.module',
-    'material_request.view',
-    'material_request.edit',
-    'material_issue.view',
-    'material_issue.create',
-    'material_issue.confirm',
-    'material_return.view',
-    'material_return.create',
-    'inventory.view',
-    'inventory.adjust',
-    'inventory.transaction.view',
-    'purchase_request.create',
-    'purchase_request.view',
-    'store.audit.view',
-    'employee.view',
-    'project.view',
-    'ht_outsource.view',
-    'ht_outsource.store_action',
-    'indent.view',
-    'indent.create',
-    'indent.edit',
-    'indent.submit',
-    'receipt.view',
-    'receipt.create',
-    'arrival.create',
-    'rejection.view',
-    'rejection.forward',
-    'debitnote.view',
-    'debitnote.create'
-  ],
+  store_manager: STORE_MANAGER_PERMISSION_MATRIX,
   store_incharge: [
     'store.module', 'material_request.view', 'material_request.edit', 'material_issue.view',
     'material_issue.create', 'material_issue.confirm', 'material_return.view', 'material_return.create',
     'inventory.view', 'inventory.adjust', 'inventory.transaction.view', 'purchase_request.create',
     'purchase_request.view', 'store.audit.view', 'employee.view', 'project.view', 'ht_outsource.view',
-    'ht_outsource.store_action', 'indent.view', 'indent.create', 'indent.edit', 'indent.submit',
+    'ht_outsource.store_action',     'indent.view', 'indent.create', 'indent.edit', 'indent.submit', 'purchase.order.receipt.view',
     'receipt.view', 'receipt.create', 'arrival.create', 'rejection.view', 'rejection.forward',
     'debitnote.view', 'debitnote.create'
   ],
@@ -309,6 +284,7 @@ export const ROLE_PERMISSIONS = {
     'indent.create',
     'indent.edit',
     'indent.submit',
+    'purchase.order.receipt.view',
     'receipt.view',
     'receipt.create',
     'arrival.create',
@@ -320,6 +296,7 @@ export const ROLE_PERMISSIONS = {
   sales_manager: [
     'sales.enquiry',
     'sales.quotation',
+    'inventory.item.lookup',
     'sales.customer_order',
     'sales_order.view',
     'invoice.view',
@@ -331,6 +308,7 @@ export const ROLE_PERMISSIONS = {
   sales_employee: [
     'sales.enquiry',
     'sales.quotation',
+    'inventory.item.lookup',
     'sales.customer_order',
     'sales_order.view',
     'invoice.view',
@@ -340,7 +318,7 @@ export const ROLE_PERMISSIONS = {
     'tally.export'
   ],
   sales_executive: [
-    'sales.enquiry', 'sales.quotation', 'sales.customer_order', 'sales_order.view',
+    'sales.enquiry', 'sales.quotation', 'inventory.item.lookup', 'sales.customer_order', 'sales_order.view',
     'invoice.view', 'delivery.view', 'delivery.create', 'project.view', 'tally.export'
   ],
   purchase_manager: [
@@ -350,6 +328,7 @@ export const ROLE_PERMISSIONS = {
     'purchase.supplier_invoice',
     'purchase_request.view',
     'purchase_request.approve',
+    'vendor_enquiry.create',
     'quotation.approve',
     'inventory.view',
     'project.view',
@@ -363,13 +342,17 @@ export const ROLE_PERMISSIONS = {
     'debitnote.view',
     'debitnote.create',
     'debitnote.record',
-    'backup.view'
+    'backup.view',
+    'vendor_quotation.revision',
+    'procurement.document.view',
+    'procurement.document.upload'
   ],
   purchase_employee: [
     'purchase.reports.view',
     'purchase.order',
     'purchase.supplier_invoice',
     'purchase_request.view',
+    'vendor_enquiry.create',
     'inventory.view',
     'project.view',
     'ht_outsource.view',
@@ -380,7 +363,10 @@ export const ROLE_PERMISSIONS = {
     'receipt.view',
     'rejection.view',
     'debitnote.view',
-    'debitnote.create'
+    'debitnote.create',
+    'vendor_quotation.revision',
+    'procurement.document.view',
+    'procurement.document.upload'
   ]
 };
 
@@ -390,8 +376,10 @@ export const getPermissionSet = () => {
   if (isAdmin()) return ['*'];
   const selectedDepartment = normalizeDepartment(info.employee?.department || info.auth.activeDepartment || info.auth.department);
   const assignment = (Array.isArray(info.auth.assignments) ? info.auth.assignments : []).find((item) => normalizeDepartment(item.department) === selectedDepartment);
-  if (Array.isArray(assignment?.permissions)) return assignment.permissions;
-  return ROLE_PERMISSIONS[info.roleKey] || ROLE_PERMISSIONS[DEFAULT_EMPLOYEE_ROLE_BY_DEPT[info.employee?.department]] || [];
+  const permissions = Array.isArray(assignment?.permissions)
+    ? assignment.permissions
+    : (ROLE_PERMISSIONS[info.roleKey] || ROLE_PERMISSIONS[DEFAULT_EMPLOYEE_ROLE_BY_DEPT[info.employee?.department]] || []);
+  return withStoreManagerPermissions(info.roleKey, permissions);
 };
 
 export const hasPermission = (permission) => {

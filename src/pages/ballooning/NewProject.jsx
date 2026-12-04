@@ -1,14 +1,23 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import api from '../../services/ballooningApi';
-import { getAllProjectsSummary, getFullProjectData } from '../../utils/projectTracker';
+import { listSalesOrders } from '../../services/salesOrderApi';
+import {
+  applySalesOrderDrawingSelection,
+  applySalesOrderProjectSelection,
+  buildSalesOrderProjectOptions,
+  findSalesOrderProjectOption,
+  hasInspectionProjectForProjectId
+} from '../../utils/salesOrderProjectOptions';
 import { getDrawingInfo, openDrawing, drawingToFile } from '../../utils/drawingLookup';
 
 export default function NewProject() {
   const navigate = useNavigate();
   const fileRef = useRef(null);
 
-  const [projectList, setProjectList] = useState([]);
+  const [projectOptions, setProjectOptions] = useState([]);
+  const [projectLoading, setProjectLoading] = useState(true);
+  const [projectLoadError, setProjectLoadError] = useState('');
   const [availableDrawingNumbers, setAvailableDrawingNumbers] = useState([]);
 
   const [form, setForm] = useState({
@@ -26,17 +35,17 @@ export default function NewProject() {
   const [message, setMessage] = useState('');
   const [saving, setSaving] = useState(false);
   /* File the user picked on the upload field (an empty choice falls back to the
-     enquiry drawing stored for the selected Project ID + Drawing No). */
+     drawing stored for the entered Project ID + Drawing No). */
   const [userFile, setUserFile] = useState('');
 
-  /* Drawing PDF stored with the Enquiry for the chosen Project ID + Drawing No. */
-  const [enquiryDrawing, setEnquiryDrawing] = useState(null);
+  /* Drawing PDF stored for the chosen Project ID + Drawing No. */
+  const [projectDrawing, setProjectDrawing] = useState(null);
 
   useEffect(() => {
     const pid = form.projectId;
     const dwg = form.drawingNumber;
     if (!pid || !dwg) {
-      setEnquiryDrawing(null);
+      setProjectDrawing(null);
       return undefined;
     }
     let alive = true;
@@ -48,7 +57,7 @@ export default function NewProject() {
         console.error('Drawing auto-fetch failed', error);
       }
       if (!alive) return;
-      setEnquiryDrawing({
+      setProjectDrawing({
         found: info.found,
         drawingNo: info.drawingNo,
         fileName: info.fileName,
@@ -61,89 +70,68 @@ export default function NewProject() {
   }, [form.projectId, form.drawingNumber]);
 
   useEffect(() => {
-    try {
-      setProjectList(getAllProjectsSummary() || []);
-    } catch (error) {
-      console.error('Unable to load projects', error);
-      setProjectList([]);
-    }
+    let alive = true;
+    (async () => {
+      setProjectLoading(true);
+      try {
+        const options = buildSalesOrderProjectOptions(await listSalesOrders());
+        if (!alive) return;
+        setProjectOptions(options);
+        setProjectLoadError('');
+      } catch (error) {
+        if (!alive) return;
+        console.error('Unable to load Sales Order project IDs', error);
+        setProjectOptions([]);
+        setProjectLoadError('Could not load Sales Orders from PostgreSQL. Please retry.');
+      } finally {
+        if (alive) setProjectLoading(false);
+      }
+    })();
+    return () => {
+      alive = false;
+    };
   }, []);
 
   const set = (field) => (e) =>
     setForm((prev) => ({ ...prev, [field]: e.target.value }));
 
   const handleProjectIdChange = (e) => {
-    const selectedProjectId = e.target.value;
-    const summary = projectList.find((p) => p.projectId === selectedProjectId);
-    const fullData = selectedProjectId ? getFullProjectData(selectedProjectId) : null;
+    const enteredProjectId = e.target.value;
+    const option = findSalesOrderProjectOption(projectOptions, enteredProjectId);
 
-    const drawings = (fullData?.items || summary?.items || [])
-      .map((item) => item.drawingNo)
-      .filter((dn) => dn && dn.trim());
-
-    setAvailableDrawingNumbers(drawings);
-
-    const firstItem = (fullData?.items || summary?.items || [])[0] || null;
-
-    setForm((prev) => ({
-      ...prev,
-      projectId: selectedProjectId,
-      drawingNumber: '',
-      partName: firstItem?.itemName || '',
-      material: firstItem?.materialSpec || firstItem?.material || '',
-      customerName:
-        fullData?.customerDetails?.customerName ||
-        fullData?.customerDetails?.companyName ||
-        summary?.customerName ||
-        summary?.companyName ||
-        '',
-      customerPO: fullData?.customerPoNumber || summary?.customerPoNumber || '',
-      remarks: fullData?.projectRequest?.engineeringNotes || prev.remarks
-    }));
+    setAvailableDrawingNumbers(option?.drawingNumbers || []);
+    setForm((prev) => applySalesOrderProjectSelection(prev, projectOptions, enteredProjectId));
   };
 
   const handleDrawingNumberChange = (e) => {
-    const selectedDrawingNo = e.target.value;
-    setForm((prev) => ({ ...prev, drawingNumber: selectedDrawingNo }));
-
-    const fullData = getFullProjectData(form.projectId);
-    const items = fullData?.items || [];
-    const matchedItem = items.find(
-      (item) => item.drawingNo === selectedDrawingNo
-    );
-
-    if (matchedItem) {
-      setForm((prev) => ({
-        ...prev,
-        partName: matchedItem.itemName || prev.partName,
-        material: matchedItem.materialSpec || matchedItem.material || prev.material
-      }));
-      return;
-    }
-
-    /* Selection cleared → fall back to the project's first item. */
-    if (!selectedDrawingNo) {
-      const firstItem = items[0] || null;
-      setForm((prev) => ({
-        ...prev,
-        partName: firstItem?.itemName || '',
-        material: firstItem?.materialSpec || firstItem?.material || ''
-      }));
-    }
+    const enteredDrawingNumber = e.target.value;
+    setForm((prev) => applySalesOrderDrawingSelection(prev, projectOptions, enteredDrawingNumber));
   };
+
+  const selectedOption = findSalesOrderProjectOption(projectOptions, form.projectId);
 
   const submit = async (e) => {
     e.preventDefault();
+    if (saving) return;
     setSaving(true);
     setMessage('');
 
     try {
+      if (!String(form.projectId || '').trim()) {
+        throw new Error('Enter a Project ID.');
+      }
+
+      const existingProjects = await api.get('/projects');
+      if (hasInspectionProjectForProjectId(existingProjects, form.projectId)) {
+        throw new Error(`An Inspection Project already exists for ${form.projectId}.`);
+      }
+
       const project = await api.post('/projects', {
         ...form,
         createdBy: 'Admin User'
       });
 
-      const file = fileRef.current?.files?.[0] || enquiryDrawing?.file || null;
+      const file = fileRef.current?.files?.[0] || projectDrawing?.file || null;
 
       if (file) {
         const formData = new FormData();
@@ -154,7 +142,7 @@ export default function NewProject() {
 
       setMessage(
         file && !fileRef.current?.files?.[0]
-          ? 'Project saved — enquiry drawing attached automatically'
+          ? 'Project saved — project drawing attached automatically'
           : 'Project saved'
       );
 
@@ -177,49 +165,64 @@ export default function NewProject() {
       <form onSubmit={submit} className="grid gap-4 md:grid-cols-2">
         <label className="block">
           <span className="text-sm text-slate-600">Project ID *</span>
-          <select
+          <input
             required
+            type="text"
+            list="sales-order-project-ids"
             className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2"
             value={form.projectId}
             onChange={handleProjectIdChange}
-          >
-            <option value="">Select Project ID</option>
-            {projectList.map((p) => (
-              <option key={p.projectId} value={p.projectId}>
-                {p.projectId}
-              </option>
+            autoComplete="off"
+            aria-describedby="project-id-help"
+            placeholder={projectLoading
+              ? 'Loading Sales Orders... you can type a Project ID'
+              : 'Select a Sales Order Project ID or type one manually'}
+          />
+          <datalist id="sales-order-project-ids">
+            {projectOptions.map((option) => (
+              <option key={option.projectId} value={option.projectId} />
             ))}
-          </select>
+          </datalist>
+          {projectLoadError ? (
+            <span className="mt-1 block text-xs text-red-700" role="alert">{projectLoadError}</span>
+          ) : null}
+          <span id="project-id-help" className="mt-1 block text-xs text-slate-600" role={projectOptions.length === 0 && !projectLoading ? 'status' : undefined}>
+            {!projectLoading && projectOptions.length === 0
+              ? 'No Sales Order Project IDs available'
+              : 'Choose a Sales Order suggestion or type a Project ID manually.'}
+          </span>
         </label>
 
         <label className="block">
           <span className="text-sm text-slate-600">Drawing No</span>
-          <select
+          <input
+            type="text"
+            list="sales-order-drawing-numbers"
             className="mt-1 w-full rounded-md border border-slate-300 px-3 py-2"
             value={form.drawingNumber}
             onChange={handleDrawingNumberChange}
             disabled={!form.projectId}
-          >
-            <option value="">Select Drawing Number</option>
+            autoComplete="off"
+            placeholder={selectedOption ? 'Select or type a Drawing Number' : 'Type a Drawing Number'}
+          />
+          <datalist id="sales-order-drawing-numbers">
             {availableDrawingNumbers.map((dn) => (
-              <option key={dn} value={dn}>
-                {dn}
-              </option>
+              <option key={dn} value={dn} />
             ))}
-          </select>
-          {form.projectId && form.drawingNumber ? (
+          </datalist>
+          {selectedOption && form.drawingNumber ? (
             <div className="mt-1 flex items-center gap-2 text-xs">
               <button
                 type="button"
                 className="text-blue-700 underline"
-                title="Open the drawing PDF stored with the Enquiry"
+                title="Open the drawing PDF stored for this Project ID and Drawing No"
                 onClick={() => openDrawing(form.projectId, form.drawingNumber)}
               >
-                ⧉ View enquiry drawing
+                ⧉ View project drawing
               </button>
-              {enquiryDrawing && !enquiryDrawing.found && (
+              {projectDrawing && !projectDrawing.found && (
                 <span className="text-slate-500">
-                  No PDF stored — upload it from the Enquiry screen
+                  No PDF stored — upload it on the drawing upload screen
                 </span>
               )}
             </div>
@@ -228,12 +231,12 @@ export default function NewProject() {
 
         <label className="block">
           <span className="text-sm text-slate-600">Part Name</span>
-          <input readOnly className="mt-1 w-full rounded-md border border-slate-200 bg-slate-50 px-3 py-2" value={form.partName} placeholder="Auto-filled from enquiry" />
+          <input readOnly={Boolean(selectedOption)} className={`mt-1 w-full rounded-md border px-3 py-2 ${selectedOption ? 'border-slate-200 bg-slate-50' : 'border-slate-300'}`} value={form.partName} placeholder={selectedOption ? 'Auto-filled from Sales Order' : 'Enter manually'} />
         </label>
 
         <label className="block">
           <span className="text-sm text-slate-600">Customer</span>
-          <input readOnly className="mt-1 w-full rounded-md border border-slate-200 bg-slate-50 px-3 py-2" value={form.customerName} placeholder="Auto-filled from enquiry" />
+          <input readOnly={Boolean(selectedOption)} className={`mt-1 w-full rounded-md border px-3 py-2 ${selectedOption ? 'border-slate-200 bg-slate-50' : 'border-slate-300'}`} value={form.customerName} placeholder={selectedOption ? 'Auto-filled from Sales Order' : 'Enter manually'} />
         </label>
 
         <label className="block">
@@ -248,12 +251,12 @@ export default function NewProject() {
 
         <label className="block">
           <span className="text-sm text-slate-600">Material</span>
-          <input readOnly className="mt-1 w-full rounded-md border border-slate-200 bg-slate-50 px-3 py-2" value={form.material} placeholder="Auto-filled from enquiry" />
+          <input readOnly={Boolean(selectedOption)} className={`mt-1 w-full rounded-md border px-3 py-2 ${selectedOption ? 'border-slate-200 bg-slate-50' : 'border-slate-300'}`} value={form.material} placeholder={selectedOption ? 'Auto-filled from Sales Order' : 'Enter manually'} />
         </label>
 
         <label className="block">
           <span className="text-sm text-slate-600">PO No</span>
-          <input readOnly className="mt-1 w-full rounded-md border border-slate-200 bg-slate-50 px-3 py-2" value={form.customerPO} placeholder="Auto-filled from linked Customer PO" />
+          <input readOnly={Boolean(selectedOption)} className={`mt-1 w-full rounded-md border px-3 py-2 ${selectedOption ? 'border-slate-200 bg-slate-50' : 'border-slate-300'}`} value={form.customerPO} placeholder={selectedOption ? 'Auto-filled from linked Customer PO' : 'Enter manually'} />
         </label>
 
         <label className="md:col-span-2 block">
@@ -270,10 +273,10 @@ export default function NewProject() {
             className="mt-1 w-full text-sm"
             onChange={(e) => setUserFile(e.target.files?.[0]?.name || '')}
           />
-          {enquiryDrawing?.found && !userFile && (
+          {projectDrawing?.found && !userFile && (
             <span className="mt-1 block text-xs text-slate-600">
-              No file chosen → the enquiry drawing{' '}
-              <span className="font-medium">{enquiryDrawing.fileName}</span> is attached automatically.{' '}
+              No file chosen → the project drawing{' '}
+              <span className="font-medium">{projectDrawing.fileName}</span> is attached automatically.{' '}
               <button
                 type="button"
                 className="text-blue-700 underline"

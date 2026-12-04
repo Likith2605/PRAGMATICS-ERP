@@ -13,9 +13,14 @@ import ProjectIdAutocomplete from '../components/ProjectIdAutocomplete.jsx';
 import { hasPermission } from '../utils/permissions.js';
 import { isAdmin } from '../utils/auth.js';
 import { refreshProductionDispatchRequests } from '../utils/productionDispatchService.js';
-import { listDeliveryChallans, createDeliveryChallan, updateDeliveryChallan, confirmDeliveryChallanDispatch, deleteDeliveryChallan, getDeliveryChallanMigrationPreview, importMissingDeliveryChallans } from '../services/deliveryChallanApi.js';
+import { listDeliveryChallans, createDeliveryChallan, updateDeliveryChallan, confirmDeliveryChallanDispatch, deleteDeliveryChallan } from '../services/deliveryChallanApi.js';
 import { pullRecordsFromServer } from '../services/recordsSync.js';
 import { getProductionDispatchRequests } from '../utils/productionDispatchService.js';
+import {
+  getDeliveryChallanSalesOrderFormData,
+  getDeliveryChallanSalesOrderReference,
+  getEligibleDeliveryChallanSalesOrders
+} from '../utils/deliveryChallanSalesOrders.js';
 
 const generateDCNumber = () => {
   const now = new Date();
@@ -51,9 +56,8 @@ const DeliveryChallanPage = () => {
   const [selectedDispatchRequest, setSelectedDispatchRequest] = useState(null);
   const [dispatchError, setDispatchError] = useState('');
   const [historyError, setHistoryError] = useState('');
-  const [migrationPreview, setMigrationPreview] = useState(null);
-  const [migrationSelection, setMigrationSelection] = useState(new Set());
-  const [migrationBusy, setMigrationBusy] = useState(false);
+  const [salesOrderError, setSalesOrderError] = useState('');
+  const [salesOrdersLoading, setSalesOrdersLoading] = useState(true);
   const canCreateFromDispatchRequest = hasPermission('delivery.create');
 
   // Form states
@@ -92,13 +96,31 @@ const DeliveryChallanPage = () => {
   const [companyDetails, setCompanyDetails] = useState(() => getCompanyProfile());
 
   const [items, setItems] = useState([{ ...emptyItem }]);
+  const eligibleSalesOrders = useMemo(
+    () => getEligibleDeliveryChallanSalesOrders(salesOrderList, dcDetails.projectId),
+    [salesOrderList, dcDetails.projectId]
+  );
+  const salesOrderPlaceholder = salesOrdersLoading
+    ? 'Loading Sales Orders from PostgreSQL…'
+    : salesOrderError
+      ? 'Sales Orders unavailable'
+      : eligibleSalesOrders.length
+        ? '-- Select Existing Sales Order --'
+        : dcDetails.projectId
+          ? `No eligible Sales Orders for ${dcDetails.projectId}`
+          : 'No eligible Sales Orders available';
 
-  // Delivery Challans and source Sales Orders are server-authoritative.
+  // Delivery Challans and source Sales Orders load independently from PostgreSQL.
   useEffect(() => {
     let active = true;
-    Promise.all([listDeliveryChallans(), import('../services/salesOrderApi.js').then((m) => m.listSalesOrders())])
-      .then(([dcs, orders]) => { if (active) { setHistory(dcs); setSalesOrderList(orders); setHistoryError(''); } })
+    listDeliveryChallans()
+      .then((dcs) => { if (active) { setHistory(dcs); setHistoryError(''); } })
       .catch((error) => { if (active) setHistoryError(`Could not load Delivery Challans from PostgreSQL: ${error.message}`); });
+    import('../services/salesOrderApi.js')
+      .then((service) => service.listSalesOrders())
+      .then((orders) => { if (active) { setSalesOrderList(orders); setSalesOrderError(''); } })
+      .catch((error) => { if (active) setSalesOrderError(`Could not load Sales Orders from PostgreSQL: ${error.message}`); })
+      .finally(() => { if (active) setSalesOrdersLoading(false); });
     refreshProductionDispatchRequests()
       .then((requests) => { if (active) setDispatchRequests(requests); })
       .catch((error) => { if (active) setDispatchError(`Could not refresh Production dispatch requests: ${error.message}`); });
@@ -122,8 +144,20 @@ const DeliveryChallanPage = () => {
     setProjectSummaryList(getAllProjectsSummary());
   }, []);
 
+  const updateProjectId = (projectId) => {
+    setDcDetails((prev) => {
+      const selectedOrderStillMatches = getEligibleDeliveryChallanSalesOrders(salesOrderList, projectId)
+        .some((order) => getDeliveryChallanSalesOrderReference(order) === String(prev.salesOrderRef || '').trim());
+      return {
+        ...prev,
+        projectId,
+        salesOrderRef: selectedOrderStillMatches ? prev.salesOrderRef : ''
+      };
+    });
+  };
+
   const handleProjectLookup = (pid, directData) => {
-    setDcDetails((prev) => ({ ...prev, projectId: pid }));
+    updateProjectId(pid);
     if (!pid || !pid.trim()) {
       setProjectAutoLinkMsg('');
       return;
@@ -142,12 +176,6 @@ const DeliveryChallanPage = () => {
           gstNumber: data.customerDetails.gstNumber || prev.gstNumber
         }));
       }
-
-      setDcDetails((prev) => ({
-        ...prev,
-        salesOrderRef: data.soNumber || prev.salesOrderRef,
-        customerPoNumber: data.customerPoNumber || prev.customerPoNumber
-      }));
 
       if (data.items && data.items.length > 0) {
         const isBlank = items.length === 1 && !items[0].itemName.trim();
@@ -204,26 +232,17 @@ const DeliveryChallanPage = () => {
   }, [location.state]);
 
   const handleSelectSalesOrder = (soRef) => {
-    if (!soRef) return;
-    const match = salesOrderList.find((s) => s.reference === soRef);
-    if (match && match.payload) {
-      const p = match.payload;
-      setDcDetails((prev) => ({
-        ...prev,
-        salesOrderRef: p.soDetails?.soNumber || soRef,
-        customerPoRef: p.soDetails?.quotationRef || prev.customerPoRef,
-        projectId: p.soDetails?.projectId || prev.projectId,
-        deliveryLocation: p.customerDetails?.address || prev.deliveryLocation,
-        discount: p.soDetails?.discount || '',
-        currency: p.soDetails?.currency || prev.currency || 'INR',
-        exchangeRate: p.soDetails?.exchangeRate ?? prev.exchangeRate ?? '',
-        taxMode: p.soDetails?.taxMode || prev.taxMode || 'intra',
-        notes: p.soDetails?.notes || ''
-      }));
-
-      if (p.customerDetails) setCustomerDetails(p.customerDetails);
-      if (p.items && p.items.length > 0) setItems(p.items);
+    if (!soRef) {
+      setDcDetails((prev) => ({ ...prev, salesOrderRef: '' }));
+      return;
     }
+    const match = eligibleSalesOrders.find((order) => getDeliveryChallanSalesOrderReference(order) === soRef);
+    if (!match) return;
+    const selected = getDeliveryChallanSalesOrderFormData(match);
+    setDcDetails((prev) => ({ ...prev, ...selected.dcDetails }));
+    if (selected.customerDetails) setCustomerDetails(selected.customerDetails);
+    if (selected.companyDetails) setCompanyDetails(selected.companyDetails);
+    if (selected.items.length > 0) setItems(selected.items);
   };
 
   const beginDispatchRequestChallan = (request) => {
@@ -310,22 +329,6 @@ const DeliveryChallanPage = () => {
     return amount.toFixed(2);
   };
   const pendingDispatchCount = dispatchRequests.filter((request) => request.status === 'Pending').length;
-  const previewLegacyChallans = async () => {
-    setMigrationBusy(true);
-    try { setMigrationPreview(await getDeliveryChallanMigrationPreview()); setMigrationSelection(new Set()); setHistoryError(''); }
-    catch (error) { setHistoryError(`Could not preview legacy Delivery Challans: ${error.message}`); }
-    finally { setMigrationBusy(false); }
-  };
-  const importSelectedChallans = async () => {
-    setMigrationBusy(true);
-    try {
-      const selected = migrationPreview.eligible.filter((record) => migrationSelection.has(record.number));
-      const result = await importMissingDeliveryChallans(selected.map((record) => record.payload));
-      setHistory(await listDeliveryChallans()); setMigrationPreview(null);
-      setHistoryError(result.conflicts.length ? `${result.imported.length} imported; ${result.conflicts.length} conflicts remain unchanged.` : `${result.imported.length} legacy Delivery Challans imported.`);
-    } catch (error) { setHistoryError(`Legacy import was not confirmed: ${error.message}`); }
-    finally { setMigrationBusy(false); }
-  };
 
   const handleFieldChange = (index, field, value) => {
     setItems((prev) => {
@@ -493,7 +496,6 @@ const DeliveryChallanPage = () => {
             </button>
           ) : (
             <div style={{ display: 'flex', gap: 8 }}>
-            {isAdmin() && <button type="button" className="button-secondary" onClick={previewLegacyChallans} disabled={migrationBusy}>Review Legacy Data</button>}
             <button
               className="button-primary"
               onClick={() => {
@@ -542,14 +544,6 @@ const DeliveryChallanPage = () => {
       )}
 
       <div className="content-block">
-        {migrationPreview && isAdmin() && mode === 'list' && <section className="content-block" aria-label="Legacy Delivery Challan migration preview">
-          <h2>Legacy Delivery Challan Migration Preview</h2>
-          <p>Eligible: {migrationPreview.counts.eligible}; existing: {migrationPreview.counts.existing}; conflicts: {migrationPreview.counts.conflicts}; deleted IDs blocked: {migrationPreview.counts.deleted}.</p>
-          {migrationPreview.eligible.map((record) => <label key={record.number} style={{ display: 'block', padding: '4px 0' }}><input type="checkbox" checked={migrationSelection.has(record.number)} onChange={(event) => setMigrationSelection((current) => { const next = new Set(current); if (event.target.checked) next.add(record.number); else next.delete(record.number); return next; })} /> {record.number}</label>)}
-          {[...migrationPreview.conflicts, ...migrationPreview.deleted].map((record, index) => <p key={`${record.number}-${index}`}>{record.number}: {record.reason || 'Previously deleted; import blocked.'}</p>)}
-          <button type="button" className="button-primary" disabled={migrationBusy || !migrationSelection.size} onClick={importSelectedChallans}>Import Selected</button>{' '}
-          <button type="button" className="button-secondary" onClick={() => setMigrationPreview(null)}>Close Preview</button>
-        </section>}
         {mode === 'list' && (
           <>
             <div className="form-section" style={{ marginBottom: '22px', border: pendingDispatchCount ? '2px solid #f59e0b' : undefined }}>
@@ -725,19 +719,26 @@ const DeliveryChallanPage = () => {
                     onChange={(e) => handleSelectSalesOrder(e.target.value)}
                     disabled={Boolean(dcDetails.dispatchRequestId)}
                   >
-                    <option value="">-- Select Existing Sales Order --</option>
-                    {salesOrderList.map((so) => (
-                      <option key={so.reference} value={so.reference}>
-                        {so.reference} - {so.company} ({so.total})
-                      </option>
-                    ))}
+                    <option value="">{salesOrderPlaceholder}</option>
+                    {eligibleSalesOrders.map((so) => {
+                      const reference = getDeliveryChallanSalesOrderReference(so);
+                      return (
+                        <option key={reference} value={reference}>
+                          {reference} - {so.company} ({so.total})
+                        </option>
+                      );
+                    })}
                   </select>
+                  {salesOrderError && <div role="alert" className="alert alert-error">{salesOrderError}</div>}
+                  {!salesOrderError && !salesOrdersLoading && eligibleSalesOrders.length === 0 && (
+                    <div role="status" className="muted-text">{salesOrderPlaceholder}</div>
+                  )}
                 </div>
                 <div className="field-group">
                   <label>Project ID (Master Auto-link)</label>
                   <ProjectIdAutocomplete
                     value={dcDetails.projectId || ''}
-                    onChange={(val) => setDcDetails((prev) => ({ ...prev, projectId: val }))}
+                    onChange={updateProjectId}
                     onSelectProject={(pid, fullData) => handleProjectLookup(pid, fullData)}
                     placeholder="Search or select Project ID (e.g. PE-2627-0001)..."
                     autoLinkMsg={projectAutoLinkMsg}

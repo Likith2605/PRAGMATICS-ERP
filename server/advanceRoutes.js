@@ -1,5 +1,5 @@
 import express from 'express';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { getPool } from './database.js';
 import { requireAdmin, safeAuditValues } from './auth.js';
 import { hasPermissionForRole } from './departmentAccess.js';
@@ -19,7 +19,6 @@ const TYPES = Object.freeze({
     audit: 'customer_advance_audit',
     invoiceTable: 'customer_invoices',
     invoiceAudit: 'customer_invoice_audit',
-    legacyKey: 'customerAdvanceHistory',
     partyColumn: 'customer_name',
     masterTable: 'customers',
     masterName: 'company_name',
@@ -33,7 +32,6 @@ const TYPES = Object.freeze({
     audit: 'supplier_advance_audit',
     invoiceTable: 'supplier_invoices',
     invoiceAudit: 'supplier_invoice_audit',
-    legacyKey: 'supplierAdvanceHistory',
     partyColumn: 'vendor_name',
     masterTable: 'vendors',
     masterName: 'name',
@@ -90,25 +88,6 @@ const listQuery = (config) => `
     GROUP BY advance_number
   ) x ON x.advance_number = a.advance_number
 `;
-const loadLegacyRows = async (executor, config, lock = false) => {
-  const result = await executor.query(
-    `SELECT data FROM erp_state WHERE storage_key=$1${lock ? ' FOR SHARE' : ''}`,
-    [config.legacyKey]
-  );
-  return Array.isArray(result.rows[0]?.data) ? result.rows[0].data : [];
-};
-const validateLegacy = (record) => {
-  const number = String(record?.advanceNumber || '').trim();
-  const party = String(record?.party || '').trim();
-  const amount = numeric(record?.amount);
-  const currency = String(record?.currency || 'INR').trim().toUpperCase();
-  const rate = numeric(record?.exchangeRateToINR ?? record?.exchangeRate ?? 1);
-  if (!/^[A-Za-z0-9._/-]{1,80}$/.test(number)) throw bad('Advance number is missing or invalid.');
-  if (!party) throw bad('Party name is required.');
-  if (!isDate(record?.date)) throw bad('Advance date must use YYYY-MM-DD format.');
-  if (!(amount > 0) || !/^[A-Z]{3}$/.test(currency) || !(rate > 0)) throw bad('Advance amount or currency details are invalid.');
-  return { number, party, amount: roundMoney(amount), currency, rate };
-};
 const validateInput = (input) => {
   const party = String(input?.party || '').trim();
   const date = String(input?.date || '').trim();
@@ -180,22 +159,20 @@ const advanceSummary = async (executor, config, number) => {
   );
   return result.rows[0];
 };
-const insertAdvance = async (client, req, config, kind, number, input, createToken, legacyPayload = null) => {
+const insertAdvance = async (client, req, config, kind, number, input, createToken) => {
   const values = validateInput(input);
   const partyId = await findMaster(client, config, values.party);
   const result = await client.query(
     `INSERT INTO ${config.table}
       (advance_number,${config.partyColumn},${config.masterId},advance_date,amount,currency,exchange_rate_to_inr,amount_inr,
-       payment_mode,payment_reference,against_reference,remarks,legacy_payload,create_token,created_by,updated_by)
-     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$15)
+       payment_mode,payment_reference,against_reference,remarks,create_token,created_by,updated_by)
+     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14)
      RETURNING *`,
     [number, values.party, partyId, values.date, values.amount, values.currency, values.rate, values.amountINR,
-      values.mode, values.reference, values.againstRef, values.remarks,
-      legacyPayload == null ? null : JSON.stringify(legacyPayload), createToken, req.user.email]
+      values.mode, values.reference, values.againstRef, values.remarks, createToken, req.user.email]
   );
   const record = recordView({ ...result.rows[0], applied_amount: 0, applied_amount_inr: 0 });
-  await auditAdvance(client, req, config, number, legacyPayload ? 'LEGACY_IMPORT' : 'CREATE', null, record,
-    legacyPayload ? 'Explicit Admin import from migration preview' : '');
+  await auditAdvance(client, req, config, number, 'CREATE', null, record);
   return result.rows[0];
 };
 const readInvoiceValues = (config, row) => {
@@ -332,78 +309,6 @@ const adjustmentView = (row) => ({
   voidedAt: row.voided_at?.toISOString?.() || row.voided_at || null,
   voidedBy: row.voided_by || null,
   voidReason: row.void_reason || ''
-});
-
-router.get('/:kind/migration-preview', requireAdmin, async (req, res) => {
-  const config = typeConfig(req.params.kind);
-  const legacyRows = await loadLegacyRows(getPool(), config);
-  const current = await getPool().query(`SELECT advance_number,legacy_payload FROM ${config.table}`);
-  const byId = new Map(current.rows.map((row) => [row.advance_number.toLowerCase(), row]));
-  const preview = { eligible: [], existing: [], conflicts: [] };
-  const seen = new Set();
-  for (const payload of legacyRows) {
-    let normalized;
-    try { normalized = validateLegacy(payload); }
-    catch (error) { preview.conflicts.push({ number: payload?.advanceNumber || '', reason: error.message }); continue; }
-    const key = normalized.number.toLowerCase();
-    if (seen.has(key)) { preview.conflicts.push({ number: normalized.number, reason: 'Duplicate advance number in the legacy snapshot.' }); continue; }
-    seen.add(key);
-    const existing = byId.get(key);
-    if (!existing) preview.eligible.push({ number: normalized.number, payload });
-    else if (JSON.stringify(existing.legacy_payload) === JSON.stringify(payload)) preview.existing.push({ number: normalized.number });
-    else preview.conflicts.push({ number: normalized.number, reason: 'A PostgreSQL advance already uses this number.' });
-  }
-  res.json({ ...preview, counts: Object.fromEntries(Object.entries(preview).map(([key, rows]) => [key, rows.length])) });
-});
-
-router.post('/:kind/migration-preview/import', requireAdmin, async (req, res) => {
-  const config = typeConfig(req.params.kind);
-  const requested = req.body?.numbers;
-  if (!Array.isArray(requested) || !requested.length || requested.length > 1000) throw bad('Select between 1 and 1000 advances to import.');
-  const client = await getPool().connect();
-  try {
-    await client.query('BEGIN');
-    const source = await loadLegacyRows(client, config, true);
-    const selected = new Set(requested.map((value) => String(value)));
-    const byNumber = new Map(source.map((row) => [String(row?.advanceNumber || ''), row]));
-    const imported = [];
-    const conflicts = [];
-    for (const number of selected) {
-      const payload = byNumber.get(number);
-      if (!payload) { conflicts.push({ number, reason: 'Advance is no longer present in the preserved legacy snapshot.' }); continue; }
-      let normalized;
-      try { normalized = validateLegacy(payload); }
-      catch (error) { conflicts.push({ number, reason: error.message }); continue; }
-      const found = await client.query(`SELECT advance_number FROM ${config.table} WHERE lower(advance_number)=lower($1) FOR UPDATE`, [number]);
-      if (found.rowCount) { conflicts.push({ number, reason: 'A PostgreSQL advance already uses this number.' }); continue; }
-      const token = `legacy-advance-${createHash('sha256').update(`${req.params.kind}:${number}`).digest('hex')}`;
-      const suffix = normalized.number.match(/^[A-Z]+-\d{2}(\d+)$/i);
-      if (suffix) {
-        await client.query(
-          `INSERT INTO advance_sequences(advance_type,year_suffix,last_number) VALUES($1,$2,$3)
-           ON CONFLICT(advance_type,year_suffix) DO UPDATE SET last_number=GREATEST(advance_sequences.last_number,EXCLUDED.last_number)`,
-          [req.params.kind, Number(normalized.number.slice(normalized.number.indexOf('-') + 1, normalized.number.indexOf('-') + 3)), Number(suffix[1])]
-        );
-      }
-      await insertAdvance(client, req, config, req.params.kind, normalized.number, {
-        party: normalized.party,
-        date: payload.date,
-        amount: normalized.amount,
-        currency: normalized.currency,
-        exchangeRateToINR: normalized.rate,
-        mode: payload.mode,
-        reference: payload.reference,
-        againstRef: payload.againstRef,
-        remarks: payload.remarks
-      }, token, payload);
-      imported.push(number);
-    }
-    await client.query('COMMIT');
-    res.json({ imported, conflicts });
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
-  } finally { client.release(); }
 });
 
 router.get('/:kind', async (req, res) => {

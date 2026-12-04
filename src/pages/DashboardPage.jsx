@@ -5,7 +5,7 @@ import {
   FilePlus2, FileText, Gauge, HardHat, PackageCheck, PackageOpen, ReceiptText,
   ShoppingCart, Truck, Users, Wrench, Trash2
 } from 'lucide-react';
-import { hasPermission } from '../utils/permissions.js';
+import { hasPermission, isAdmin } from '../utils/permissions.js';
 import { INDENT_STATUS } from '../utils/workflowService.js';
 import { convertToINR } from '../utils/currency.js';
 import { invReceivableINR } from '../utils/invoiceValues.js';
@@ -115,9 +115,39 @@ const DashboardPage = () => {
   const [materialReturns, setMaterialReturns] = useState([]);
   const [stockTransactions, setStockTransactions] = useState([]);
   const [purchaseIndents, setPurchaseIndents] = useState([]);
+  const [pendingVendorQuotations, setPendingVendorQuotations] = useState([]);
+  const [pendingVendorQuotationsLoading, setPendingVendorQuotationsLoading] = useState(true);
+  const [pendingVendorQuotationsError, setPendingVendorQuotationsError] = useState('');
   const [employees, setEmployees] = useState(0);
   const [dashboardError, setDashboardError] = useState('');
   const [dashboardLoading, setDashboardLoading] = useState(true);
+  const canApproveVendorQuotations = isAdmin();
+
+  useEffect(() => {
+    if (!canApproveVendorQuotations) return undefined;
+    let active = true;
+    const refresh = async () => {
+      try {
+        const rows = await listProcurementRecords('vendorQuotation');
+        if (active) {
+          setPendingVendorQuotations(rows.filter((quotation) => quotation.status === 'Received'));
+          setPendingVendorQuotationsError('');
+        }
+      } catch (error) {
+        if (active) setPendingVendorQuotationsError(error.message || 'Vendor Quotation approvals could not be loaded from PostgreSQL.');
+      } finally {
+        if (active) setPendingVendorQuotationsLoading(false);
+      }
+    };
+    void refresh();
+    const interval = window.setInterval(() => { void refresh(); }, 30000);
+    window.addEventListener('focus', refresh);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [canApproveVendorQuotations]);
 
   // Keep the dashboard hidden until every authoritative source has loaded.
   useEffect(() => {
@@ -307,6 +337,26 @@ const DashboardPage = () => {
             }
           }}><Trash2 size={14} aria-hidden="true" /> Delete</button>}</div></td></tr>)}</tbody>
         </table></div>}
+      </section>}
+
+      {canApproveVendorQuotations && <section className="content-block dashboard-approval" aria-labelledby="dashboard-vendor-quotation-approval-title">
+        <div className="block-header dashboard-section-header"><div className="dashboard-section-title"><ClipboardCheck size={18} strokeWidth={1.75} aria-hidden="true" /><h2 id="dashboard-vendor-quotation-approval-title">Vendor Quotations Awaiting Approval</h2></div><span className="dashboard-count">{pendingVendorQuotations.length} pending</span></div>
+        {pendingVendorQuotationsError ? <p className="form-error" role="alert">{pendingVendorQuotationsError}</p>
+          : pendingVendorQuotationsLoading ? <p className="dashboard-empty" role="status">Loading vendor quotations from PostgreSQL...</p>
+            : pendingVendorQuotations.length === 0 ? <p className="dashboard-empty">No vendor quotations are waiting for your approval.</p>
+              : <div className="history-table-wrapper"><table className="history-table">
+                <thead><tr><th>Vendor Quotation</th><th>Vendor</th><th>Vendor Enquiry</th><th>Purchase Indent</th><th>Submission Date</th><th>Submitted By</th><th>Approval Status</th><th>Action</th></tr></thead>
+                <tbody>{pendingVendorQuotations.map((quotation) => <tr key={quotation.quotationNumber}>
+                  <td><strong>{quotation.quotationNumber}</strong></td>
+                  <td>{quotation.vendorName || '—'}</td>
+                  <td>{quotation.enquiryNumber || '—'}</td>
+                  <td>{quotation.indentNumber || '—'}</td>
+                  <td>{String(quotation.submittedAt || quotation.createdAt || '').slice(0, 10) || '—'}</td>
+                  <td>{quotation.createdBy || '—'}</td>
+                  <td>Awaiting Admin approval</td>
+                  <td><button className="button-primary button-small" onClick={() => navigate(`/vendor-quotations/review/${encodeURIComponent(quotation.quotationNumber)}`)}>View / Review</button></td>
+                </tr>)}</tbody>
+              </table></div>}
       </section>}
 
       <section className="dashboard-metric-section" aria-labelledby="dashboard-financial-title">

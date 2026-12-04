@@ -1,0 +1,413 @@
+.vendor-quotation-page .vq-table-wrapper {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+.vendor-quotation-page .vq-table-wrapper > table {
+  width: 100%;
+  min-width: 850px;
+  table-layout: auto;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.vendor-quotation-page .vq-table-wrapper th,
+.vendor-quotation-page .vq-table-wrapper td {
+  box-sizing: border-box;
+  padding: 10px 12px;
+  vertical-align: middle;
+}
+
+.vendor-quotation-page .vq-table-wrapper th {
+  white-space: nowrap;
+  background: #f1f5f9;
+}
+
+.vendor-quotation-page .vq-table-wrapper tbody tr {
+  height: 64px;
+}
+
+.vendor-quotation-page .vq-table-wrapper tbody tr:nth-child(even) td {
+  background: #fbfdff;
+}
+
+.vendor-quotation-page .vq-table-wrapper tbody tr:hover td {
+  background: #f1f5f9;
+}
+
+.vendor-quotation-page .vq-history-table {
+  min-width: 1100px !important;
+}
+
+.vendor-quotation-page .vq-history-table th:last-child,
+.vendor-quotation-page .vq-history-table td:last-child {
+  position: sticky;
+  right: 0;
+  z-index: 2;
+  min-width: 200px;
+  width: 200px;
+  white-space: normal;
+  background: #ffffff;
+  box-shadow: -8px 0 12px -10px rgb(15 23 42 / 45%);
+}
+
+.vendor-quotation-page .vq-history-table th:last-child {
+  z-index: 4;
+  background: #f1f5f9;
+}
+
+.vendor-quotation-page .vq-history-table tbody tr:nth-child(even) td:last-child {
+  background: #fbfdff;
+}
+
+.vendor-quotation-page .vq-history-table tbody tr:hover td:last-child {
+  background: #f1f5f9;
+}
+
+.vendor-quotation-page .vq-history-table th.vq-count-cell,
+.vendor-quotation-page .vq-history-table td.vq-count-cell,
+.vendor-quotation-page .vq-history-table th.vq-delivery-cell,
+.vendor-quotation-page .vq-history-table td.vq-delivery-cell {
+  text-align: center;
+}
+
+.vendor-quotation-page .vq-history-table th.vq-total-cell,
+.vendor-quotation-page .vq-history-table td.vq-total-cell {
+  text-align: right;
+}
+
+.vendor-quotation-page .vq-history-table td.vq-total-cell {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.vendor-quotation-page .vq-quotation-cell,
+.vendor-quotation-page .vq-id-cell {
+  white-space: nowrap;
+}
+
+.vendor-quotation-page .vq-id-value,
+.vendor-quotation-page .vq-id-cell > span {
+  white-space: nowrap;
+}
+
+.vendor-quotation-page .vq-id-cell > .vq-secondary-text {
+  white-space: nowrap;
+}
+
+.vendor-quotation-page .vq-secondary-text {
+  display: block;
+  margin-top: 3px;
+  color: #64748b;
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: normal;
+}
+
+.vendor-quotation-page .vq-status-note {
+  max-width: 180px;
+}
+
+.vendor-quotation-page .vq-vendor-cell {
+  min-width: 160px;
+}
+
+.vendor-quotation-page .vq-vendor-name {
+  display: -webkit-box;
+  max-width: 250px;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.vendor-quotation-page .vq-action-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+  width: 100%;
+}
+
+.vendor-quotation-page .vq-action-stack .button-small,
+.vendor-quotation-page .vq-action-stack .action-select {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+}
+
+.vendor-quotation-page .vq-action-stack .button-small {
+  white-space: normal;
+}
+
+.vendor-quotation-page .vq-enquiry-table {
+  min-width: 920px !important;
+}
+
+.vendor-quotation-page .vq-enquiry-table th:last-child,
+.vendor-quotation-page .vq-enquiry-table td:last-child,
+.vendor-quotation-page .vq-comparison-table th:last-child,
+.vendor-quotation-page .vq-comparison-table td:last-child {
+  position: sticky;
+  right: 0;
+  z-index: 2;
+  min-width: 140px;
+  background: #ffffff;
+  box-shadow: -8px 0 12px -10px rgb(15 23 42 / 45%);
+}
+
+.vendor-quotation-page .vq-enquiry-table th:last-child,
+.vendor-quotation-page .vq-comparison-table th:last-child {
+  z-index: 4;
+  background: #f1f5f9;
+}
+
+.vendor-quotation-page .vq-enquiry-table tbody tr:nth-child(even) td:last-child,
+.vendor-quotation-page .vq-comparison-table tbody tr:nth-child(even) td:last-child {
+  background: #fbfdff;
+}
+
+.vendor-quotation-page .vq-enquiry-table tbody tr:hover td:last-child,
+.vendor-quotation-page .vq-comparison-table tbody tr:hover td:last-child {
+  background: #f1f5f9;
+}
+
+.vendor-quotation-page .vq-enquiry-table td:nth-child(1),
+.vendor-quotation-page .vq-enquiry-table td:nth-child(2),
+.vendor-quotation-page .vq-enquiry-table td:nth-child(3) {
+  white-space: nowrap;
+}
+
+.vendor-quotation-page .vq-enquiry-table td:nth-child(4),
+.vendor-quotation-page .vq-enquiry-table th:nth-child(4),
+.vendor-quotation-page .vq-enquiry-table td:nth-child(5),
+.vendor-quotation-page .vq-enquiry-table th:nth-child(5) {
+  text-align: center;
+}
+
+.vendor-quotation-page .vq-comparison-table {
+  min-width: 1100px !important;
+}
+
+.vendor-quotation-page .vq-comparison-table td:nth-child(2) {
+  white-space: nowrap;
+}
+
+.vendor-quotation-page .vq-comparison-table th.vq-total-cell,
+.vendor-quotation-page .vq-comparison-table td.vq-total-cell,
+.vendor-quotation-page .vq-comparison-table td.vq-comparison-item-cell {
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.vendor-quotation-page .vq-comparison-table th.vq-delivery-cell,
+.vendor-quotation-page .vq-comparison-table td.vq-delivery-cell {
+  text-align: center;
+}
+
+.vendor-quotation-page .vq-items-table {
+  min-width: 1450px !important;
+}
+
+.vendor-quotation-page .vq-items-table th:nth-child(1),
+.vendor-quotation-page .vq-items-table td:nth-child(1),
+.vendor-quotation-page .vq-items-table th:nth-child(4),
+.vendor-quotation-page .vq-items-table td:nth-child(4),
+.vendor-quotation-page .vq-items-table th:nth-child(5),
+.vendor-quotation-page .vq-items-table td:nth-child(5),
+.vendor-quotation-page .vq-items-table th:nth-child(6),
+.vendor-quotation-page .vq-items-table td:nth-child(6),
+.vendor-quotation-page .vq-items-table th:nth-child(8),
+.vendor-quotation-page .vq-items-table td:nth-child(8),
+.vendor-quotation-page .vq-items-table th:nth-child(9),
+.vendor-quotation-page .vq-items-table td:nth-child(9),
+.vendor-quotation-page .vq-items-table th:nth-child(13),
+.vendor-quotation-page .vq-items-table td:nth-child(13),
+.vendor-quotation-page .vq-items-table th:nth-child(14),
+.vendor-quotation-page .vq-items-table td:nth-child(14) {
+  text-align: center;
+}
+
+.vendor-quotation-page .vq-items-table th:nth-child(7),
+.vendor-quotation-page .vq-items-table td:nth-child(7),
+.vendor-quotation-page .vq-items-table th:nth-child(10),
+.vendor-quotation-page .vq-items-table td:nth-child(10),
+.vendor-quotation-page .vq-items-table th:nth-child(11),
+.vendor-quotation-page .vq-items-table td:nth-child(11),
+.vendor-quotation-page .vq-items-table th:nth-child(12),
+.vendor-quotation-page .vq-items-table td:nth-child(12) {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.vendor-quotation-page .vq-modal-table-wrapper {
+  width: 100%;
+}
+
+.vendor-quotation-page .vq-modal-items-table {
+  min-width: 980px !important;
+}
+
+.vendor-quotation-page .vq-modal-items-table th:nth-child(1),
+.vendor-quotation-page .vq-modal-items-table td:nth-child(1),
+.vendor-quotation-page .vq-modal-items-table th:nth-child(4),
+.vendor-quotation-page .vq-modal-items-table td:nth-child(4),
+.vendor-quotation-page .vq-modal-items-table th:nth-child(5),
+.vendor-quotation-page .vq-modal-items-table td:nth-child(5),
+.vendor-quotation-page .vq-modal-items-table th:nth-child(7),
+.vendor-quotation-page .vq-modal-items-table td:nth-child(7),
+.vendor-quotation-page .vq-modal-items-table th:nth-child(8),
+.vendor-quotation-page .vq-modal-items-table td:nth-child(8),
+.vendor-quotation-page .vq-modal-items-table th:nth-child(11),
+.vendor-quotation-page .vq-modal-items-table td:nth-child(11) {
+  text-align: center;
+}
+
+.vendor-quotation-page .vq-modal-items-table th:nth-child(6),
+.vendor-quotation-page .vq-modal-items-table td:nth-child(6),
+.vendor-quotation-page .vq-modal-items-table th:nth-child(9),
+.vendor-quotation-page .vq-modal-items-table td:nth-child(9),
+.vendor-quotation-page .vq-modal-items-table th:nth-child(10),
+.vendor-quotation-page .vq-modal-items-table td:nth-child(10) {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.vq-review-page {
+  display: grid;
+  gap: 18px;
+}
+
+.vq-review-header {
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.vq-review-header p {
+  margin: 6px 0 0;
+  color: #64748b;
+}
+
+.vq-review-status {
+  flex: 0 0 auto;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+.vq-review-status--approved {
+  background: #f0fdf4;
+  color: #166534;
+}
+
+.vq-review-status--rejected {
+  background: #fef2f2;
+  color: #991b1b;
+}
+
+.vq-review-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+}
+
+.vq-review-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+  overflow-wrap: anywhere;
+}
+
+.vq-review-detail > span {
+  color: #64748b;
+  font-size: 12px;
+}
+
+.vq-review-detail > strong {
+  color: #0f172a;
+  font-size: 13px;
+}
+
+.vq-review-table-wrapper {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.vq-review-table-wrapper table {
+  min-width: 1180px;
+}
+
+.vq-review-totals {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.vq-review-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #ffffff;
+}
+
+.vq-review-warning {
+  color: #92400e;
+  background: #fffbeb;
+}
+
+.vq-review-revision-list {
+  display: grid;
+  gap: 14px;
+}
+
+.vq-review-revision-card {
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #fff;
+}
+
+.vq-review-revision-card > .block-header {
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.vq-review-revision-card > .block-header h3 {
+  margin: 0;
+}
+
+.vq-review-revision-card > p {
+  margin: 8px 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .vq-review-header {
+    flex-direction: column;
+  }
+
+  .vq-review-actions {
+    justify-content: stretch;
+  }
+
+  .vq-review-actions button {
+    flex: 1 1 100%;
+  }
+}

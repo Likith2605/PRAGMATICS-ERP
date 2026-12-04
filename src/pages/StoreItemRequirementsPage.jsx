@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import NotificationsPanel from '../components/NotificationsPanel.jsx';
 import {
@@ -7,6 +7,7 @@ import {
   getRequirementIndents,
   createIndentFromRequirement
 } from '../utils/productionRequirementService.js';
+import { hydrateInventoryItemAuthority } from '../utils/storeService.js';
 import {
   listRequirements,
   getRequirement as getRequirementApi,
@@ -14,19 +15,20 @@ import {
   requirementAction
 } from '../services/productionApi.js';
 import { hasPermission, isAdmin } from '../utils/permissions.js';
-import { getAvailabilityChecks, hydrateAvailabilityChecks } from '../utils/workflowService.js';
 import { listProcurementRecords } from '../services/procurementIntakeApi.js';
-import { importLegacyAvailabilityChecks, previewLegacyAvailabilityChecks } from '../services/availabilityCheckApi.js';
 
 const badgeClass = (status) =>
   `status-badge st-${String(status || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}`;
 
 const qty = (v) => Number(v) || 0;
+const requirementInventoryCodes = (rows) => (rows || []).flatMap((record) =>
+  (record.items || []).flatMap((item) => [item.itemCode, item.itemId, item.itemName])
+);
 
 const StoreItemRequirementsPage = () => {
   const navigate = useNavigate();
   const location = useLocation();
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [searchParams] = useSearchParams();
 
   const [viewNo, setViewNo] = useState(null);
   const [search, setSearch] = useState('');
@@ -34,12 +36,11 @@ const StoreItemRequirementsPage = () => {
   const [message, setMessage] = useState(null);
   const [tick, setTick] = useState(0);
   const [indentSyncReady, setIndentSyncReady] = useState(false);
-  const [availabilityPreview, setAvailabilityPreview] = useState(null);
-  const [selectedLegacyChecks, setSelectedLegacyChecks] = useState([]);
-  const [availabilityImportBusy, setAvailabilityImportBusy] = useState(false);
   const [requirements, setRequirements] = useState([]);
   const [requirementsLoading, setRequirementsLoading] = useState(true);
   const [requirementsError, setRequirementsError] = useState('');
+  const [inventoryLoading, setInventoryLoading] = useState(true);
+  const [inventoryError, setInventoryError] = useState('');
 
   // review state
   const [reviewRemarks, setReviewRemarks] = useState('');
@@ -50,74 +51,66 @@ const StoreItemRequirementsPage = () => {
   const [indentReason, setIndentReason] = useState('');
   const [indentRemarks, setIndentRemarks] = useState('');
   const [indentRequiredDate, setIndentRequiredDate] = useState('');
+  const deepLinkHandled = useRef('');
 
   useEffect(() => {
     let active = true;
     setRequirementsLoading(true);
     setRequirementsError('');
-    Promise.all([listProcurementRecords('purchaseIndent'), hydrateAvailabilityChecks(), listRequirements()]).then(([, , requirementRows]) => {
-        if (!active) return;
-        setRequirements(requirementRows);
-        setIndentSyncReady(true);
-        setTick((value) => value + 1);
-      }).catch((error) => {
-        if (!active) return;
-        setRequirements([]);
-        setRequirementsError(error.message || 'Could not load Production Requirements from PostgreSQL.');
-        setMessage({ type: 'err', text: `PostgreSQL workflow data could not be refreshed: ${error.message}` });
-      }).finally(() => { if (active) setRequirementsLoading(false); });
+    setInventoryLoading(true);
+    setInventoryError('');
+    const requirementLoader = listRequirements().then(async (rows) => {
+      if (active) setRequirements(rows);
+      await hydrateInventoryItemAuthority(requirementInventoryCodes(rows)).catch((error) => {
+        if (active) setInventoryError(error.message || 'Inventory could not be loaded.');
+      });
+      return rows;
+    });
+    requirementLoader.catch((error) => {
+      if (!active) return;
+      setRequirements([]);
+      setRequirementsError(error.message || 'Could not load Production Requirements from PostgreSQL.');
+    }).finally(() => {
+      if (!active) return;
+      setRequirementsLoading(false);
+      setInventoryLoading(false);
+    });
+    listProcurementRecords('purchaseIndent').then(() => {
+      if (active) setIndentSyncReady(true);
+    }).catch((error) => {
+      if (active) setMessage({ type: 'err', text: `Purchase Indents could not be refreshed: ${error.message}` });
+    });
     return () => { active = false; };
   }, []);
 
-  const loadAvailabilityPreview = async () => {
-    try {
-      const preview = await previewLegacyAvailabilityChecks();
-      setAvailabilityPreview(preview);
-      setSelectedLegacyChecks([]);
-    } catch (error) {
-      setMessage({ type: 'err', text: `Legacy availability preview failed: ${error.message}` });
-    }
-  };
-
-  const importSelectedAvailabilityChecks = async () => {
-    if (!selectedLegacyChecks.length || !window.confirm(`Import ${selectedLegacyChecks.length} selected availability check(s) into PostgreSQL? Legacy records will be preserved.`)) return;
-    setAvailabilityImportBusy(true);
-    try {
-      const result = await importLegacyAvailabilityChecks(selectedLegacyChecks);
-      setAvailabilityPreview(null);
-      setSelectedLegacyChecks([]);
-      setMessage({ type: 'ok', text: `${result.imported.length} selected availability check(s) imported. Legacy data was preserved.` });
-      await hydrateAvailabilityChecks();
-      setTick((value) => value + 1);
+  useEffect(() => {
+    let active = true;
+    const refreshRequirements = async () => {
       try {
-        setAvailabilityPreview(await previewLegacyAvailabilityChecks());
-      } catch (previewError) {
-        setMessage({ type: 'err', text: `${result.imported.length} check(s) were imported, but the preview could not be refreshed: ${previewError.message}` });
+        const rows = await listRequirements();
+        if (!active) return;
+        setRequirements(rows);
+        setRequirementsError('');
+        await hydrateInventoryItemAuthority(requirementInventoryCodes(rows)).catch((error) => {
+          if (active) setInventoryError(error.message || 'Inventory could not be loaded.');
+        });
+      } catch (error) {
+        if (active) setRequirementsError(error.message || 'Could not refresh Production Requirements from PostgreSQL.');
       }
-    } catch (error) {
-      setMessage({ type: 'err', text: `Availability check import failed: ${error.message}` });
-    } finally {
-      setAvailabilityImportBusy(false);
-    }
-  };
+    };
+    const interval = window.setInterval(() => { void refreshRequirements(); }, 30000);
+    window.addEventListener('focus', refreshRequirements);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+      window.removeEventListener('focus', refreshRequirements);
+    };
+  }, []);
 
   const authoritativeRequirements = useMemo(
     () => requirements.filter((r) => r.status !== REQUIREMENT_STATUS.DRAFT),
     [requirements]
   );
-  const legacyChecks = useMemo(() => getAvailabilityChecks(), [tick]);
-
-  /* Deep links: /store/item-requirements?req=PR-0001 or location state.openRequirement. */
-  useEffect(() => {
-    const wanted =
-      searchParams.get('req') || location.state?.openRequirement || location.state?.requirementNumber;
-    if (wanted && requirements.some((r) => r.requirementNumber === wanted)) {
-      openRequirement(wanted);
-      if (searchParams.get('req')) setSearchParams({}, { replace: true });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   const flash = (type, text) => {
     setMessage({ type, text });
     setTick((t) => t + 1);
@@ -125,7 +118,8 @@ const StoreItemRequirementsPage = () => {
   };
 
   const requirement = viewNo ? requirements.find((r) => r.requirementNumber === viewNo) || null : null;
-  const lines = requirement ? computeRequirementLines(requirement) : [];
+  const inventoryReady = !inventoryLoading && !inventoryError;
+  const lines = requirement && inventoryReady ? computeRequirementLines(requirement) : [];
   const indents = requirement ? getRequirementIndents(requirement.requirementNumber) : [];
   const shortageLines = lines.filter((l) => l.remainingShortageQty > 0);
 
@@ -141,7 +135,7 @@ const StoreItemRequirementsPage = () => {
     });
   }, [authoritativeRequirements, search, statusFilter]);
 
-  const openRequirement = (no) => {
+  const openRequirement = useCallback((no) => {
     const rec = requirements.find((r) => r.requirementNumber === no);
     if (!rec) return;
     setViewNo(no);
@@ -153,7 +147,9 @@ const StoreItemRequirementsPage = () => {
     });
     setLineRemarks(remarksByLine);
     // default indent selections to every remaining-shortage line
-    const computed = computeRequirementLines(rec).filter((l) => l.remainingShortageQty > 0);
+    const computed = !inventoryLoading && !inventoryError
+      ? computeRequirementLines(rec).filter((l) => l.remainingShortageQty > 0)
+      : [];
     setSelectedLineIds(computed.map((l) => l.lineId));
     const qtyByLine = {};
     computed.forEach((l) => {
@@ -163,7 +159,18 @@ const StoreItemRequirementsPage = () => {
     setIndentReason(`Shortage from Production Requirement ${no}`);
     setIndentRemarks('');
     setIndentRequiredDate(rec.requiredDate || '');
-  };
+  }, [requirements, inventoryLoading, inventoryError]);
+
+  /* Deep links: /store/item-requirements?req=PR-0001 or location state.openRequirement. */
+  useEffect(() => {
+    const wanted =
+      searchParams.get('req') || location.state?.openRequirement || location.state?.requirementNumber;
+    const marker = wanted ? `${location.key}:${wanted}` : '';
+    if (wanted && marker !== deepLinkHandled.current && requirements.some((r) => r.requirementNumber === wanted)) {
+      deepLinkHandled.current = marker;
+      openRequirement(wanted);
+    }
+  }, [requirements, searchParams, location.key, location.state, openRequirement]);
 
   const backToList = () => {
     setViewNo(null);
@@ -276,6 +283,11 @@ const StoreItemRequirementsPage = () => {
         flash('err', `Purchase Indent ${indent.indentNumber} was created, but the requirement list could not be refreshed: ${refreshError.message}`);
         return;
       }
+      setInventoryLoading(true);
+      setInventoryError('');
+      await hydrateInventoryItemAuthority(requirementInventoryCodes(refreshedRequirements)).catch((error) => {
+        setInventoryError(error.message || 'Inventory could not be loaded.');
+      }).finally(() => setInventoryLoading(false));
       setRequirements(refreshedRequirements);
       setSelectedLineIds([]);
       setIndentRemarks('');
@@ -343,6 +355,11 @@ const StoreItemRequirementsPage = () => {
         </div>
 
         {messageBox}
+        {inventoryError && (
+          <div role="alert" style={{ padding: '10px 14px', borderRadius: '8px', marginBottom: '16px', background: '#fee2e2', color: '#b91c1c', fontWeight: 600 }}>
+            Inventory not loaded. {inventoryError}
+          </div>
+        )}
 
         <div className="content-block">
           <div className="block-header">
@@ -372,11 +389,11 @@ const StoreItemRequirementsPage = () => {
           <div className="content-block">
             <div className="block-header">
               <h3 className="block-title">Stock Availability Check</h3>
-              <span className={badgeClass(shortage > 0 ? 'Shortage Identified' : 'Stock Available')}>
-                {shortage > 0 ? `${shortage} item(s) in shortage` : 'All available'}
+              <span className={badgeClass(inventoryReady ? (shortage > 0 ? 'Shortage Identified' : 'Stock Available') : 'Pending')}>
+                {inventoryLoading ? 'Loading inventory…' : inventoryError ? 'Inventory not loaded' : shortage > 0 ? `${shortage} item(s) in shortage` : 'All available'}
               </span>
             </div>
-            <div className="history-table-wrapper">
+              {inventoryLoading ? <p className="muted-text">Loading inventory…</p> : inventoryError ? null : <div className="history-table-wrapper">
               <table className="history-table">
                 <thead>
                   <tr>
@@ -430,7 +447,7 @@ const StoreItemRequirementsPage = () => {
                   ))}
                 </tbody>
               </table>
-            </div>
+            </div>}
 
             <div className="field-group full-width" style={{ marginTop: '14px' }}>
               <label>Store remarks</label>
@@ -442,7 +459,7 @@ const StoreItemRequirementsPage = () => {
               />
             </div>
             <div className="form-actions" style={{ justifyContent: 'flex-start' }}>
-              <button className="button-primary" onClick={handleSaveReview}>
+              <button className="button-primary" onClick={handleSaveReview} disabled={!inventoryReady}>
                 {reviewed ? 'Re-save Stock Review' : 'Save Stock Review'}
               </button>
             </div>
@@ -680,6 +697,11 @@ const StoreItemRequirementsPage = () => {
       </div>
 
       {messageBox}
+      {inventoryError && (
+        <div role="alert" style={{ padding: '10px 14px', borderRadius: '8px', marginBottom: '16px', background: '#fee2e2', color: '#b91c1c', fontWeight: 600 }}>
+          Inventory not loaded. {inventoryError}
+        </div>
+      )}
 
       <div className="content-block">
         <div className="block-header">
@@ -773,89 +795,6 @@ const StoreItemRequirementsPage = () => {
         </div>
       </div>
 
-      {isAdmin() && (
-        <div className="content-block">
-          <div className="block-header">
-            <h3 className="block-title">Availability check legacy reconciliation</h3>
-            <button type="button" className="button-secondary" onClick={loadAvailabilityPreview}>Preview legacy records</button>
-          </div>
-          <p className="muted-text">Preview and selectively import eligible legacy checks. Conflicts are not imported, and the legacy snapshot is preserved.</p>
-          {availabilityPreview && (
-            <>
-              <p className="muted-text">
-                Eligible: {availabilityPreview.counts?.eligible || 0} · Already present: {availabilityPreview.counts?.existing || 0} · Conflicts: {availabilityPreview.counts?.conflicts || 0}
-              </p>
-              <div className="history-table-wrapper">
-                <table className="history-table">
-                  <thead><tr><th>Select</th><th>Sales Order</th><th>Checked By</th><th>Checked At</th><th>Remarks</th></tr></thead>
-                  <tbody>
-                    {(availabilityPreview.eligible || []).map(({ soNumber, record }) => (
-                      <tr key={soNumber}>
-                        <td><input aria-label={`Select ${soNumber}`} type="checkbox" checked={selectedLegacyChecks.includes(soNumber)} onChange={(event) => setSelectedLegacyChecks((items) => event.target.checked ? [...items, soNumber] : items.filter((item) => item !== soNumber))} /></td>
-                        <td><strong>{soNumber}</strong></td><td>{record.checkedBy || '—'}</td><td>{record.checkedDate || record.checkedAt || '—'}</td><td>{record.remarks || '—'}</td>
-                      </tr>
-                    ))}
-                    {(availabilityPreview.conflicts || []).map((item, index) => (
-                      <tr key={`conflict-${item.soNumber}-${index}`}><td>—</td><td>{item.soNumber || '—'}</td><td colSpan="3">{item.reason}</td></tr>
-                    ))}
-                    {!(availabilityPreview.eligible || []).length && !(availabilityPreview.conflicts || []).length && (
-                      <tr><td colSpan="5" className="no-history-row">No legacy availability checks need reconciliation.</td></tr>
-                    )}
-                  </tbody>
-                </table>
-              </div>
-              <button type="button" className="button-primary" disabled={!selectedLegacyChecks.length || availabilityImportBusy} onClick={importSelectedAvailabilityChecks}>
-                {availabilityImportBusy ? 'Importing…' : `Import selected (${selectedLegacyChecks.length})`}
-              </button>
-            </>
-          )}
-        </div>
-      )}
-
-      <div className="content-block">
-        <div className="block-header">
-          <h3 className="block-title">Legacy — Sales Order material checks (read-only)</h3>
-          <span className={badgeClass('Archived')}>Old workflow · data preserved</span>
-        </div>
-        <p className="muted-text" style={{ marginBottom: '10px' }}>
-          Sales Order availability checks created before the Item Requirement workflow. Existing records are kept
-          for traceability; new checks now originate from Production Item Requirements.
-        </p>
-        <div className="history-table-wrapper">
-          <table className="history-table">
-            <thead>
-              <tr>
-                <th>SO Number</th>
-                <th>Checked By</th>
-                <th>Checked At</th>
-                <th>Lines</th>
-                <th>With Shortage</th>
-                <th>Remarks</th>
-              </tr>
-            </thead>
-            <tbody>
-              {legacyChecks.length === 0 ? (
-                <tr>
-                  <td colSpan="6" className="no-history-row">No legacy Sales Order checks recorded.</td>
-                </tr>
-              ) : (
-                legacyChecks.map((c, idx) => (
-                  <tr key={`${c.soNumber || 'so'}-${idx}`}>
-                    <td><strong>{c.soNumber || '—'}</strong></td>
-                    <td>{c.checkedBy || '—'}</td>
-                    <td>{c.checkedDate || c.checkedAt || '—'}</td>
-                    <td>{(c.lines || []).length}</td>
-                    <td>
-                      {(c.lines || []).filter((l) => qty(l.shortageQty) > 0).length}
-                    </td>
-                    <td>{c.remarks || '—'}</td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
     </section>
   );
 };

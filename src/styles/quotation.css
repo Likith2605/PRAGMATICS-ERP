@@ -328,13 +328,12 @@ button {
 .sales-order-history-action { width: 26%; }
 
 .customer-invoice-history-table { table-layout: fixed; }
-.customer-invoice-history-date { width: 9%; }
-.customer-invoice-history-number { width: 14%; }
-.customer-invoice-history-quotation { width: 11%; }
-.customer-invoice-history-customer { width: 19%; }
-.customer-invoice-history-job-card { width: 20%; }
-.customer-invoice-history-total { width: 10%; }
-.customer-invoice-history-action { width: 17%; }
+.customer-invoice-history-project { width: 14%; }
+.customer-invoice-history-date { width: 10%; }
+.customer-invoice-history-quotation { width: 14%; }
+.customer-invoice-history-customer { width: 24%; }
+.customer-invoice-history-total { width: 14%; }
+.customer-invoice-history-action { width: 24%; }
 .customer-invoice-history-table .customer-invoice-total-cell { text-align: right; white-space: nowrap; }
 
 .history-table th,
@@ -2773,3 +2772,317 @@ button {
   line-height: 1.5;
 }
 .terms-fetch-note-empty { background: #f8fafc; border-color: #e2e8f0; color: #475569; }
+
+/* Compact Vendor Enquiry allocation form */
+.vendor-enquiry-create {
+  display: grid;
+  gap: 14px;
+}
+
+.vendor-enquiry-create > .form-section {
+  gap: 12px;
+  padding: 14px;
+  border-radius: 14px;
+}
+
+.vendor-enquiry-reference-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.vendor-enquiry-reference-grid .field-group {
+  gap: 5px;
+}
+
+.vendor-enquiry-reference-grid .field-group input {
+  height: 40px;
+  padding: 8px 10px;
+}
+
+.vendor-enquiry-materials-table {
+  width: 100%;
+  min-width: 0;
+  table-layout: fixed;
+}
+
+.vendor-enquiry-materials-table th,
+.vendor-enquiry-materials-table td {
+  padding: 8px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.vendor-enquiry-materials-table th:nth-child(1) { width: 5%; }
+.vendor-enquiry-materials-table th:nth-child(2) { width: 13%; }
+.vendor-enquiry-materials-table th:nth-child(3) { width: 13%; }
+.vendor-enquiry-materials-table th:nth-child(4) { width: 7%; }
+.vendor-enquiry-materials-table th:nth-child(5) { width: 8%; }
+.vendor-enquiry-materials-table th:nth-child(6) { width: 8%; }
+.vendor-enquiry-materials-table th:nth-child(7) { width: 13%; }
+.vendor-enquiry-materials-table th:nth-child(8) { width: 33%; }
+
+.vendor-enquiry-shortage {
+  color: #dc2626;
+  font-weight: 600;
+}
+
+.vendor-enquiry-allocation-cell {
+  min-width: 0;
+}
+
+.vendor-enquiry-allocation-summary {
+  margin-bottom: 6px;
+  color: #475569;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.vendor-enquiry-allocation-entry {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 86px auto;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.vendor-enquiry-allocation-entry .action-select {
+  min-width: 0;
+  height: 34px;
+  padding: 5px 7px;
+}
+
+.vendor-enquiry-vendors-section {
+  align-content: start;
+}
+
+.vendor-enquiry-valid-until {
+  width: min(100%, 230px);
+  gap: 5px;
+}
+
+.vendor-enquiry-valid-until .action-select {
+  height: 38px;
+}
+
+.vendor-enquiry-vendor-card {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid #dbe3ee;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.vendor-enquiry-vendor-card-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.vendor-enquiry-vendor-card-heading h4 {
+  margin: 0;
+  color: #334155;
+  font-size: 13px;
+}
+
+.vendor-enquiry-vendor-fields {
+  display: grid;
+  grid-template-columns: minmax(220px, 2fr) repeat(3, minmax(130px, 1fr));
+  gap: 10px;
+  align-items: end;
+}
+
+.vendor-enquiry-vendor-fields .field-group {
+  min-width: 0;
+  gap: 5px;
+}
+
+.vendor-enquiry-vendor-fields .action-select {
+  height: 38px;
+  min-width: 0;
+}
+
+.vendor-enquiry-vendor-overrides {
+  border-top: 1px solid #eef2f7;
+  padding-top: 8px;
+}
+
+.vendor-enquiry-vendor-overrides summary {
+  cursor: pointer;
+  color: #334155;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.vendor-enquiry-vendor-overrides-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.vendor-enquiry-vendor-overrides textarea {
+  width: 100%;
+  min-width: 0;
+  resize: vertical;
+}
+
+.vendor-enquiry-allocation-summary-section {
+  display: grid;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid #e2e8f0;
+}
+
+.vendor-enquiry-allocation-summary-section h4 {
+  margin: 0;
+  color: #334155;
+  font-size: 13px;
+}
+
+.vendor-enquiry-allocation-summary-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.vendor-enquiry-allocation-summary-card {
+  min-width: 190px;
+  max-width: 100%;
+  padding: 8px 10px;
+  border: 1px solid #dbe3ee;
+  border-radius: 9px;
+  background: #fff;
+  font-size: 12px;
+}
+
+.vendor-enquiry-allocation-summary-card ul {
+  margin: 5px 0 0;
+  padding-left: 18px;
+  color: #475569;
+}
+
+.vendor-enquiry-allocation-summary-empty {
+  color: #64748b;
+  font-size: 12px;
+}
+
+.vendor-enquiry-remarks-section textarea {
+  min-height: 58px;
+}
+
+.vendor-enquiry-sticky-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 20;
+  justify-content: flex-end;
+  gap: 10px;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.97);
+  box-shadow: 0 -6px 18px rgba(15, 23, 42, 0.08);
+  backdrop-filter: blur(8px);
+}
+
+.vendor-enquiry-allocation-warning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  border: 1px solid #fbbf24;
+  background: #fffbeb;
+  color: #92400e;
+}
+
+@media (max-width: 900px) {
+  .vendor-enquiry-vendor-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 760px) {
+  .vendor-enquiry-reference-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .vendor-enquiry-materials-table,
+  .vendor-enquiry-materials-table thead,
+  .vendor-enquiry-materials-table tbody,
+  .vendor-enquiry-materials-table tr,
+  .vendor-enquiry-materials-table th,
+  .vendor-enquiry-materials-table td {
+    display: block;
+  }
+
+  .vendor-enquiry-materials-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+  }
+
+  .vendor-enquiry-materials-table tbody {
+    display: grid;
+    gap: 10px;
+  }
+
+  .vendor-enquiry-materials-table tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    background: #fff;
+    overflow: hidden;
+  }
+
+  .vendor-enquiry-materials-table td {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    min-width: 0;
+    border-bottom: 1px solid #f1f5f9;
+  }
+
+  .vendor-enquiry-materials-table td::before {
+    content: attr(data-label);
+    flex: 0 0 auto;
+    color: #64748b;
+    font-weight: 650;
+  }
+
+  .vendor-enquiry-materials-table td.vendor-enquiry-allocation-cell {
+    display: block;
+    grid-column: 1 / -1;
+    border-bottom: 0;
+  }
+
+  .vendor-enquiry-materials-table td.vendor-enquiry-allocation-cell::before {
+    display: block;
+    margin-bottom: 6px;
+  }
+}
+
+@media (max-width: 520px) {
+  .vendor-enquiry-reference-grid,
+  .vendor-enquiry-vendor-fields,
+  .vendor-enquiry-vendor-overrides-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .vendor-enquiry-create > .form-section {
+    padding: 10px;
+  }
+
+  .vendor-enquiry-sticky-actions {
+    justify-content: stretch;
+  }
+
+  .vendor-enquiry-sticky-actions button {
+    flex: 1;
+  }
+}

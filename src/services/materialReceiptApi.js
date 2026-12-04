@@ -39,6 +39,10 @@ export const listMaterialReceiptsApi = async () => { const records = (await requ
 export const getMaterialReceiptApi = async (id) => (await request(`/material-receipts/${encodeURIComponent(id)}`)).record;
 export const reserveMaterialReceiptNumberApi = async (replacement = false) => (await request(`/material-receipts/sequences/next${replacement ? '?replacement=true' : ''}`)).number;
 export const createMaterialReceiptApi = async (data, createToken) => { const result = await request('/material-receipts', { method: 'POST', body: JSON.stringify({ data, createToken }) }); updateCache(result.record); return result; };
+export const createVendorDeliveryRecordApi = (data, createToken) => request('/vendor-delivery-records', {
+  method: 'POST',
+  body: JSON.stringify({ data, createToken })
+});
 export const updateMaterialReceiptApi = async (id, data, version) => { const result = await request(`/material-receipts/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify({ data, version }) }); updateCache(result.record); return result; };
 export const deleteMaterialReceiptApi = async (id, version, reason = '') => {
   const result = await request(`/material-receipts/${encodeURIComponent(id)}`, { method: 'DELETE', body: JSON.stringify({ version, reason }) });
@@ -46,12 +50,6 @@ export const deleteMaterialReceiptApi = async (id, version, reason = '') => {
     try { const rows = JSON.parse(localStorage.getItem(key) || '[]'); setCache(Array.isArray(rows) ? rows.filter((row) => String(row.receiptNumber) !== String(id)) : []); } catch { /* cache is not persistence proof */ }
   }
   return result;
-};
-export const getMaterialReceiptMigrationPreviewApi = () => request('/material-receipts/migration-preview');
-export const importMaterialReceiptsApi = async (records) => {
-  const result = await request('/material-receipts/migration-preview/import-missing', { method: 'POST', body: JSON.stringify({ records }) });
-  const authoritative = await listMaterialReceiptsApi();
-  return { ...result, records: authoritative };
 };
 export const listMaterialReceiptQualityChecksApi = async () => {
   const result = await request('/material-receipt-quality-checks');
@@ -62,6 +60,14 @@ export const saveMaterialReceiptQualityCheckApi = async (record, version = 0) =>
   const result = await request(`/material-receipts/${encodeURIComponent(record.receiptNumber)}/quality-check`, { method: 'PUT', body: JSON.stringify({ data: record, version }) });
   receiptInspectionCache = [result.record, ...receiptInspectionCache.filter((row) => String(row.qcNumber) !== String(result.record.qcNumber))];
   updateCache(result.receipt);
+  return result;
+};
+export const saveMaterialReceiptQualityCheckReportApi = async (qcNumber, reportDocument, version) => {
+  const result = await request(`/material-receipt-quality-checks/${encodeURIComponent(qcNumber)}/report`, {
+    method: 'POST',
+    body: JSON.stringify({ reportDocument, version })
+  });
+  receiptInspectionCache = [result.record, ...receiptInspectionCache.filter((row) => String(row.qcNumber) !== String(result.record.qcNumber))];
   return result;
 };
 export const postMaterialReceiptStockApi = async (qcNumber) => {

@@ -40,6 +40,7 @@ export const COMMITTED_STATUSES = Object.freeze([
   DN_STATUS.RECORDED
 ]);
 
+const RESERVED_STATUSES = Object.freeze([DN_STATUS.DRAFT, ...COMMITTED_STATUSES]);
 const TERMINAL_STATUSES = Object.freeze([DN_STATUS.CANCELLED, DN_STATUS.REJECTED]);
 const VALID_NUMBER = /^[A-Za-z0-9._/-]{1,100}$/;
 const VALID_DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -69,11 +70,6 @@ const asList = (value) => Array.isArray(value) ? value : [];
 const text = (value) => String(value ?? '').trim();
 const identity = (record) => text(deep(record, 'rejectionNumber') || deep(record, 'debitNoteNumber') || deep(record, 'reference') || record?.__recordId);
 
-const stateList = async (executor, key, lock = 'FOR SHARE') => {
-  const result = await executor.query(`SELECT data FROM erp_state WHERE storage_key=$1 ${lock}`, [key]);
-  return asList(result.rows[0]?.data);
-};
-
 const moduleRows = async (executor, key, lock = 'FOR SHARE') => {
   const result = await executor.query(`SELECT record_id,data FROM module_records WHERE storage_key=$1 ${lock}`, [key]);
   return result.rows.map((row) => ({
@@ -99,13 +95,8 @@ const findByNumber = (records, number, fields) => {
   return records.find((record) => fields.some((field) => text(deep(record, field) || record?.[field]).toLowerCase() === target)) || null;
 };
 
-export const allRejectionReports = async (executor) => {
-  const [state, records] = await Promise.all([
-    stateList(executor, 'rejectionReports'),
-    moduleRows(executor, 'rejectionReports')
-  ]);
-  return uniqueBy([...records, ...state], (report) => text(deep(report, 'rejectionNumber')).toLowerCase());
-};
+export const allRejectionReports = async (executor) =>
+  uniqueBy(await moduleRows(executor, 'rejectionReports'), (report) => text(deep(report, 'rejectionNumber')).toLowerCase());
 
 export const findRejectionReport = async (executor, rejectionNumber) =>
   findByNumber(await allRejectionReports(executor), rejectionNumber, ['rejectionNumber', 'reference']);
@@ -114,40 +105,20 @@ const findPurchaseOrder = async (executor, poNumber) => {
   const target = text(poNumber);
   if (!target) return null;
   const db = await executor.query('SELECT po_number,payload,status FROM purchase_orders WHERE po_number=$1 AND deleted_at IS NULL FOR SHARE', [target]);
-  if (db.rowCount) return { record: db.rows[0].payload, status: db.rows[0].status, source: 'purchase_orders' };
-  const [state, records] = await Promise.all([
-    stateList(executor, 'supplierPOHistory'),
-    moduleRows(executor, 'supplierPOHistory')
-  ]);
-  const legacy = findByNumber([...records, ...state], target, ['poNumber', 'reference', 'po_number']);
-  if (!legacy) return null;
-  return {
-    record: legacy.__moduleData || legacy,
-    status: text(deep(legacy, 'status') || deep(legacy, 'poStatus')),
-    source: legacy.__recordId ? 'module_records' : 'erp_state'
-  };
+  return db.rowCount ? { record: db.rows[0].payload, status: db.rows[0].status, source: 'purchase_orders' } : null;
 };
 
 const findReceipt = async (executor, receiptNumber) => {
   const target = text(receiptNumber);
   if (!target) return null;
   const db = await executor.query('SELECT receipt_number,payload FROM material_receipts WHERE receipt_number=$1 AND deleted_at IS NULL FOR SHARE', [target]);
-  if (db.rowCount) return db.rows[0].payload;
-  const [state, records] = await Promise.all([
-    stateList(executor, 'materialReceipts'),
-    moduleRows(executor, 'materialReceipts')
-  ]);
-  return findByNumber([...records, ...state], target, ['receiptNumber', 'reference', 'receipt_number']);
+  return db.rowCount ? db.rows[0].payload : null;
 };
 
 const findArrival = async (executor, arrivalNumber) => {
   const target = text(arrivalNumber);
   if (!target) return null;
-  const [state, records] = await Promise.all([
-    stateList(executor, 'materialArrivals'),
-    moduleRows(executor, 'materialArrivals')
-  ]);
-  return findByNumber([...records, ...state], target, ['arrivalNumber', 'reference']);
+  return findByNumber(await moduleRows(executor, 'materialArrivals'), target, ['arrivalNumber', 'reference']);
 };
 
 const findQualityCheck = async (executor, qcNumber) => {
@@ -155,11 +126,7 @@ const findQualityCheck = async (executor, qcNumber) => {
   if (!target) return null;
   const db = await executor.query('SELECT qc_number,payload FROM material_receipt_inspections WHERE qc_number=$1 FOR SHARE', [target]);
   if (db.rowCount) return db.rows[0].payload;
-  const [state, records] = await Promise.all([
-    stateList(executor, 'qualityChecks'),
-    moduleRows(executor, 'qualityChecks')
-  ]);
-  return findByNumber([...records, ...state], target, ['qcNumber', 'reference']);
+  return findByNumber(await moduleRows(executor, 'qualityChecks'), target, ['qcNumber', 'reference']);
 };
 
 const findPOItem = (poItems, line) => {
@@ -169,29 +136,35 @@ const findPOItem = (poItems, line) => {
     null;
 };
 
-/** Quantities already claimed by committed Debit Notes, excluding one note being edited. */
+/** Quantities claimed by active Debit Notes, excluding one note being edited. */
 const debitedQuantities = async (executor, rejectionNumber, excludeNumber = '') => {
   const result = await executor.query(
-    `SELECT i.payload,i.debit_qty
+    `SELECT i.payload,i.debit_qty,n.status,n.debit_note_number
        FROM debit_note_items i
        JOIN debit_notes n ON n.debit_note_number=i.debit_note_number
       WHERE n.rejection_number=$1 AND n.deleted_at IS NULL
         AND n.status = ANY($2::text[]) AND n.debit_note_number <> $3
       FOR SHARE OF i,n`,
-    [rejectionNumber, [...COMMITTED_STATUSES], excludeNumber || '__none__']
+    [rejectionNumber, [...RESERVED_STATUSES], excludeNumber || '__none__']
   );
   const claimed = new Map();
+  const draftClaimed = new Map();
+  const draftNoteNumbers = new Set();
   for (const row of result.rows) {
     const key = lineKey(row.payload || {});
     claimed.set(key, num(claimed.get(key)) + num(row.debit_qty));
+    if (row.status === DN_STATUS.DRAFT) {
+      draftClaimed.set(key, num(draftClaimed.get(key)) + num(row.debit_qty));
+      draftNoteNumbers.add(String(row.debit_note_number));
+    }
   }
-  return claimed;
+  return { claimed, draftClaimed, draftNoteNumbers: [...draftNoteNumbers].sort() };
 };
 
 /**
  * Build the exact form context the Debit Notes page needs, resolved from
- * PostgreSQL. `requireSource` / `requirePO` are relaxed for read-only candidate
- * and migration screens so incomplete legacy records remain visible there.
+ * PostgreSQL. `requireSource` / `requirePO` may be relaxed for read-only
+ * candidate views so partially linked source records remain visible there.
  */
 export const buildDebitNoteContext = async (executor, rejectionNumber, {
   excludeNumber = '',
@@ -201,7 +174,7 @@ export const buildDebitNoteContext = async (executor, rejectionNumber, {
   const report = await findRejectionReport(executor, rejectionNumber);
   if (!report) throw notFound(`Rejection Report ${rejectionNumber} not found.`);
 
-  const [arrival, receipt, qc, claimed] = await Promise.all([
+  const [arrival, receipt, qc, claims] = await Promise.all([
     report.arrivalNumber ? findArrival(executor, report.arrivalNumber) : Promise.resolve(null),
     report.receiptNumber ? findReceipt(executor, report.receiptNumber) : Promise.resolve(null),
     report.qcNumber ? findQualityCheck(executor, report.qcNumber) : Promise.resolve(null),
@@ -222,7 +195,8 @@ export const buildDebitNoteContext = async (executor, rejectionNumber, {
     .map((line) => {
       const rejectedQty = num(deep(line, 'rejectedQty') ?? line.rejectedQty);
       const key = lineKey(line);
-      const debitedQty = num(claimed.get(key));
+      const debitedQty = num(claims.claimed.get(key));
+      const draftQty = num(claims.draftClaimed.get(key));
       const poItem = findPOItem(poItems, line);
       const rawPrice = poItem ? (poItem.unitPrice ?? poItem.rate ?? poItem.price) : undefined;
       const rawGst = poItem ? (poItem.gst ?? poItem.gstRate ?? poItem.gstPercent) : undefined;
@@ -235,6 +209,7 @@ export const buildDebitNoteContext = async (executor, rejectionNumber, {
         reason: text(deep(line, 'reason') || deep(line, 'rejectionReason')),
         rejectedQty,
         debitedQty,
+        draftQty,
         remainingQty: Math.max(0, round2(rejectedQty - debitedQty)),
         unitPrice: num(rawPrice),
         gstPercent: num(rawGst),
@@ -279,6 +254,8 @@ export const buildDebitNoteContext = async (executor, rejectionNumber, {
     invoiceNumber,
     invoiceDate: text(deep(receipt, 'invoiceDate')),
     lines,
+    draftNoteNumbers: claims.draftNoteNumbers,
+    reservedByDraftQty: round2(lines.reduce((sum, line) => sum + line.draftQty, 0)),
     totalRejectedQty: round2(lines.reduce((sum, line) => sum + line.rejectedQty, 0)),
     totalDebitedQty: round2(lines.reduce((sum, line) => sum + line.debitedQty, 0)),
     totalRemainingQty: round2(lines.reduce((sum, line) => sum + line.remainingQty, 0)),
@@ -412,30 +389,22 @@ export const validateAndBuildDebitNote = async (executor, input, actor = {}, opt
   };
 };
 
-/** Next DN-000001 style number, compatible with the legacy browser sequencer. */
+/** Next DN-000001 style number from PostgreSQL sequence and records only. */
 export const nextDebitNoteNumber = async (executor) => {
   await executor.query("SELECT pg_advisory_xact_lock(hashtext('debit-note-sequence'))");
-  const [sequence, db, counter, legacyCounter, legacyNotes, moduleNotes] = await Promise.all([
+  const [sequence, db, moduleCounter, moduleNotes] = await Promise.all([
     executor.query("SELECT last_number FROM procurement_sequences WHERE sequence_key='debitNote' FOR UPDATE"),
     executor.query("SELECT COALESCE(max((regexp_match(debit_note_number,'([0-9]+)$'))[1]::bigint),0) AS n FROM debit_notes"),
-    executor.query("SELECT data FROM erp_state WHERE storage_key='debitNoteSequence' FOR UPDATE"),
     executor.query("SELECT data FROM module_records WHERE storage_key='debitNoteSequence' FOR UPDATE"),
-    executor.query("SELECT data FROM erp_state WHERE storage_key='debitNotes' FOR SHARE"),
     executor.query("SELECT data FROM module_records WHERE storage_key='debitNotes' FOR SHARE")
   ]);
   let max = Math.max(num(sequence.rows[0]?.last_number), num(db.rows[0]?.n));
-  const counters = [counter.rows[0]?.data, ...moduleNotes.rows.map((row) => row?.data)];
-  for (const value of counters) {
-    const match = String(value ?? '').match(/(\d+)\s*$/);
-    if (match) max = Math.max(max, Number(match[1]));
-  }
   const suffix = (value) => {
     const match = String(value ?? '').match(/(\d+)\s*$/);
     return match ? Number(match[1]) : 0;
   };
-  for (const row of legacyNotes.rows) {
-    for (const note of asList(row?.data)) max = Math.max(max, suffix(note?.debitNoteNumber || note?.reference || note?.payload?.debitNoteNumber));
-  }
+  const counterMatch = String(moduleCounter.rows[0]?.data ?? '').match(/(\d+)\s*$/);
+  if (counterMatch) max = Math.max(max, Number(counterMatch[1]));
   for (const row of moduleNotes.rows) {
     for (const note of asList(row?.data)) max = Math.max(max, suffix(note?.debitNoteNumber || note?.reference || note?.payload?.debitNoteNumber));
   }

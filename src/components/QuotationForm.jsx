@@ -8,13 +8,15 @@ import QuotationPreview from './QuotationPreview.jsx';
 import { getQuotationTemplates, getTemplateColumns } from '../utils/quotationTemplates.js';
 import { getCompanyLegalName, getCompanyProfile } from '../utils/companyBranding.js';
 import { getNextSequentialNumber } from '../utils/sequenceGenerator.js';
-import { getAllProjectsSummary, getFullProjectData } from '../utils/projectTracker.js';
 import ProjectIdAutocomplete from './ProjectIdAutocomplete.jsx';
+import SearchableSelect from './SearchableSelect.jsx';
 import { isAdmin } from '../utils/auth.js';
-import { getBOMs, getInventoryItems } from '../utils/storeService.js';
+import { getBOMs } from '../utils/storeService.js';
 import AddableSelect from './AddableSelect.jsx';
-import { addCustomUnit, DEFAULT_UNITS, getCustomUnits } from '../utils/addableMasters.js';
+import { DEFAULT_UNITS } from '../utils/addableMasters.js';
+import { listInventoryItemLookup } from '../services/inventoryApi.js';
 import { createQuotation, reserveNextQuotationNumber, updateQuotation } from '../services/quotationApi.js';
+import { EMPTY_CUSTOMER_DETAILS, normalizeCustomerDetails } from '../utils/customerDetails.js';
 
 const emptyItem = {
   itemName: '',
@@ -102,15 +104,9 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
     };
   });
 
-  const [customerDetails, setCustomerDetails] = useState(() => initialData?.customerDetails || {
-    customerName: '',
-    companyName: '',
-    address: '',
-    contactNumber: '',
-    email: '',
-    gstNumber: '',
-    state: ''
-  });
+  const [customerDetails, setCustomerDetails] = useState(() =>
+    normalizeCustomerDetails(initialData?.customerDetails, EMPTY_CUSTOMER_DETAILS)
+  );
 
   const [quotationDetails, setQuotationDetails] = useState(() => ({
     quotationTemplate: initialData?.quotationDetails?.quotationTemplate || '',
@@ -152,11 +148,17 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
   const [newQuotationTemplateFields, setNewQuotationTemplateFields] = useState([{ label: '', type: 'text' }]);
 
   const [items, setItems] = useState(() => (initialData?.items && initialData.items.length > 0 ? initialData.items : [{ ...emptyItem }]));
+  const [quotationMachineEquipmentItems, setQuotationMachineEquipmentItems] = useState([]);
+  const [quotationMachineItemsLoading, setQuotationMachineItemsLoading] = useState(false);
+  const [quotationMachineItemsError, setQuotationMachineItemsError] = useState('');
+  const [quotationMachineItemsReload, setQuotationMachineItemsReload] = useState(0);
 
   useEffect(() => {
     if (initialData) {
       if (initialData.companyDetails) setCompanyDetails(initialData.companyDetails);
-      if (initialData.customerDetails) setCustomerDetails(initialData.customerDetails);
+      if (initialData.customerDetails) {
+        setCustomerDetails((previous) => normalizeCustomerDetails(initialData.customerDetails, previous));
+      }
       if (initialData.quotationDetails) {
         setQuotationDetails({
           ...initialData.quotationDetails,
@@ -178,17 +180,38 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
         }
       }
       if (initialData.items && initialData.items.length > 0) setItems(initialData.items);
+      if (initialData.fromProjectRequest && initialData.quotationDetails?.projectId) {
+        handleProjectLookup(initialData.quotationDetails.projectId, {
+          customerDetails: initialData.customerDetails || {},
+          items: initialData.enquiryDetails?.items || initialData.items || []
+        });
+      }
     }
   }, [initialData]);
 
-  const [projectSummaryList, setProjectSummaryList] = useState([]);
   const [projectAutoLinkMsg, setProjectAutoLinkMsg] = useState('');
   const [selectedBomId, setSelectedBomId] = useState(initialData?.quotationDetails?.bomId || '');
   const [availableBOMs, setAvailableBOMs] = useState([]);
 
   useEffect(() => {
-    setProjectSummaryList(getAllProjectsSummary());
-  }, []);
+    if (quotationDetails.quotationTemplate !== 'machine_equipment') return undefined;
+    let active = true;
+    setQuotationMachineItemsLoading(true);
+    setQuotationMachineItemsError('');
+    listInventoryItemLookup()
+      .then((records) => { if (active) setQuotationMachineEquipmentItems(records); })
+      .catch((error) => {
+        if (active) setQuotationMachineItemsError(error.message || 'Inventory Item Master could not be loaded for quotation sub-parts.');
+      })
+      .finally(() => { if (active) setQuotationMachineItemsLoading(false); });
+    return () => { active = false; };
+  }, [quotationDetails.quotationTemplate, quotationMachineItemsReload]);
+
+  const quotationMachineItemOptions = useMemo(() => quotationMachineEquipmentItems.map((item) => ({
+    value: String(item.itemCode),
+    label: `${item.itemCode} — ${item.itemName}`,
+    hint: [item.description, item.category, item.specification].filter(Boolean).join(' · ')
+  })), [quotationMachineEquipmentItems]);
 
   const handleProjectLookup = (pid, directData) => {
     setQuotationDetails((prev) => ({ ...prev, projectId: pid }));
@@ -200,38 +223,38 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
       return;
     }
 
-    const data = directData || getFullProjectData(pid);
+    const data = directData;
     const allBOMs = getBOMs();
     const projectBOMs = allBOMs.filter((b) => b.projectId === pid);
     setAvailableBOMs(projectBOMs);
 
     if (data && (data.customerDetails?.customerName || data.customerDetails?.companyName || (data.items && data.items.length > 0))) {
       if (data.customerDetails) {
+        const sourceCustomerDetails = normalizeCustomerDetails(data.customerDetails);
         setCustomerDetails((prev) => ({
           ...prev,
-          customerName: data.customerDetails.customerName || prev.customerName,
-          companyName: data.customerDetails.companyName || prev.companyName,
-          address: data.customerDetails.address || prev.address,
-          contactNumber: data.customerDetails.contactNumber || prev.contactNumber,
-          email: data.customerDetails.email || prev.email,
-          gstNumber: data.customerDetails.gstNumber || prev.gstNumber,
-          state: data.customerDetails.state || prev.state
+          customerName: sourceCustomerDetails.customerName || prev.customerName,
+          companyName: sourceCustomerDetails.companyName || prev.companyName,
+          address: sourceCustomerDetails.address || prev.address,
+          contactNumber: sourceCustomerDetails.contactNumber || prev.contactNumber,
+          email: sourceCustomerDetails.email || prev.email,
+          gstNumber: sourceCustomerDetails.gstNumber || prev.gstNumber,
+          state: sourceCustomerDetails.state || prev.state
         }));
         setLockedCustomerFields({
-          customerName: Boolean(data.customerDetails.customerName?.trim()),
-          companyName: Boolean(data.customerDetails.companyName?.trim()),
-          address: Boolean(data.customerDetails.address?.trim()),
-          contactNumber: Boolean(data.customerDetails.contactNumber?.trim()),
-          email: Boolean(data.customerDetails.email?.trim()),
-          gstNumber: Boolean(data.customerDetails.gstNumber?.trim()),
-          state: Boolean(data.customerDetails.state?.trim())
+          customerName: Boolean(sourceCustomerDetails.customerName?.trim()),
+          companyName: Boolean(sourceCustomerDetails.companyName?.trim()),
+          address: Boolean(sourceCustomerDetails.address?.trim()),
+          contactNumber: Boolean(sourceCustomerDetails.contactNumber?.trim()),
+          email: Boolean(sourceCustomerDetails.email?.trim()),
+          gstNumber: Boolean(sourceCustomerDetails.gstNumber?.trim()),
+          state: Boolean(sourceCustomerDetails.state?.trim())
         });
       }
 
       if (data.items && data.items.length > 0) {
         const isBlank = items.length === 1 && !items[0].itemName.trim();
         if (isBlank) {
-          const allInv = getInventoryItems();
           const mappedItems = data.items.map((projItem) => {
             const qItem = {
               itemCode: projItem.itemCode || '',
@@ -245,6 +268,8 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
               notes: projItem.notes || ''
             };
             if (projItem.drawingNo) qItem.drawingNo = projItem.drawingNo;
+            if (projItem.drawingFileId) qItem.drawingFileId = projItem.drawingFileId;
+            if (projItem.drawingFileName) qItem.drawingFileName = projItem.drawingFileName;
             return qItem;
           });
           setItems(mappedItems);
@@ -259,8 +284,26 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
       setProjectAutoLinkMsg('');
     }
   };
+
+  const handleProjectIdChange = (projectId) => {
+    const previousProjectId = String(quotationDetails.projectId || '').trim().toUpperCase();
+    const nextProjectId = String(projectId || '').trim().toUpperCase();
+    if (previousProjectId !== nextProjectId && Object.values(lockedCustomerFields).some(Boolean)) {
+      setCustomerDetails((previous) => {
+        const next = { ...previous };
+        Object.entries(lockedCustomerFields).forEach(([field, isProjectLinked]) => {
+          if (isProjectLinked) next[field] = '';
+        });
+        return next;
+      });
+      setLockedCustomerFields({});
+      setProjectAutoLinkMsg('');
+      setSelectedBomId('');
+      setAvailableBOMs([]);
+    }
+    setQuotationDetails((previous) => ({ ...previous, projectId }));
+  };
   
-  const [customUnits, setCustomUnits] = useState(getCustomUnits);
 
   const handleBOMSelect = (bomId) => {
     if (!bomId) {
@@ -273,15 +316,13 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
     if (bom.remarks && bom.remarks.trim()) {
       setQuotationDetails((prev) => ({ ...prev, notes: bom.remarks }));
     }
-    const allInv = getInventoryItems();
     const bomItems = bom.items.map((bomItem) => {
-      const inv = allInv.find((i) => i.itemCode === bomItem.materialId);
       return {
         itemName: bomItem.materialName || bomItem.materialId || '',
-        hsnSac: inv?.hsnSac || '',
+        hsnSac: bomItem.hsnSac || '',
         quantity: bomItem.requiredQty || '',
         unit: bomItem.unit || 'Nos',
-        unitPrice: inv?.unitCost || '',
+        unitPrice: bomItem.unitPrice || '',
         gst: '18',
         drawingNo: bom.drawingNumber || '',
         bomMaterialId: bomItem.materialId || '',
@@ -538,12 +579,6 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
     });
   };
 
-  const handleCreateUnit = ({ name, symbol }) => {
-    const created = addCustomUnit({ name, symbol });
-    setCustomUnits(getCustomUnits());
-    return created;
-  };
-
   const addItem = () => {
     setItems((prev) => [...prev, { ...emptyItem }]);
   };
@@ -558,7 +593,7 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
       const subParts = Array.isArray(current.subParts) ? current.subParts : [];
       next[itemIndex] = {
         ...current,
-        subParts: [...subParts, { description: '', quantity: 1 }]
+        subParts: [...subParts, { quantity: 1 }]
       };
       return next;
     });
@@ -575,6 +610,48 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
     });
   };
 
+  const selectSubPartInventoryItem = (itemIndex, subIndex, itemCode) => {
+    const selected = quotationMachineEquipmentItems.find((entry) => String(entry.itemCode) === String(itemCode));
+    setItems((prev) => {
+      const next = [...prev];
+      const current = next[itemIndex] || {};
+      const subParts = Array.isArray(current.subParts) ? [...current.subParts] : [];
+      const existing = subParts[subIndex] || {};
+      subParts[subIndex] = selected
+        ? {
+            ...existing,
+            inventoryItemCode: selected.itemCode,
+            inventoryItemName: selected.itemName,
+            description: selected.description || selected.itemName,
+            unit: selected.unit,
+            hsnSac: selected.hsnSac,
+            category: selected.category,
+            specification: selected.specification,
+            inventoryItemSnapshot: {
+              itemCode: selected.itemCode,
+              itemName: selected.itemName,
+              description: selected.description || selected.itemName,
+              unit: selected.unit,
+              hsnSac: selected.hsnSac,
+              category: selected.category,
+              specification: selected.specification
+            }
+          }
+        : {
+            ...existing,
+            inventoryItemCode: '',
+            inventoryItemName: '',
+            unit: '',
+            hsnSac: '',
+            category: '',
+            specification: '',
+            inventoryItemSnapshot: null
+          };
+      next[itemIndex] = { ...current, subParts };
+      return next;
+    });
+  };
+
   const deleteSubPart = (itemIndex, subIndex) => {
     setItems((prev) => {
       const next = [...prev];
@@ -583,14 +660,6 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
       next[itemIndex] = { ...current, subParts };
       return next;
     });
-  };
-
-  const editSubPart = (itemIndex, subIndex) => {
-    const input = document.getElementById(`subpart-desc-${itemIndex}-${subIndex}`);
-    if (input) {
-      input.focus();
-      if (typeof input.select === 'function') input.select();
-    }
   };
 
   const computedItems = useMemo(
@@ -874,10 +943,11 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
               </label>
               <ProjectIdAutocomplete
                 value={quotationDetails.projectId}
-                onChange={(val) => setQuotationDetails((prev) => ({ ...prev, projectId: val }))}
+                onChange={handleProjectIdChange}
                 onSelectProject={(pid, fullData) => handleProjectLookup(pid, fullData)}
                 placeholder="Search or select Project ID..."
                 autoLinkMsg={projectAutoLinkMsg}
+                source="customerEnquiries"
               />
               {errors.projectId && <div className="field-hint error">{errors.projectId}</div>}
             </div>
@@ -1211,8 +1281,7 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
                               <AddableSelect
                                 value={item.unit || 'Nos'}
                                 onChange={(event) => handleUnitChange(index, event.target.value)}
-                                options={[...DEFAULT_UNITS, ...customUnits]}
-                                onCreate={handleCreateUnit}
+                                options={DEFAULT_UNITS}
                                 masterType="unit"
                                 title="Add Unit of Measurement"
                                 addLabel="+ Add New Unit"
@@ -1303,12 +1372,21 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
                                 + Add Sub Part
                               </button>
                             </div>
+                            {quotationMachineItemsLoading && <div className="field-hint" role="status">Loading Inventory Item Master from PostgreSQL…</div>}
+                            {quotationMachineItemsError && (
+                              <div className="field-hint error" role="alert">
+                                {quotationMachineItemsError}{' '}
+                                <button type="button" className="button-small" onClick={() => setQuotationMachineItemsReload((value) => value + 1)}>
+                                  Retry
+                                </button>
+                              </div>
+                            )}
                             {(item.subParts || []).length > 0 ? (
                               <table className="sub-parts-table">
                                 <thead>
                                   <tr>
                                     <th className="sp-sl">SL.No</th>
-                                    <th className="sp-desc">Sub Part Description</th>
+                                    <th className="sp-desc">Inventory Item</th>
                                     <th className="sp-qty">Quantity</th>
                                     <th className="sp-act">Action</th>
                                   </tr>
@@ -1318,13 +1396,24 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
                                     <tr key={subIndex}>
                                       <td className="sp-sl">{subIndex + 1}</td>
                                       <td className="sp-desc">
-                                        <input
-                                          id={`subpart-desc-${index}-${subIndex}`}
-                                          type="text"
-                                          value={subPart.description || ''}
-                                          onChange={(event) => updateSubPart(index, subIndex, 'description', event.target.value)}
-                                          placeholder="Sub Part Description"
+                                        <span style={{ display: 'block', fontSize: '11px', fontWeight: 600, marginBottom: 4 }}>
+                                          Inventory Item Master
+                                        </span>
+                                        <SearchableSelect
+                                          value={subPart.inventoryItemCode || ''}
+                                          options={quotationMachineItemOptions}
+                                          onChange={(itemCode) => selectSubPartInventoryItem(index, subIndex, itemCode)}
+                                          placeholder="Search by item name, code or description..."
+                                          label="PostgreSQL Inventory Item Master"
+                                          disabled={quotationMachineItemsLoading}
                                         />
+                                        {subPart.inventoryItemCode && (
+                                          <small style={{ display: 'block', color: '#475569', marginTop: 3 }}>
+                                            {subPart.inventoryItemCode}
+                                            {subPart.inventoryItemSnapshot?.specification ? ` · ${subPart.inventoryItemSnapshot.specification}` : ''}
+                                            {subPart.inventoryItemSnapshot?.unit ? ` · ${subPart.inventoryItemSnapshot.unit}` : ''}
+                                          </small>
+                                        )}
                                       </td>
                                       <td className="sp-qty">
                                         <input
@@ -1336,13 +1425,6 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
                                         />
                                       </td>
                                       <td className="sp-act">
-                                        <button
-                                          type="button"
-                                          className="button-secondary button-small"
-                                          onClick={() => editSubPart(index, subIndex)}
-                                        >
-                                          Edit
-                                        </button>
                                         <button
                                           type="button"
                                           className="button-secondary button-small button-delete"

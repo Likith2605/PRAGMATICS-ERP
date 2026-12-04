@@ -59,8 +59,9 @@ import { getCachedCompanySettings } from '../services/masterApi.js';
 import { calculateLineAmount, calculateGSTAmount, calculateTotals } from './calculations.js';
 import { numberToWords } from './numberToWords.js';
 import { hasPermission, getCurrentUserInfo, getCurrentDepartment } from './permissions.js';
-import { createProcurementRecord, reserveProcurementNumber, updateProcurementRecord, deleteProcurementRecord, reservePurchaseOrderNumber, createPurchaseOrderFromQuotationApi, savePurchaseIndentQualityCheck } from '../services/procurementIntakeApi.js';
+import { createProcurementRecord, reserveProcurementNumber, updateProcurementRecord, deleteProcurementRecord, reservePurchaseOrderNumber, createPurchaseOrderFromQuotationApi, savePurchaseIndentQualityCheck, postPurchaseIndentQualityCheckStockApi } from '../services/procurementIntakeApi.js';
 import { listAvailabilityChecks, markAvailabilityProductionNotified, saveAvailabilityCheck } from '../services/availabilityCheckApi.js';
+import { listDebitNotes } from '../services/debitNoteApi.js';
 
 const WF = {
   indents: 'purchaseIndents',
@@ -85,6 +86,8 @@ let availabilityChecksLoaded = false;
 let availabilityChecksLoadPromise = null;
 let salesOrderAuthorityCache = [];
 let salesOrdersLoadPromise = null;
+let debitNoteAuthorityCache = [];
+let debitNoteAuthorityLoadPromise = null;
 
 export const hydrateSalesOrderAuthority = async () => {
   if (salesOrdersLoadPromise) return salesOrdersLoadPromise;
@@ -269,6 +272,10 @@ const DEBIT_NOTE_COMMITTED_STATUSES = [
   DEBIT_NOTE_STATUS.CREATED,
   DEBIT_NOTE_STATUS.SENT,
   DEBIT_NOTE_STATUS.RECORDED
+];
+const DEBIT_NOTE_RESERVED_STATUSES = [
+  DEBIT_NOTE_STATUS.DRAFT,
+  ...DEBIT_NOTE_COMMITTED_STATUSES
 ];
 
 /** Debit Note statuses that are still open for action. */
@@ -518,7 +525,7 @@ export const migrateWorkflowRecords = () => {
   // ---- debit notes ----
   // Safe defaults only — existing Debit Notes keep their stored figures so a
   // previously issued claim can never be silently recalculated.
-  const debitNotes = getDebitNotes().map((d) => ({
+  const debitNotes = getLegacyDebitNotes().map((d) => ({
     ...d,
     projectId: d.projectId || resolveProjectId({ soNumber: d.soNumber, indentNumber: d.indentNumber, poNumber: d.poNumber }),
     status: d.status || DEBIT_NOTE_STATUS.DRAFT,
@@ -546,7 +553,7 @@ export const migrateWorkflowRecords = () => {
       gstAmount: num(it.gstAmount)
     }))
   }));
-  if (JSON.stringify(debitNotes) !== JSON.stringify(getDebitNotes())) saveList(WF.debitNotes, debitNotes);
+  if (JSON.stringify(debitNotes) !== JSON.stringify(getLegacyDebitNotes())) saveList(WF.debitNotes, debitNotes);
 
   // ---- purchase orders ----
   reconcilePOStatuses();
@@ -848,7 +855,6 @@ export const createPurchaseIndent = (options = {}) => {
     customer: fromRequirement
       ? sourceInfo?.customer || ''
       : so?.payload?.customerDetails?.companyName || so?.payload?.customerDetails?.customerName || so?.company || currentCheck?.customer || '',
-    deliveryDate: so?.payload?.soDetails?.deliveryDate || currentCheck?.deliveryDate || '',
     requiredDate: requiredDate || so?.payload?.soDetails?.deliveryDate || currentCheck?.deliveryDate || '',
     reason: reason || (fromRequirement ? reqReason : 'Shortage against Sales Order material requirement'),
     ...(fromRequirement ? { sourceType: sourceInfo?.sourceType || 'productionRequirement', requirementNumber: sourceInfo?.requirementNumber || '', productionJob: sourceInfo?.productionJob || '' } : {}),
@@ -3548,6 +3554,7 @@ export const getRejectionReportsForIndent = (indentNumber) =>
  * becomes visible to Store inside the Purchase Indent.
  */
 export const sendIndentToQualityCheck = (indentNumber, { remarks = '' } = {}) => {
+  deny('Purchase Indent quality inspection is obsolete. Store must record and send a Material Receipt for Quality inspection.');
   if (!hasPermission('indent.review') && !hasPermission('receipt.create'))
     deny('Permission denied: only Purchase/Store can send a Purchase Indent to Quality Check.');
 
@@ -3629,10 +3636,18 @@ export const saveQualityCheck = ({
   remarks = '',
   items = [],
   documents = [],
+  inspectionImages = [],
   status: forcedStatus = ''
 }) => {
-  requirePerm('production.qc.manage', 'Permission denied: quality inspection is restricted to Production/Quality.');
-  if (!isProduction()) deny('Only the Production/Quality Department can perform a Quality Check.');
+  if (indentNumber) {
+    deny('Purchase Indent quality inspection is obsolete. Quality inspection must be linked to a Material Receipt.');
+  }
+  const storeReceiptInspection = Boolean(receiptNumber) && !arrivalNumber && !indentNumber &&
+    isStore() && hasPermission('receipt.quality.manage');
+  if (!storeReceiptInspection) {
+    requirePerm('production.qc.manage', 'Permission denied: quality inspection is restricted to Production/Quality.');
+    if (!isProduction()) deny('Only the Production/Quality Department can perform this Quality Check.');
+  }
 
   const sources = [arrivalNumber, receiptNumber, indentNumber].filter(Boolean);
   if (sources.length === 0)
@@ -3780,6 +3795,7 @@ export const saveQualityCheck = ({
       remarks: l.remarks || ''
     })),
     documents: documents || existing?.documents || [],
+    inspectionImages: inspectionImages || existing?.inspectionImages || [],
     postedToInventory: existing?.postedToInventory || false,
     createdBy: existing?.createdBy || user.name,
     createdByDept: existing?.createdByDept || user.dept,
@@ -4313,7 +4329,30 @@ export const sendRejectionToVendor = (rejectionNumber, { vendorRemarks = '' }) =
 
 /* ------------------------------ debit note read helpers ------------------------------ */
 
-export const getDebitNotes = () => getList(WF.debitNotes);
+/* Legacy mutation helpers still read the historical browser collection. Public
+ * relationship reads below never fall back to it: they use the PostgreSQL list
+ * hydrated at sign-in (and refreshed by the Debit Notes screen). */
+const getLegacyDebitNotes = () => getList(WF.debitNotes);
+const getLegacyDebitNote = (debitNoteNumber) =>
+  getLegacyDebitNotes().find((d) => String(d.debitNoteNumber) === String(debitNoteNumber)) || null;
+
+export const setDebitNoteAuthorityCache = (records) => {
+  debitNoteAuthorityCache = Array.isArray(records) ? records : [];
+  if (typeof window !== 'undefined' && window.dispatchEvent) {
+    window.dispatchEvent(new CustomEvent('debit-note-authority-updated'));
+  }
+  return debitNoteAuthorityCache;
+};
+
+export const hydrateDebitNoteAuthority = async () => {
+  if (debitNoteAuthorityLoadPromise) return debitNoteAuthorityLoadPromise;
+  debitNoteAuthorityLoadPromise = listDebitNotes()
+    .then(setDebitNoteAuthorityCache)
+    .finally(() => { debitNoteAuthorityLoadPromise = null; });
+  return debitNoteAuthorityLoadPromise;
+};
+
+export const getDebitNotes = () => debitNoteAuthorityCache;
 export const getDebitNote = (debitNoteNumber) =>
   getDebitNotes().find((d) => String(d.debitNoteNumber) === String(debitNoteNumber)) || null;
 export const getDebitNotesForRejection = (rejectionNumber) =>
@@ -4324,7 +4363,7 @@ export const getDebitNotesForReceipt = (receiptNumber) =>
   getDebitNotes().filter((d) => d.receiptNumber && String(d.receiptNumber) === String(receiptNumber));
 
 const saveDebitNote = (note) => {
-  const list = getDebitNotes();
+  const list = getLegacyDebitNotes();
   const idx = list.findIndex((d) => String(d.debitNoteNumber) === String(note.debitNoteNumber));
   if (idx >= 0) list[idx] = note;
   else list.unshift(note);
@@ -4350,6 +4389,16 @@ const findPOItemForRejectedLine = (po, line) => {
   );
 };
 
+const summarizeDebitNoteClaims = (notes) => {
+  const draftQty = notes
+    .filter((note) => note.status === DEBIT_NOTE_STATUS.DRAFT)
+    .reduce((sum, note) => sum + num(note.totalDebitQty), 0);
+  const committedQty = notes
+    .filter((note) => DEBIT_NOTE_COMMITTED_STATUSES.includes(note.status))
+    .reduce((sum, note) => sum + num(note.totalDebitQty), 0);
+  return { draftQty, committedQty, totalClaimedQty: draftQty + committedQty };
+};
+
 /** Rejected lines that still have quantity available to claim.
  *  `excludeDebitNoteNumber` lets a Debit Note that is already reserved (it is
  *  re-validated on every status change) see the balance as it was before its own
@@ -4359,7 +4408,7 @@ const debitedQtyByLine = (rejectionNumber, excludeDebitNoteNumber = '') => {
   getDebitNotesForRejection(rejectionNumber)
     .filter(
       (d) =>
-        DEBIT_NOTE_COMMITTED_STATUSES.includes(d.status) &&
+        DEBIT_NOTE_RESERVED_STATUSES.includes(d.status) &&
         String(d.debitNoteNumber || '') !== String(excludeDebitNoteNumber)
     )
     .forEach((d) => {
@@ -4385,6 +4434,9 @@ export const getDebitNoteContext = (rejectionNumber, { excludeDebitNoteNumber = 
   const receipt = report.receiptNumber ? getReceipt(report.receiptNumber) : null;
   const po = report.poNumber ? getPOByRef(report.poNumber) : null;
   const alreadyDebited = debitedQtyByLine(rejectionNumber, excludeDebitNoteNumber);
+  const otherNotes = getDebitNotesForRejection(rejectionNumber)
+    .filter((note) => String(note.debitNoteNumber || '') !== String(excludeDebitNoteNumber));
+  const claims = summarizeDebitNoteClaims(otherNotes);
 
   const lines = (report.items || [])
     .map((l) => {
@@ -4423,7 +4475,6 @@ export const getDebitNoteContext = (rejectionNumber, { excludeDebitNoteNumber = 
   // The tax invoice number we display — prefer the linked receipt (legacy),
   // then the arrival's delivery challan/invoice data, then empty string.
   const invoiceNumber = report.invoiceNumber || receipt?.invoiceNumber || arrival?.invoiceNumber || qc?.invoiceNumber || '';
-
   return {
     rejection: report,
     qc,
@@ -4441,6 +4492,9 @@ export const getDebitNoteContext = (rejectionNumber, { excludeDebitNoteNumber = 
     lines,
     totalRejectedQty: lines.reduce((a, l) => a + l.rejectedQty, 0),
     totalDebitedQty: lines.reduce((a, l) => a + l.debitedQty, 0),
+    totalClaimedQty: lines.reduce((a, l) => a + l.debitedQty, 0),
+    draftQty: claims.draftQty,
+    committedQty: claims.committedQty,
     totalRemainingQty: lines.reduce((a, l) => a + l.remainingQty, 0),
     fullyDebited: lines.length > 0 && lines.every((l) => l.remainingQty <= 0)
   };
@@ -4612,7 +4666,7 @@ export const createDebitNote = ({ rejectionNumber, debitNoteDate, items, remarks
     historyKey: WF.debitNotes,
     idField: 'debitNoteNumber'
   });
-  if (getDebitNote(note.debitNoteNumber)) deny(`Debit Note ${note.debitNoteNumber} already exists.`);
+  if (getLegacyDebitNote(note.debitNoteNumber)) deny(`Debit Note ${note.debitNoteNumber} already exists.`);
 
   note.history = [historyEntry('Debit note drafted', `${note.items.length} material(s), ${note.grandTotal}`)];
   if (documents) note.documents = documents;
@@ -4626,7 +4680,7 @@ export const createDebitNote = ({ rejectionNumber, debitNoteDate, items, remarks
 /** Re-validate and store changes to a Draft Debit Note. Issued notes are locked. */
 export const updateDebitNote = (debitNoteNumber, patch = {}) => {
   requirePerm('debitnote.create', 'Permission denied: you cannot edit a Debit Note.');
-  const existing = getDebitNote(debitNoteNumber);
+  const existing = getLegacyDebitNote(debitNoteNumber);
   if (!existing) deny(`Debit Note ${debitNoteNumber} not found.`);
   if (existing.status !== DEBIT_NOTE_STATUS.DRAFT)
     deny(`Debit Note ${debitNoteNumber} is already issued and can no longer be edited.`);
@@ -4668,7 +4722,7 @@ export const updateDebitNote = (debitNoteNumber, patch = {}) => {
  */
 export const issueDebitNote = (debitNoteNumber) => {
   requirePerm('debitnote.create', 'Permission denied: you cannot issue a Debit Note.');
-  const note = getDebitNote(debitNoteNumber);
+  const note = getLegacyDebitNote(debitNoteNumber);
   if (!note) deny(`Debit Note ${debitNoteNumber} not found.`);
   if (DEBIT_NOTE_ISSUED_STATUSES.includes(note.status)) deny(`Debit Note ${debitNoteNumber} is already issued.`);
   if (note.status !== DEBIT_NOTE_STATUS.APPROVED)
@@ -4747,7 +4801,7 @@ export const issueDebitNote = (debitNoteNumber) => {
  */
 export const submitDebitNoteRequest = (debitNoteNumber) => {
   requirePerm('debitnote.create', 'Permission denied: you cannot submit a Debit Note request.');
-  const note = getDebitNote(debitNoteNumber);
+  const note = getLegacyDebitNote(debitNoteNumber);
   if (!note) deny(`Debit Note ${debitNoteNumber} not found.`);
   if (note.status !== DEBIT_NOTE_STATUS.DRAFT)
     deny(`Debit Note ${debitNoteNumber} is "${note.status}" — only a Draft Debit Note can be sent for Admin approval.`);
@@ -4799,7 +4853,7 @@ export const submitDebitNoteRequest = (debitNoteNumber) => {
 /** Purchase opens a Debit Note Request for review. */
 export const reviewDebitNote = (debitNoteNumber) => {
   requirePerm('debitnote.record', 'Permission denied: only Purchase can review a Debit Note.');
-  const note = getDebitNote(debitNoteNumber);
+  const note = getLegacyDebitNote(debitNoteNumber);
   if (!note) deny(`Debit Note ${debitNoteNumber} not found.`);
   if (note.status !== DEBIT_NOTE_STATUS.REQUESTED)
     deny(`Debit Note ${debitNoteNumber} is "${note.status}" — only a Requested Debit Note can be taken up for review.`);
@@ -4837,7 +4891,7 @@ export const reviewDebitNote = (debitNoteNumber) => {
  */
 export const approveDebitNote = (debitNoteNumber) => {
   requirePerm('debitnote.record', 'Permission denied: only Purchase can authorise a Debit Note.');
-  const note = getDebitNote(debitNoteNumber);
+  const note = getLegacyDebitNote(debitNoteNumber);
   if (!note) deny(`Debit Note ${debitNoteNumber} not found.`);
   if (note.status !== DEBIT_NOTE_STATUS.PURCHASE_REVIEW)
     deny(`Debit Note ${debitNoteNumber} is "${note.status}" — start the Purchase review before authorising it.`);
@@ -4882,7 +4936,7 @@ export const approveDebitNote = (debitNoteNumber) => {
  */
 export const approveDebitNoteByAdmin = (debitNoteNumber) => {
   requirePerm('debitnote.admin_approve', 'Permission denied: only the Admin can approve a Debit Note.');
-  const note = getDebitNote(debitNoteNumber);
+  const note = getLegacyDebitNote(debitNoteNumber);
   if (!note) deny(`Debit Note ${debitNoteNumber} not found.`);
   if (note.status !== DEBIT_NOTE_STATUS.ADMIN_REVIEW)
     deny(
@@ -4984,7 +5038,7 @@ export const buildVendorRejectionNotice = (note) => ({
  */
 export const sendDebitNoteToVendor = (debitNoteNumber) => {
   requirePerm('debitnote.record', 'Permission denied: only Purchase can send a Debit Note to the vendor.');
-  const note = getDebitNote(debitNoteNumber);
+  const note = getLegacyDebitNote(debitNoteNumber);
   if (!note) deny(`Debit Note ${debitNoteNumber} not found.`);
   if (![DEBIT_NOTE_STATUS.ISSUED, DEBIT_NOTE_STATUS.CREATED, DEBIT_NOTE_STATUS.SENT].includes(note.status))
     deny(`Debit Note ${debitNoteNumber} is "${note.status}" — issue the Debit Note before sending it to the vendor.`);
@@ -5030,7 +5084,7 @@ export const sendDebitNoteToVendor = (debitNoteNumber) => {
  */
 export const closeDebitNote = (debitNoteNumber) => {
   requirePerm('debitnote.record', 'Permission denied: only Purchase can close a Debit Note.');
-  const note = getDebitNote(debitNoteNumber);
+  const note = getLegacyDebitNote(debitNoteNumber);
   if (!note) deny(`Debit Note ${debitNoteNumber} not found.`);
   if (![DEBIT_NOTE_STATUS.SENT_VENDOR, DEBIT_NOTE_STATUS.RECORDED].includes(note.status))
     deny(`Debit Note ${debitNoteNumber} is "${note.status}" — send it to the vendor before closing.`);
@@ -5074,7 +5128,7 @@ export const closeDebitNote = (debitNoteNumber) => {
  */
 export const sendDebitNoteToPurchase = (debitNoteNumber) => {
   requirePerm('debitnote.record', 'Permission denied: only Purchase can send a Debit Note to the vendor.');
-  const note = getDebitNote(debitNoteNumber);
+  const note = getLegacyDebitNote(debitNoteNumber);
   if (!note) deny(`Debit Note ${debitNoteNumber} not found.`);
   if (note.status !== DEBIT_NOTE_STATUS.CREATED)
     deny(`Debit Note ${debitNoteNumber} is already "${note.status}" and cannot be sent.`);
@@ -5137,7 +5191,7 @@ export const sendDebitNoteToPurchase = (debitNoteNumber) => {
  */
 export const recordDebitNote = (debitNoteNumber) => {
   requirePerm('debitnote.record', 'Permission denied: only Purchase can record a Debit Note.');
-  const note = getDebitNote(debitNoteNumber);
+  const note = getLegacyDebitNote(debitNoteNumber);
   if (!note) deny(`Debit Note ${debitNoteNumber} not found.`);
   if (note.status !== DEBIT_NOTE_STATUS.SENT)
     deny(`Debit Note ${debitNoteNumber} is already "${note.status}" and cannot be recorded.`);
@@ -5196,12 +5250,13 @@ export const recordDebitNote = (debitNoteNumber) => {
 /** Summary used by the PO progress / rejection screens for read-only display. */
 export const getDebitNoteSummaryForRejection = (rejectionNumber) => {
   const notes = getDebitNotesForRejection(rejectionNumber);
+  const claims = summarizeDebitNoteClaims(notes);
   return {
     count: notes.length,
-    numbers: notes.map((d) => d.debitNoteNumber),
-    committedQty: notes
-      .filter((d) => DEBIT_NOTE_COMMITTED_STATUSES.includes(d.status))
-      .reduce((a, d) => a + num(d.totalDebitQty), 0),
+    numbers: notes.map((d) => ({ debitNoteNumber: d.debitNoteNumber, status: d.status })),
+    draftQty: claims.draftQty,
+    committedQty: claims.committedQty,
+    totalClaimedQty: claims.totalClaimedQty,
     committedValue: notes
       .filter((d) => DEBIT_NOTE_COMMITTED_STATUSES.includes(d.status))
       .reduce((a, d) => a + num(d.grandTotal), 0),
@@ -5230,7 +5285,7 @@ export const postApprovedMaterialToInventory = (qcNumber) => {
   if (!isStore()) deny('Only the Store Department can confirm approved material into inventory.');
   const qc = getQualityCheck(qcNumber);
   if (!qc) deny(`Quality Check ${qcNumber} not found. No inspection = no inventory update.`);
-  if (qc.receiptNumber && typeof window !== 'undefined' && window.document) {
+  if (qc.receiptNumber) {
     return postMaterialReceiptStockApi(qcNumber).then(async ({ record, movements, duplicate }) => {
       Object.assign(qc, record);
       await pullRecordsFromServer();
@@ -5245,11 +5300,22 @@ export const postApprovedMaterialToInventory = (qcNumber) => {
         );
         notify('Inventory receipt confirmed', `Accepted material from receipt ${qc.receiptNumber} (PO ${qc.poNumber}) added to PostgreSQL inventory.`, qc.receiptNumber, 'Store Department', 'store');
       }
-      return { qc: record, movements: movements || [], duplicate: Boolean(duplicate) };
+      const result = { qc: record, movements: movements || [], duplicate: Boolean(duplicate) };
+      if (qc.soNumber && typeof window !== 'undefined' && window.document) {
+        return maybeNotifyProductionReady(qc.soNumber).then(() => result);
+      }
+      if (qc.soNumber) maybeNotifyProductionReadyLocally(qc.soNumber);
+      return result;
     });
   }
 
-  if (!qc.receiptNumber && !qc.arrivalNumber && qc.poNumber && getReceiptsForPO(qc.poNumber).length > 0) {
+  if (!qc.indentNumber) {
+    deny(
+      `QC ${qcNumber} is neither linked to a Material Receipt nor a Purchase Indent. Only these PostgreSQL-backed inspection sources can post available stock.`
+    );
+  }
+
+  if (!qc.receiptNumber && qc.poNumber && getReceiptsForPO(qc.poNumber).length > 0) {
     deny(
       `QC ${qcNumber} is linked to the Purchase Indent, while PO ${qc.poNumber} has recorded Material Receipt(s). Reconcile the QC and receipt before posting inventory to avoid posting the same delivery twice.`
     );
@@ -5261,9 +5327,6 @@ export const postApprovedMaterialToInventory = (qcNumber) => {
       `QC ${qcNumber} is "${qc.status}". Only Approved / Partially Approved material can be posted to inventory.`
     );
   }
-
-  /* --- rule 4: never post the same accepted quantity twice --- */
-  if (qc.postedToInventory) deny(`QC ${qcNumber} has already been posted to inventory.`);
 
   const lines = (qc.items || []).map((l) => {
     const accepted = num(l.acceptedQty);
@@ -5278,181 +5341,37 @@ export const postApprovedMaterialToInventory = (qcNumber) => {
       deny(`Accepted quantity ${accepted} cannot exceed the inspected received quantity ${received}.`);
     return { ...l, acceptedQty: accepted, rejectedQty: rejected, receivedQty: received };
   });
+  if (lines.every((l) => l.acceptedQty <= 0)) deny('No accepted quantity available to add to inventory.');
 
-  const acceptedLines = lines.filter((l) => l.acceptedQty > 0);
-  if (acceptedLines.length === 0) deny('No accepted quantity available to add to inventory.');
-
-  const inv = getInventoryItems();
-  const nextInv = [...inv];
-  const txs = [];
-  const postedLines = [];
-
-  acceptedLines.forEach((l) => {
-    /* --- rule 4 (per line): a second post of the same line is a no-op --- */
-    const alreadyPosted = getStockTransactions().some(
-      (t) =>
-        String(t.qcNumber || '') === String(qc.qcNumber) &&
-        String(t.itemCode || '') === String(l.materialCode || '') &&
-        num(t.acceptedQty) > 0
-    );
-    if (alreadyPosted) {
-      postedLines.push({ ...l, postedQty: 0, skipped: true });
-      return;
+  /* The server owns balance, lot, ledger and audit writes. Repeated approvals
+   * and retries resolve to the same idempotent PostgreSQL posting response. */
+  return postPurchaseIndentQualityCheckStockApi(qcNumber).then(async ({ record, movements, duplicate }) => {
+    Object.assign(qc, record);
+    await pullRecordsFromServer();
+    log('INVENTORY POSTED', qcNumber, `${movements?.length || 0} line(s) against PO ${qc.poNumber}`);
+    if (!duplicate) {
+      for (const line of record.items || []) if (num(line.acceptedQty) > 0) notify(
+        'Approved material added to inventory',
+        `Material ${line.materialName}, quantity ${line.acceptedQty}, has been approved and added to inventory against PO ${qc.poNumber}.`,
+        qc.indentNumber || qc.qcNumber,
+        'Production Department',
+        'store'
+      );
+      notify(
+        'Inventory receipt confirmed',
+        `Accepted material from Purchase Indent ${qc.indentNumber} (PO ${qc.poNumber}) added to PostgreSQL inventory.`,
+        qc.indentNumber || qc.qcNumber,
+        'Store Department',
+        'store'
+      );
     }
-
-    const matchIdx = nextInv.findIndex(
-      (it) =>
-        (l.materialCode && String(it.itemCode || '').toLowerCase() === String(l.materialCode).toLowerCase()) ||
-        (l.materialName && it.itemName && String(it.itemName).toLowerCase() === String(l.materialName).toLowerCase())
-    );
-    let balanceAfter;
-    if (matchIdx !== -1) {
-      const cur = num(nextInv[matchIdx].currentQty);
-      nextInv[matchIdx] = { ...nextInv[matchIdx], currentQty: cur + l.acceptedQty };
-      balanceAfter = cur + l.acceptedQty;
-    } else {
-      nextInv.unshift({
-        id: `item-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        itemCode: l.materialCode || `PRAG-MAT-${Math.floor(100 + Math.random() * 900)}`,
-        itemName: l.materialName,
-        category: 'Raw Material',
-        hsnSac: '',
-        unit: l.unit || 'Nos',
-        currentQty: l.acceptedQty,
-        reservedQty: 0,
-        minReorderLevel: 0,
-        unitCost: 0,
-        sellingPrice: 0,
-        location: 'Main Store',
-        warehouse: 'Main Store'
-      });
-      balanceAfter = l.acceptedQty;
+    const result = { qc: record, movements: movements || [], duplicate: Boolean(duplicate) };
+    if (qc.soNumber && typeof window !== 'undefined' && window.document) {
+      return maybeNotifyProductionReady(qc.soNumber).then(() => result);
     }
-
-    /* Identity of the delivered material: the inspection line wins, then the
-     * linked Tax Invoice / Material Receipt (the Store types Batch / Lot there,
-     * which is what the stock ledger, the batch register and the issue slip
-     * must show). */
-    const receiptLine = qc.receiptNumber
-      ? findMatchingReceiptLine(getReceipts().find((r) => String(r.receiptNumber) === String(qc.receiptNumber))?.items || [], l)
-      : null;
-    const batchNo = l.batchNumber || receiptLine?.batchNumber || '';
-    const lotNumber = l.lotNumber || receiptLine?.lotNumber || '';
-    const internalBatchId = l.internalBatchId || receiptLine?.internalBatchId || (!batchNo ? generateInternalReceiptBatchId() : '');
-    const batchRecord = addInventoryBatch({
-      internalBatchId,
-      batchNumber: batchNo,
-      supplierBatchNumber: batchNo,
-      lotNumber,
-      itemCode: l.materialCode || '',
-      itemName: l.materialName,
-      supplier: qc.vendor || '',
-      grnNumber: qc.receiptNumber || qc.arrivalNumber || '',
-      receivedDate: todayStr(),
-      mfgDate: l.mfgDate || receiptLine?.mfgDate || '',
-      expiryDate: l.expiryDate || receiptLine?.expiryDate || '',
-      receivedQty: l.receivedQty,
-      acceptedQty: l.acceptedQty,
-      rejectedQty: l.rejectedQty,
-      qtyReceived: l.acceptedQty,
-      availableQty: l.acceptedQty,
-      blockedQty: 0,
-      warehouse: receiptLine?.warehouse || '',
-      dimensions: receiptLine?.dimensions || l.dimensions || {},
-      qcStatus: qc.status,
-      status: l.acceptedQty > 0 ? 'In Stock' : 'Rejected / Blocked'
-    });
-
-    txs.push({
-      id: `tx-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      date: todayStr(),
-      dateTime: nowDateTimeStr(),
-      itemCode: l.materialCode || '-',
-      itemName: l.materialName,
-      unit: l.unit || 'Nos',
-      type: 'IN',
-      quantity: l.acceptedQty,
-      acceptedQty: l.acceptedQty,
-      rejectedQty: l.rejectedQty,
-      balanceAfter,
-      reason: 'Purchase Inward (Quality Approved Material)',
-      source: 'Quality Approved Material',
-      reference: qc.receiptNumber || qc.indentNumber || qc.qcNumber,
-      transactionNumber: qc.receiptNumber || qc.qcNumber,
-      poReference: qc.poNumber,
-      poNumber: qc.poNumber,
-      receiptNumber: qc.receiptNumber || '',
-      qcNumber: qc.qcNumber,
-      projectId: qc.projectId || '',
-      soNumber: qc.soNumber || '',
-      indentNumber: qc.indentNumber || '',
-      batchNo,
-      lotNumber,
-      internalBatchId,
-      receiptBatchId: batchRecord?.id || '',
-      supplier: qc.vendor || '',
-      vendor: qc.vendor || '',
-      receivedBy: currentUser().name,
-      postedAt: nowDateTimeStr()
-    });
-    postedLines.push({ ...l, postedQty: l.acceptedQty });
+    if (qc.soNumber) maybeNotifyProductionReadyLocally(qc.soNumber);
+    return result;
   });
-
-  if (txs.length === 0) deny(`QC ${qcNumber} accepted quantity has already been posted to inventory.`);
-
-  saveInventoryItems(nextInv);
-  saveStockTransactions([...txs, ...getStockTransactions()]);
-
-  qc.postedToInventory = true;
-  qc.postedAt = nowDateTimeStr();
-  qc.postedBy = currentUser().name;
-  qc.inventoryPostedQty = postedLines.reduce((a, l) => a + l.postedQty, 0);
-  qc.postedItems = postedLines.map((l) => ({
-    materialCode: l.materialCode || '',
-    materialName: l.materialName,
-    acceptedQty: l.acceptedQty,
-    postedQty: l.postedQty
-  }));
-  qc.history = [...(qc.history || []), historyEntry('Accepted material added to inventory', `${postedLines.length} line(s) | ${qc.inventoryPostedQty} unit(s)`)];
-  const qlist = getQualityChecks();
-  const qidx = qlist.findIndex((q) => q.qcNumber === qcNumber);
-  qlist[qidx] = qc;
-  saveList(WF.qcs, qlist.filter((q) => !inspectionCacheIds().has(String(q?.qcNumber))));
-
-  const rlist = getReceipts();
-  const ridx = rlist.findIndex((r) => r.receiptNumber === qc.receiptNumber);
-  if (ridx >= 0) {
-    rlist[ridx] = { ...rlist[ridx], postedToInventory: true, inventoryPosted: true };
-    saveList(WF.receipts, rlist);
-  }
-
-  syncPOStatus(qc.poNumber, { force: true });
-
-  log('INVENTORY POSTED', qc.qcNumber, `${postedLines.length} line(s) against PO ${qc.poNumber}`);
-
-  acceptedLines.forEach((l) => {
-    notify(
-      'Approved material added to inventory',
-      `Material ${l.materialName}, quantity ${l.acceptedQty}, has been approved and added to inventory against PO-${qc.poNumber}.`,
-      qc.receiptNumber,
-      'Production Department',
-      'store'
-    );
-  });
-  notify(
-    'Inventory receipt confirmed',
-    `Accepted material from ${qc.receiptNumber ? `receipt ${qc.receiptNumber}` : `Purchase Indent ${qc.indentNumber}`} (PO ${qc.poNumber}) added to inventory.`,
-    qc.receiptNumber || qc.indentNumber || qc.qcNumber,
-    'Store Department',
-    'store'
-  );
-
-  const result = { qc, posted: postedLines.length, postedQty: qc.inventoryPostedQty };
-  if (qc.soNumber && typeof window !== 'undefined' && window.document) {
-    return maybeNotifyProductionReady(qc.soNumber).then(() => result);
-  }
-  if (qc.soNumber) maybeNotifyProductionReadyLocally(qc.soNumber);
-  return result;
 };
 
 /* ------------------- 17. Sales Order material procurement status ------------------- */
@@ -5800,20 +5719,6 @@ export const getWorkflowDashboard = (sourceData = {}) => {
           status: r.qcStatus || QC_STATUS.PENDING,
           action: 'Start Quality Check'
         })),
-      ...indents
-        .filter((i) => i.qcStatus === INDENT_QC_STATUS.SENT && !i.qcNumber)
-        .map((i) => ({
-          source: 'Purchase Indent',
-          reference: i.indentNumber,
-          poNumber: i.poNumber,
-          projectId: i.projectId,
-          soNumber: i.soNumber,
-          indentNumber: i.indentNumber,
-          vendor: '',
-          quantity: qtyOf([i], 'purchaseQty'),
-          status: 'Awaiting Inspection',
-          action: 'Start Quality Check'
-        }))
     ],
     inProgress: qcs.filter((q) => q.status === QC_STATUS.UNDER || q.status === QC_STATUS.PENDING),
     approved: qcs.filter((q) => q.status === QC_STATUS.APPROVED),

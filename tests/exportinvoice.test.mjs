@@ -1,7 +1,7 @@
 /**
  * Unit tests for the two-PDF feature helpers:
- *   - src/utils/poTemplate.js        (PO packing/freight totals + Rs words)
- *   - src/utils/exportInvoiceService.js (USD totals, numbering, CRUD)
+ *   - src/utils/poTemplate.js          (PO packing/freight totals + Rs words)
+ *   - src/utils/exportInvoiceService.js (USD totals, words, validation)
  *
  * Run:  node tests/exportinvoice.test.mjs
  */
@@ -70,9 +70,7 @@ check(P.poAmountInWords(0) === 'Rs. Zero Only.', 'zero renders safely', `got "${
 check(P.poAmountInWords(1000.5) === 'Rs. One Thousand and Fifty Paise Only.', 'paise are kept', `got "${P.poAmountInWords(1000.5)}"`);
 
 /* ============================ exportInvoiceService ============================ */
-console.log('\n== numbering & words');
-const preview = E.previewExportInvoiceNumber();
-check(/^GST\/\d{2}-\d{2}\/001$/.test(preview), `preview number follows GST/yy-yy/nnn (${preview})`);
+console.log('\n== words');
 check(E.usdAmountInWords(850) === 'Eight Hundred Fifty Only.', 'USD words match the attached sample', `got "${E.usdAmountInWords(850)}"`);
 check(E.usdAmountInWords(0) === 'Zero Only.', 'zero USD words render', `got "${E.usdAmountInWords(0)}"`);
 
@@ -86,54 +84,33 @@ check(calc.rows.length === 2, 'blank-description rows are dropped');
 check(calc.rows[0].amount === 850, 'qty x rate line amount (850)', `got ${calc.rows[0].amount}`);
 check(calc.amountUSD === 875, 'total USD sums the line amounts (875)', `got ${calc.amountUSD}`);
 
-console.log('\n== CRUD');
-localStorage.setItem('companySettings', JSON.stringify({ companyName: 'PRAGMATIC ENGINEERS' }));
+console.log('\n== PostgreSQL-only record authority');
+for (const legacyFn of [
+  'setLegacyExportMigrationMode', 'previewExportInvoiceNumber', 'listExportInvoices',
+  'createExportInvoice', 'updateExportInvoice', 'getExportInvoice',
+  'deleteExportInvoice', 'cancelExportInvoice'
+]) {
+  check(typeof E[legacyFn] === 'undefined', `${legacyFn} is no longer exported`);
+}
+
+console.log('\n== validation');
 const good = {
   invoiceNumber: 'GST/26-27/001',
   invoiceDate: '2026-10-01',
   buyer: { name: 'ABC TRADING LLC', address: 'Dubai' },
   items: [{ description: 'CNC PARTS', quantity: 4, rate: 25 }]
 };
-const entry = E.createExportInvoice(good);
-check(entry.reference === 'GST/26-27/001', 'the invoice is created under its number');
-check(entry.payload.totals.amountUSD === 100, 'the stored total is 100', `got ${entry.payload.totals.amountUSD}`);
-check(entry.payload.amountInWords === 'One Hundred Only.', 'the stored words are computed', `got "${entry.payload.amountInWords}"`);
-check(E.previewExportInvoiceNumber() === 'GST/26-27/002', 'the sequence advanced to 002');
-check(E.getExportInvoice('GST/26-27/001')?.buyer === 'ABC TRADING LLC' || E.getExportInvoice('GST/26-27/001')?.payload?.buyer?.name === 'ABC TRADING LLC', 'the invoice can be read back');
-
-try {
-  E.createExportInvoice(good);
-  check(false, 'a duplicate invoice number is rejected');
-} catch (err) {
-  check(/already exists/.test(err.message), `a duplicate invoice number is rejected → "${err.message}"`);
+check(E.validateExportInvoice(good) === true, 'a complete document validates');
+for (const [field, document] of [
+  ['Invoice Number', { ...good, invoiceNumber: '' }],
+  ['Invoice Date', { ...good, invoiceDate: '' }],
+  ['Buyer', { ...good, buyer: { name: '' } }],
+  ['item', { ...good, items: [] }]
+]) {
+  let message = '';
+  try { E.validateExportInvoice(document); } catch (error) { message = error.message; }
+  check(message.includes(field), `missing ${field} is rejected`);
 }
-
-try {
-  E.createExportInvoice({ invoiceNumber: 'GST/26-27/009', invoiceDate: '2026-10-01', buyer: { name: '' }, items: [{ description: 'X', quantity: 1, rate: 1 }] });
-  check(false, 'a missing buyer is rejected');
-} catch (err) {
-  check(/Buyer/.test(err.message), `a missing buyer is rejected → "${err.message}"`);
-}
-
-try {
-  E.createExportInvoice({ invoiceNumber: 'GST/26-27/009', invoiceDate: '2026-10-01', buyer: { name: 'X' }, items: [] });
-  check(false, 'an empty item list is rejected');
-} catch (err) {
-  check(/item/.test(err.message), `an empty item list is rejected → "${err.message}"`);
-}
-
-const updated = E.updateExportInvoice('GST/26-27/001', {
-  ...good,
-  items: [{ description: 'CNC PARTS', quantity: 8, rate: 25 }],
-  status: 'Issued'
-});
-check(updated.payload.totals.amountUSD === 200, 'update recomputes the total (200)', `got ${updated.payload.totals.amountUSD}`);
-check(updated.status === 'Issued', 'update stores the status');
-
-let deleteMessage = '';
-try { E.deleteExportInvoice('GST/26-27/001'); } catch (error) { deleteMessage = error.message; }
-check(deleteMessage.includes('cancelled through the controlled workflow'), 'permanent deletion is rejected; invoices must use controlled cancellation');
-check(E.getExportInvoice('GST/26-27/001') !== null, 'the invoice remains available after rejected permanent deletion');
 
 console.log('\n== export profile');
 const prof = E.saveExportProfile({ iecNumber: 'TEST-IEC-1' });

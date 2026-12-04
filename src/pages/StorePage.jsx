@@ -4,7 +4,9 @@ import { NEUTRAL_LOGO_DATA_URI as defaultLogoUrl } from '../utils/companyBrandin
 import { useCompanyBranding } from '../utils/companyBranding.js';
 import {
   listInventoryItems,
+  getInventoryItem,
   saveInventoryItem,
+  deleteInventoryItem,
   postOpeningStock,
   postInventoryAdjustment,
   listStockLedger
@@ -12,7 +14,7 @@ import {
 import { getPOProgress } from '../utils/workflowService.js';
 import { listPurchaseOrders } from '../services/procurementIntakeApi.js';
 import AddableSelect from '../components/AddableSelect.jsx';
-import { addCustomUnit, addInventoryCategory, getAvailableUnits, getInventoryCategories, removeCustomUnit, removeInventoryCategory } from '../utils/addableMasters.js';
+import { listMasters } from '../services/masterApi.js';
 import { hasPermission } from '../utils/permissions.js';
 import { isAdmin } from '../utils/auth.js';
 
@@ -113,9 +115,30 @@ const StorePage = ({ embeddedTab = '' } = {}) => {
   // Add New Item modal
   const [showAddItemModal, setShowAddItemModal] = useState(false);
   const [newItemForm, setNewItemForm] = useState({ ...emptyNewItemForm });
-  const [unitOptions, setUnitOptions] = useState(getAvailableUnits);
-  const [categories, setCategories] = useState(getInventoryCategories);
+  // Units and categories are permanent PostgreSQL masters; browser arrays are
+  // never used as an option source or as a delete authority.
+  const [unitOptions, setUnitOptions] = useState([]);
+  const [categories, setCategories] = useState([]);
+  const [masterLoadError, setMasterLoadError] = useState('');
   const canAddCategory = hasPermission('inventory.adjust');
+
+  const loadMasterOptions = async () => {
+    const [unitRecords, categoryRecords] = await Promise.all([
+      listMasters('uoms'),
+      listMasters('inventoryCategories')
+    ]);
+    const units = unitRecords.map((record) => record.code).filter(Boolean);
+    const categoryNames = categoryRecords.map((record) => record.name).filter(Boolean);
+    setUnitOptions(units);
+    setCategories(categoryNames);
+    setMasterLoadError('');
+    return { units, categoryNames };
+  };
+
+  useEffect(() => {
+    loadMasterOptions()
+      .catch((error) => setMasterLoadError(`Unit and category masters could not be loaded from PostgreSQL: ${error.message}`));
+  }, []);
 
   // Adjust Stock modal
   const [showAdjustModal, setShowAdjustModal] = useState(false);
@@ -250,63 +273,19 @@ const StorePage = ({ embeddedTab = '' } = {}) => {
 
   // ---- Store item list helpers ----
 
-  const handleOpenAddItem = () => {
-    const availableCategories = getInventoryCategories();
-    const availableUnits = getAvailableUnits();
-    setCategories(availableCategories);
-    setUnitOptions(availableUnits);
-    setNewItemForm({
-      ...emptyNewItemForm,
-      itemCode: `PRAG-${Math.floor(100 + Math.random() * 900)}`,
-      category: availableCategories.includes(emptyNewItemForm.category) ? emptyNewItemForm.category : (availableCategories[0] || ''),
-      unit: availableUnits.includes(emptyNewItemForm.unit) ? emptyNewItemForm.unit : (availableUnits[0] || '')
-    });
+  const handleOpenAddItem = async () => {
+    try {
+      const { units, categoryNames } = await loadMasterOptions();
+      setNewItemForm({
+        ...emptyNewItemForm,
+        itemCode: `PRAG-${Math.floor(100 + Math.random() * 900)}`,
+        category: categoryNames.includes(emptyNewItemForm.category) ? emptyNewItemForm.category : (categoryNames[0] || ''),
+        unit: units.includes(emptyNewItemForm.unit) ? emptyNewItemForm.unit : (units[0] || '')
+      });
+    } catch (error) {
+      setMasterLoadError(`Unit and category masters could not be loaded from PostgreSQL: ${error.message}`);
+    }
     setShowAddItemModal(true);
-  };
-
-  const handleCreateCategory = (name) => {
-    const created = addInventoryCategory(name);
-    setCategories(getInventoryCategories());
-    setItemActionNotification({ type: 'success', message: 'Inventory category added successfully.' });
-    return created;
-  };
-
-  const handleCreateUnit = ({ name, symbol }) => {
-    const created = addCustomUnit({ name, symbol });
-    setUnitOptions(getAvailableUnits());
-    return created;
-  };
-
-  const handleDeleteCategory = (name) => {
-    try {
-      const deleted = removeInventoryCategory(name);
-      const availableCategories = getInventoryCategories();
-      setCategories(availableCategories);
-      if (newItemForm.category.toLocaleLowerCase() === deleted.toLocaleLowerCase()) {
-        setNewItemForm((previous) => ({ ...previous, category: availableCategories[0] || '' }));
-      }
-      setItemActionNotification({ type: 'success', message: `Category “${deleted}” deleted successfully.` });
-      return deleted;
-    } catch (err) {
-      setItemActionNotification({ type: 'error', message: err.message || 'Could not delete this category.' });
-      throw err;
-    }
-  };
-
-  const handleDeleteUnit = (symbol) => {
-    try {
-      const deleted = removeCustomUnit(symbol);
-      const availableUnits = getAvailableUnits();
-      setUnitOptions(availableUnits);
-      if (newItemForm.unit.toLocaleLowerCase() === deleted.toLocaleLowerCase()) {
-        setNewItemForm((previous) => ({ ...previous, unit: availableUnits[0] || '' }));
-      }
-      setItemActionNotification({ type: 'success', message: `Unit “${deleted}” deleted successfully.` });
-      return deleted;
-    } catch (err) {
-      setItemActionNotification({ type: 'error', message: err.message || 'Could not delete this unit.' });
-      throw err;
-    }
   };
 
   const handleSaveNewItem = async (e) => {
@@ -347,19 +326,32 @@ const StorePage = ({ embeddedTab = '' } = {}) => {
     }
   };
 
-  const handleConfirmDeleteItem = () => {
+  const handleConfirmDeleteItem = async () => {
     if (!itemToDeleteId || isDeletingItem) return;
     const target = items.find((item) => String(item.id) === String(itemToDeleteId));
+    if (!target) return;
     const reason = window.prompt(`Reason for deleting ${target?.itemCode || target?.itemName || itemToDeleteId}:`)?.trim();
     if (!reason) return;
-    /* INCOMPLETE: server/inventoryRoutes.js has no delete route for inventory
-       items. Keep the confirmation but never fake a deletion or write a legacy
-       business cache. */
-    setItemActionNotification({
-      type: 'error',
-      message: 'INCOMPLETE: Inventory item deletion is not available through the PostgreSQL API. Nothing was deleted.'
-    });
-    setItemToDeleteId(null);
+    setIsDeletingItem(true);
+    try {
+      const itemCode = String(target.itemCode || target.id);
+      const current = await getInventoryItem(itemCode);
+      await deleteInventoryItem(itemCode, current.version, reason);
+      setItemToDeleteId(null);
+      try {
+        await loadInventory();
+        setItemActionNotification({ type: 'success', message: `Inventory item ${itemCode} was deleted.` });
+      } catch (error) {
+        setItemActionNotification({
+          type: 'error',
+          message: `Inventory item ${itemCode} was deleted, but the list could not be refreshed: ${error.message}`
+        });
+      }
+    } catch (err) {
+      setItemActionNotification({ type: 'error', message: err.message || 'Could not delete the inventory item.' });
+    } finally {
+      setIsDeletingItem(false);
+    }
   };
 
   const handleOpenAdjust = (item = null) => {
@@ -751,7 +743,7 @@ const StorePage = ({ embeddedTab = '' } = {}) => {
                               {poItems.length > 0 ? (
                                 poItems.map((it, i) => {
                                   const line =
-                                    progress?.lines?.find(
+                                    (Array.isArray(progress?.lines) ? progress.lines : []).find(
                                       (l) =>
                                         (l.materialCode && String(l.materialCode) === String(it.itemCode)) ||
                                         (l.itemName && String(l.itemName) === String(it.itemName))
@@ -882,6 +874,8 @@ const StorePage = ({ embeddedTab = '' } = {}) => {
               </button>
             </div>
 
+            {masterLoadError && <div className="error-message" role="alert">{masterLoadError}</div>}
+
             <form onSubmit={handleSaveNewItem}>
               <div className="form-grid store-item-form-grid" style={{ gap: '14px' }}>
                 <div className="form-field">
@@ -890,7 +884,6 @@ const StorePage = ({ embeddedTab = '' } = {}) => {
                     value={newItemForm.category}
                     onValueChange={(category) => setNewItemForm((previous) => ({ ...previous, category }))}
                     options={categories}
-                    onCreate={(values) => handleCreateCategory(values.name)}
                     title="Add Inventory Category"
                     fieldLabel="Category Name"
                     saveLabel="Save"
@@ -898,8 +891,8 @@ const StorePage = ({ embeddedTab = '' } = {}) => {
                     addNewInOptions
                     canAdd={canAddCategory}
                     customDropdown
-                    deletableOptions={categories}
-                    onDeleteOption={isAdmin() ? handleDeleteCategory : undefined}
+                    deletableOptions={isAdmin() ? categories : []}
+                    masterType="inventoryCategory"
                   />
                 </div>
                 <div className="form-field">
@@ -925,14 +918,12 @@ const StorePage = ({ embeddedTab = '' } = {}) => {
                     value={newItemForm.unit}
                     onChange={(event) => setNewItemForm((previous) => ({ ...previous, unit: event.target.value }))}
                     options={unitOptions}
-                    onCreate={handleCreateUnit}
                     masterType="unit"
                     title="Add Unit of Measurement"
                     addLabel="+ Add New Unit"
                     addNewInOptions
                     customDropdown
-                    deletableOptions={unitOptions}
-                    onDeleteOption={isAdmin() ? handleDeleteUnit : undefined}
+                    deletableOptions={isAdmin() ? unitOptions : []}
                   />
                 </div>
                 <div className="form-field">

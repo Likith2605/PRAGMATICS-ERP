@@ -1,18 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, Cloud, CloudOff, LoaderCircle } from 'lucide-react';
+import { Check, Cloud, CloudOff, LoaderCircle, X } from 'lucide-react';
 import {
   getSyncStatus,
   syncERPState,
   flushERPState
 } from '../services/erpStateSync.js';
-import { flushRecords, getRecordsStatus, pullRecordsFromServer, RECORD_MODULE_KEYS } from '../services/recordsSync.js';
+import { acknowledgeRejectedOperation, flushRecords, getRecordsStatus, pullRecordsFromServer, RECORD_MODULE_KEYS } from '../services/recordsSync.js';
 import '../styles/sync-status.css';
 
 /**
  * PostgreSQL connection banner (bottom-right).
  *
- * Driven by the `erp-sync-status` events emitted from erpStateSync.js and the
- * `erp-records-*` events from recordsSync.js (per-record modules) so the
+ * Driven by the `erp-sync-status` / `erp-state-conflict` events emitted from
+ * erpStateSync.js and the `erp-records-*` events from recordsSync.js so the
  * company's users always know whether their work is reaching the server:
  *
  *   green  — everything confirmed saved in PostgreSQL
@@ -29,9 +29,11 @@ const SyncStatusBar = () => {
   const [open, setOpen] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [notice, setNotice] = useState(null);
+  const [permissionToast, setPermissionToast] = useState(null);
   const [health, setHealth] = useState({ server: null, database: null, error: null });
-  const recoveryCheckInFlight = useRef(false);
+  const databaseReconcileInFlight = useRef(false);
   const wasDatabaseHealthy = useRef(false);
+  const permissionToastTimer = useRef(null);
   const [recordStatuses, setRecordStatuses] = useState(() =>
     Object.fromEntries(RECORD_MODULE_KEYS.map((key) => [key, getRecordsStatus(key)]))
   );
@@ -49,12 +51,12 @@ const SyncStatusBar = () => {
         const recovered = nextHealth.database && !wasDatabaseHealthy.current;
         wasDatabaseHealthy.current = nextHealth.database;
         if (active) setHealth(nextHealth);
-        if (active && nextHealth.database && !recoveryCheckInFlight.current) {
+        if (active && nextHealth.database && !databaseReconcileInFlight.current) {
           const sync = getSyncStatus();
           const modules = RECORD_MODULE_KEYS.map((key) => getRecordsStatus(key));
           const staleOffline = sync.connected !== true || modules.some((item) => item.connected !== true && !item.permissionDenied);
           if (recovered || staleOffline) {
-            recoveryCheckInFlight.current = true;
+            databaseReconcileInFlight.current = true;
             try {
               const stateSynced = await syncERPState({ force: true });
               if (stateSynced) {
@@ -63,7 +65,7 @@ const SyncStatusBar = () => {
                 if (active) setRecordStatuses(Object.fromEntries(RECORD_MODULE_KEYS.map((key) => [key, getRecordsStatus(key)])));
               }
             } finally {
-              recoveryCheckInFlight.current = false;
+              databaseReconcileInFlight.current = false;
             }
           }
         }
@@ -92,12 +94,14 @@ const SyncStatusBar = () => {
     window.addEventListener('erp-sync-status', onChange);
     window.addEventListener('erp-records-status', onRecordsStatus);
     window.addEventListener('erp-records-conflict', onConflict);
+    window.addEventListener('erp-state-conflict', onConflict);
     return () => {
       active = false;
       window.clearInterval(healthTimer);
       window.removeEventListener('erp-sync-status', onChange);
       window.removeEventListener('erp-records-status', onRecordsStatus);
       window.removeEventListener('erp-records-conflict', onConflict);
+      window.removeEventListener('erp-state-conflict', onConflict);
     };
   }, []);
 
@@ -112,7 +116,31 @@ const SyncStatusBar = () => {
     ? true
     : null;
   const pending = Number(status.pending || 0) + recordEntries.reduce((sum, [, recordStatus]) => sum + Number(recordStatus.pending || 0), 0);
-  const permissionDenied = Boolean(status.permissionDenied || (pending > 0 && recordEntries.some(([, item]) => item.permissionDenied)));
+  const permissionRecord = recordEntries.find(([, item]) => item.permissionDenied && item.lastError);
+  const permissionMessage = (status.permissionDenied && status.lastError) || permissionRecord?.[1].lastError;
+  const qualityCheckStatus = recordStatuses.qualityChecks;
+  const permissionScope = qualityCheckStatus?.permissionDenied && qualityCheckStatus.lastError === permissionMessage
+    ? ' for Quality Check synchronization'
+    : '';
+  const permissionDenied = Boolean(status.permissionDenied || recordEntries.some(([, item]) => item.permissionDenied));
+
+  useEffect(() => {
+    if (!permissionDenied || !permissionMessage) {
+      setPermissionToast(null);
+      return undefined;
+    }
+
+    setPermissionToast({ message: permissionMessage, scope: permissionScope });
+    const timer = window.setTimeout(() => {
+      setPermissionToast(null);
+      permissionToastTimer.current = null;
+    }, 6500);
+    permissionToastTimer.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (permissionToastTimer.current === timer) permissionToastTimer.current = null;
+    };
+  }, [permissionDenied, permissionMessage, permissionScope]);
 
   let mode = 'connecting';
   let label = 'Connecting to PostgreSQL…';
@@ -166,6 +194,26 @@ const SyncStatusBar = () => {
         </div>
       )}
 
+      {permissionToast && (
+        <div className="sync-status__permission" role="alert">
+          <div>
+            <strong>Permission required{permissionToast.scope}:</strong> {permissionToast.message}
+          </div>
+          <button
+            type="button"
+            className="sync-status__permission-dismiss"
+            aria-label="Dismiss permission notification"
+            onClick={() => {
+              if (permissionToastTimer.current !== null) window.clearTimeout(permissionToastTimer.current);
+              permissionToastTimer.current = null;
+              setPermissionToast(null);
+            }}
+          >
+            <X size={15} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
       <button
         type="button"
         className="sync-status__pill"
@@ -188,7 +236,22 @@ const SyncStatusBar = () => {
           {lastSync && <div><strong>Last confirmed save:</strong> {lastSync}</div>}
           {status.lastError && <div><strong>Last error:</strong> {status.lastError}</div>}
           {recordEntries.map(([key, recordStatus]) => recordStatus.lastError && (
-            <div key={key}><strong>{recordStatus.permissionDenied ? 'Permission' : key + ' API error'}:</strong> {recordStatus.lastError}</div>
+            <div key={key}>
+              <strong>{recordStatus.manualReviewRequired ? 'Review required' : recordStatus.permissionDenied ? 'Permission' : key + ' API error'}:</strong>{' '}
+              {recordStatus.lastError}
+              {recordStatus.manualReviewRequired && (
+                <button
+                  type="button"
+                  className="sync-status__retry"
+                  onClick={() => {
+                    acknowledgeRejectedOperation(key);
+                    setRecordStatuses(Object.fromEntries(RECORD_MODULE_KEYS.map((itemKey) => [itemKey, getRecordsStatus(itemKey)])));
+                  }}
+                >
+                  Mark reviewed
+                </button>
+              )}
+            </div>
           ))}
           {status.permissionDenied && <div><strong>Permission:</strong> {status.lastError}</div>}
           {hasRetryableError && <button type="button" className="sync-status__retry" onClick={retry} disabled={retrying}>

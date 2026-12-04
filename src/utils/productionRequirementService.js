@@ -131,7 +131,14 @@ const inventoryHasId = (id) => {
   );
 };
 
-const sameText = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
+const normalizeMaterialName = (value) => String(value || '')
+  .replace(/\u00a0/g, ' ')
+  .trim()
+  .toLowerCase()
+  .replace(/\s+/g, ' ')
+  .replace(/(\d)\s+(mm|cm|km|kg|mg|ml|m|g|l)\b/g, '$1$2');
+
+const sameText = (a, b) => normalizeMaterialName(a) === normalizeMaterialName(b);
 
 /** Two requirement lines reference the same material (by itemId, else code, else name). */
 const isSameMaterial = (a, b) => {
@@ -188,15 +195,11 @@ const findInventoryItem = (it) => {
     );
     if (byId) return byId;
   }
-  const code = String(it.itemCode || '').toLowerCase().trim();
-  const name = String(it.itemName || '').toLowerCase().trim();
-  return (
-    inv.find(
-      (x) =>
-        (code && String(x.itemCode || '').toLowerCase().trim() === code) ||
-        (name && String(x.itemName || '').toLowerCase().trim() === name)
-    ) || null
-  );
+  const code = String(it.itemCode || '').trim().toLowerCase();
+  const byCode = code && inv.find((x) => String(x.itemCode || '').trim().toLowerCase() === code);
+  if (byCode) return byCode;
+  const name = normalizeMaterialName(it.itemName);
+  return name ? inv.find((x) => normalizeMaterialName(x.itemName) === name) || null : null;
 };
 
 /* ------------------------------ stock / indent projections ------------------------------ */

@@ -87,9 +87,6 @@ export const saveRolePermissions = async ({ departmentId, roleId, permissions, v
   }
   return saved;
 };
-export const getLegacyDepartmentRolePreview = async () => (await request('/legacy/preview')).entries || [];
-export const importSelectedDepartmentRoleCatalog = async (selected, idempotencyToken = newCatalogToken('catalog-import')) =>
-  request('/legacy/import', { method: 'POST', body: JSON.stringify({ selected, idempotencyToken }) });
 export const getDepartmentRoleCatalogHistory = async (module = '') => {
   const query = module ? `?module=${encodeURIComponent(module)}` : '';
   return (await request(`/history${query}`)).entries || [];

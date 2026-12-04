@@ -34,8 +34,38 @@ for (const role of [
 }
 assert.equal(rolePermission('purchase_manager', 'Purchase Department', 'debitnote.create'), true,
   'Purchase retains Debit Note creation');
+assert.equal(rolePermission('purchase_manager', 'Purchase Department', 'production.qc.manage'), false,
+  'Purchase does not need or receive Quality Check approval rights to create Debit Notes');
+assert.equal(rolePermission('sales_employee', 'Sales Department', 'debitnote.create'), false,
+  'Sales cannot create Debit Notes');
+assert.equal(rolePermission('production_employee', 'Production Department', 'debitnote.create'), false,
+  'Production cannot create Debit Notes');
+assert.equal(rolePermission('store_manager', 'Store Department', 'receipt.create'), true,
+  'Store retains its existing Material Receipt permission');
+assert.equal(rolePermission('store_manager', 'Store Department', 'production.qc.manage'), false,
+  'Store does not receive Quality Check approval rights');
 assert.equal(rolePermission('administrator', 'Admin', 'debitnote.view'), true,
   'Admin retains full access');
+
+const debitNotePage = readFileSync(new URL('../src/pages/DebitNotesPage.jsx', import.meta.url), 'utf8');
+assert.match(debitNotePage, /createDebitNote,/);
+assert.match(debitNotePage, /await createDebitNote\(payload, createToken\)/,
+  'Debit Note form submits through its dedicated API service');
+assert.doesNotMatch(debitNotePage, /saveQualityCheck|updateQualityCheck|approveQualityCheck/i,
+  'Debit Note UI does not write or approve Quality Checks');
+const debitNoteApi = readFileSync(new URL('../src/services/debitNoteApi.js', import.meta.url), 'utf8');
+assert.match(debitNoteApi, /request\('\/debit-notes', \{ method: 'POST'/,
+  'Debit Note create API posts only to the Debit Note endpoint');
+assert.doesNotMatch(debitNoteApi, /qualityChecks|quality-checks|production\.qc\.manage/i,
+  'Debit Note API service has no Quality Check write or permission dependency');
+const debitNoteRoutes = readFileSync(new URL('../server/debitNoteRoutes.js', import.meta.url), 'utf8');
+assert.match(debitNoteRoutes, /router\.post\('\/', requireWriteAccess[\s\S]*?authorize\(req, 'debitnote\.create'\)/,
+  'Debit Note create route authorizes the Purchase permission');
+assert.doesNotMatch(debitNoteRoutes, /production\.qc\.manage/,
+  'Debit Note backend routes do not require Quality Check approval permission');
+const syncStatusBar = readFileSync(new URL('../src/components/SyncStatusBar.jsx', import.meta.url), 'utf8');
+assert.match(syncStatusBar, /Permission required\{permissionScope\}/,
+  'Global sync errors identify Quality Check synchronization separately from page operations');
 
 const sidebar = readFileSync(new URL('../src/components/Sidebar.jsx', import.meta.url), 'utf8');
 const productionGroup = sidebar.match(/label: 'Production & QC'[\s\S]*?\n  \] },/);

@@ -32,8 +32,3 @@ export const rejectPurchaseRequestApi = (prNumber, version, reason) => request(`
   method: 'POST',
   body: JSON.stringify({ version, reason })
 });
-export const getPurchaseRequestMigrationPreviewApi = () => request('/migration-preview');
-export const importPurchaseRequestsApi = (records) => request('/migration-preview/import-selected', {
-  method: 'POST',
-  body: JSON.stringify({ records })
-});

@@ -2,6 +2,7 @@ import { authHeaders, isAdmin } from '../utils/auth.js';
 import { hasPermission } from '../utils/permissions.js';
 import { canAccessStateKey } from '../../shared/stateAccess.js';
 import { stableDepartmentId, stableRoleId } from '../../shared/roleIdentity.js';
+import { notifyBusinessDataResetEpochChange, reconcileBusinessDataResetEpoch } from './dataResetEpoch.js';
 import {
     getDepartment, getRole, deleteDepartment as deleteDepartmentApi, deleteRole as deleteRoleApi,
     updateDepartment, listDepartments, listRoles,
@@ -22,21 +23,21 @@ const API_BASE = String(getApiBase()).replace(/\/$/, '');
 const SYNC_INTERVAL_MS = 1500;
 const LOCAL_ONLY_KEYS = new Set([
     'erp_auth',
-    // Employee Master uses /api/employees; this browser value is preserved
-    // only as legacy import input and is never synchronized as live state.
+    // Employee Master uses /api/employees; browser values are never
+    // synchronized as live state.
     'employees',
     // Department, role, and scoped permission records use dedicated catalog APIs.
-    // Their previous browser values are preserved only as legacy import input.
+    // Their previous browser values are excluded from generic state sync.
     'departmentCatalog',
     'roleCatalog',
     'rolePermissions',
     'currentQuotation',
-    // Quotation records are owned by /api/quotations; keep legacy browser
-    // history available for explicit migration preview without mirroring it.
+    // Quotation records are owned by /api/quotations; browser history is
+    // excluded from generic state sync.
     'quotationHistory',
     'quotationSequence',
     // Customer PO transactions are owned by /api/customer-purchase-orders;
-    // keep the previous mirror copy only as a migration/reconciliation source.
+    // previous browser mirror copies are excluded from generic state sync.
     'customerPOHistory',
     'salesOrderHistory',
     'deliveryChallanHistory',
@@ -51,20 +52,20 @@ const LOCAL_ONLY_KEYS = new Set([
     'vendorEnquiries',
     'vendorQuotations',
     // Purchase Indents are owned by the versioned /api/procurement routes.
-    // The old browser copy is migration input/cache only; never mirror it.
+    // The old browser copy is never mirrored back to the server.
     'purchaseIndents',
-    // Purchase Requests use their own versioned API; the old browser copy is
-    // retained only for the explicit Admin migration preview/import flow.
+    // Purchase Requests use their own versioned API; browser copies are
+    // never mirrored back to the server.
     'storePurchaseRequests',
-    // Supplier Invoices are now persisted through /api/procurement; the browser
-    // list is only a server-confirmed display cache and legacy import source.
+    // Supplier Invoices are persisted through /api/procurement; the browser
+    // list is only a server-confirmed display cache.
     'supplierInvoiceHistory',
-    // Advances are now owned by /api/advances. Keep their old browser values
-    // only as preserved migration input, never as an authority or mirror.
+    // Advances are owned by /api/advances. Browser values are never
+    // an authority or a mirror.
     'customerAdvanceHistory',
     'supplierAdvanceHistory',
-    // Master records are owned by /api/masters. These browser values remain
-    // available for the explicit Admin reconciliation flow, never generic sync.
+    // Master records are owned by /api/masters. These browser values are
+    // excluded from generic state sync.
     'companySettings',
     'customerDirectory',
     'customerMaster',
@@ -72,35 +73,59 @@ const LOCAL_ONLY_KEYS = new Set([
     'vendorMasterSequence',
     'supplierMaster',
     'machines',
+    // Units and Inventory Categories are now owned by /api/masters/uoms and
+    // /api/masters/inventoryCategories. Browser arrays are never mirrored
+    // back to the server.
+    'customUnits',
+    'deletedDefaultUnits',
+    'customInventoryCategories',
+    'deletedDefaultInventoryCategories',
     // Production Requirements are owned by /api/production/requirements.
-    // Sequence aliases and legacy snapshots are not generic sync authorities.
+    // Sequence aliases and browser snapshots are not generic sync authorities.
     'productionRequirements',
     'productionRequirementSequence',
     'productionRequirementsSequence',
     'productionJobCards',
     'jobCards',
-    // BOM records are owned by /api/bom. The browser key and legacy
-    // bomMasterList snapshot are not synchronization authorities.
+    // BOM records are owned by /api/bom. Browser keys and snapshots
+    // are not synchronization authorities.
     'boms',
     'bomMasterList',
     // Material Receipts are owned by /api/material-receipts: the browser list
-    // is a server-confirmed display cache and migration source only, and the
-    // preserved legacy copy stays on the server for the Admin preview.
+    // is a server-confirmed display cache only.
     'materialReceipts',
     // Purchase Orders are owned by /api/procurement/purchase-orders.
     'supplierPOHistory',
-    // Debit Notes are owned by /api/debit-notes. Keep browser copies only for
-    // legacy reconciliation/export compatibility, never generic synchronization.
+    // Debit Notes are owned by /api/debit-notes. Browser copies are excluded
+    // from generic synchronization.
     'debitNotes',
     'debitNoteSequence',
-    // Enquiries now use the versioned /api/enquiries backend. localStorage is
-    // a client cache/migration source only and must never be mirrored back.
+    // Enquiries use the versioned /api/enquiries backend. Browser copies are
+    // never mirrored back to the server.
     'projectRequests',
     'projectRequestSequence',
     'projectRequests_localConflictArchive',
+    // Retired browser backup/audit keys are excluded from state sync.
     'erpDailySnapshots',
     'erpBackupAuditLogs',
-    'erp_record_versions' // per-record sync bookkeeping (recordsSync.js)
+    'erp_record_versions', // per-record sync bookkeeping (recordsSync.js)
+    // Ballooning records are owned by /api/ballooning. Browser keys are
+    // never mirrored back to the server.
+    'ballooning_projects',
+    'ballooning_drawings',
+    'ballooning_balloons',
+    'ballooning_characteristics',
+    'ballooning_inspections',
+    'ballooning_approvals',
+    // External QualityApp connection settings, session token and pull snapshot.
+    // The snapshot is an unverified external cache, not ERP business state.
+    'qc_server_settings',
+    'qc_server_session',
+    'qc_server_snapshot',
+    // Whole-key optimistic-concurrency bookkeeping and reviewable conflicts.
+    'erp_state_versions',
+    'erp_state_conflict_archive',
+    '__erp_state_last_snapshot__'
 ]);
 
 // Modules that graduated to per-record storage (/api/records): the generic
@@ -114,7 +139,10 @@ const MODULE_OWNED_KEYS = new Set([
 
 const isSyncableKey = (key) => {
     const value = String(key || '');
-    return value && !LOCAL_ONLY_KEYS.has(value) && !MODULE_OWNED_KEYS.has(value);
+    return value
+        && !value.startsWith('ballooning_')
+        && !LOCAL_ONLY_KEYS.has(value)
+        && !MODULE_OWNED_KEYS.has(value);
 };
 const canSyncWriteKey = (key) => isAdmin() || canAccessStateKey(key, hasPermission, 'write');
 
@@ -160,6 +188,12 @@ const request = async(path, options = {}) => {
         if (!response.ok) {
             const error = new Error(payload.error || `ERP sync failed (${response.status})`);
             error.status = response.status;
+            error.current = payload.current;
+            error.code = payload.code;
+            if (payload.code === 'RESET_EPOCH_MISMATCH') {
+                await reconcileBusinessDataResetEpoch(payload.resetEpoch);
+                notifyBusinessDataResetEpochChange();
+            }
             throw error;
         }
         return payload;
@@ -220,12 +254,92 @@ const markUnsynced = (error) => {
 };
 
 let isHydrating = false;
+const VERSION_KEY = 'erp_state_versions';
+const CONFLICT_KEY = 'erp_state_conflict_archive';
 
-const hydrate = (records) => {
+const readJsonKey = (key, fallback) => {
+    try {
+        const raw = localStorage.getItem(key);
+        return raw ? JSON.parse(raw) : fallback;
+    } catch {
+        return fallback;
+    }
+};
+const writeJsonKey = (key, value) => {
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* bookkeeping is best-effort */ }
+};
+const getStateVersions = () => readJsonKey(VERSION_KEY, {});
+const setStateVersions = (versions) => writeJsonKey(VERSION_KEY, versions || {});
+const snapshotObject = () => readJsonKey('__erp_state_last_snapshot__', {});
+const setSnapshotObject = (records) => writeJsonKey('__erp_state_last_snapshot__', records || {});
+
+/** Only send versions we actually know; older callers without a version are
+ *  accepted during rollout, but this client always sends one after hydration. */
+const versionsFor = (keys) => {
+    const known = getStateVersions();
+    const versions = {};
+    for (const key of keys) {
+        const version = known[key];
+        if (version !== undefined && Number.isFinite(Number(version))) versions[key] = Number(version);
+    }
+    return versions;
+};
+const changedRecords = (records) => {
+    const baseline = snapshotObject();
+    return Object.fromEntries(Object.entries(records || {}).filter(
+        ([key, value]) => JSON.stringify(baseline[key]) !== JSON.stringify(value)
+    ));
+};
+
+const archiveConflict = (key, localValue, current) => {
+    const archive = readJsonKey(CONFLICT_KEY, {});
+    archive[key] = {
+        local: localValue ?? null,
+        server: current?.data ?? null,
+        version: Number(current?.version ?? 0),
+        at: new Date().toISOString()
+    };
+    writeJsonKey(CONFLICT_KEY, archive);
+};
+const emitStateConflict = (key, current) => {
+    if (typeof window === 'undefined') return;
+    window.dispatchEvent(new CustomEvent('erp-state-conflict', {
+        detail: { key, conflicts: [{ key, ...current }] }
+    }));
+};
+/** Adopt the server copy on a version conflict, preserve the rejected local
+ *  value in a reviewable archive, and surface the conflict to the user. */
+const applyStateConflict = (key, current) => {
+    if (!key || !current || current.data === undefined || current.data === null) return null;
+    const localValue = readJsonKey(key, null);
+    archiveConflict(key, localValue, current);
+    const priorHydrating = isHydrating;
+    isHydrating = true;
+    try { localStorage.setItem(key, JSON.stringify(current.data)); }
+    finally { isHydrating = priorHydrating; }
+    if (Number.isFinite(Number(current.version))) {
+        setStateVersions({ ...getStateVersions(), [key]: Number(current.version) });
+    }
+    pendingKeys.delete(key);
+    emitStateConflict(key, current);
+    return key;
+};
+
+const hydrate = (records, versions = {}) => {
     isHydrating = true;
     try {
+        const local = localRecords();
+        const baseline = snapshotObject();
+        const conflicts = [];
         Object.entries(records || {}).forEach(([key, value]) => {
             if (!isSyncableKey(key)) return;
+            const locallyChanged = Object.hasOwn(local, key)
+                && JSON.stringify(local[key]) !== JSON.stringify(baseline[key]);
+            const differs = JSON.stringify(local[key]) !== JSON.stringify(value);
+            if (locallyChanged && differs) {
+                archiveConflict(key, local[key], { data: value, version: versions[key] });
+                conflicts.push({ key, data: value, version: versions[key] });
+            }
             // Fail-safe: an empty server copy ([] / {}) must never wipe local
             // work — e.g. a fresh browser that seeded empty defaults, or a
             // device that never held this module's data. The local copy is
@@ -240,6 +354,15 @@ const hydrate = (records) => {
             }
             localStorage.setItem(key, JSON.stringify(value));
         });
+        const mergedVersions = { ...getStateVersions(), ...(versions || {}) };
+        setStateVersions(mergedVersions);
+        if (conflicts.length && typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('erp-state-conflict', {
+                detail: {
+                    conflicts: conflicts.map(({ key, data, version }) => ({ key, data, version }))
+                }
+            }));
+        }
         window.dispatchEvent(new CustomEvent('erp-state-hydrated'));
     } finally {
         isHydrating = false;
@@ -293,20 +416,50 @@ const clearStateReasons = (reasons) => {
     localStorage.setItem(REASON_KEY, JSON.stringify(all));
 };
 
+/** Version-checked bulk write. On 409 the server copy is adopted and the local
+ *  value is archived; the conflicting key is returned so the caller leaves any
+ *  other keys pending for the next pass. */
+const putStateRecords = async (records, reasons) => {
+    const keys = Object.keys(records || {});
+    if (!keys.length) return null;
+    try {
+        const result = await request('/state', {
+            method: 'PUT',
+            body: JSON.stringify({ records, versions: versionsFor(keys), reasons })
+        });
+        if (result?.versions) setStateVersions({ ...getStateVersions(), ...result.versions });
+        return null;
+    } catch (error) {
+        if (error.status === 409 && error.current?.key) {
+            return applyStateConflict(error.current.key, error.current);
+        }
+        throw error;
+    }
+};
+const rememberSnapshot = () => {
+    const records = localRecords();
+    lastSnapshot = JSON.stringify(records);
+    setSnapshotObject(records);
+    return records;
+};
+
 export const syncERPState = async({ force = false } = {}) => {
     if (inFlight || (permissionBlocked && !force)) return false;
     inFlight = true;
     try {
         const remote = await request('/state');
         const remoteRecords = remote.records || {};
+        const remoteVersions = remote.versions || {};
         const local = localRecords();
         const reasons = stateMutationReasons(lastSnapshot, local);
+        let conflictedKey = null;
 
         if (Object.keys(remoteRecords).length) {
-            hydrate(remoteRecords);
+            hydrate(remoteRecords, remoteVersions);
             // Push keys the server has never seen, plus keys where the server
             // only holds an empty placeholder ([] / {}) but the browser has
             // real records — so local work always converges back to PostgreSQL.
+            // Known keys carry their server version for optimistic concurrency.
             const missingInRemote = {};
             for (const [k, v] of Object.entries(local)) {
                 if (!isSyncableKey(k)) continue;
@@ -317,17 +470,16 @@ export const syncERPState = async({ force = false } = {}) => {
                     missingInRemote[k] = v;
                 }
             }
-            if (Object.keys(missingInRemote).length > 0) {
-                await request('/state', { method: 'PUT', body: JSON.stringify({ records: missingInRemote, reasons }) });
-            }
-            markSynced(Object.keys(missingInRemote));
+            conflictedKey = await putStateRecords(missingInRemote, reasons);
+            markSynced(Object.keys(missingInRemote).filter((key) => key !== conflictedKey));
         } else if (Object.keys(local).length) {
-            await request('/state', { method: 'PUT', body: JSON.stringify({ records: local, reasons }) });
-            markSynced(Object.keys(local));
+            conflictedKey = await putStateRecords(local, reasons);
+            markSynced(Object.keys(local).filter((key) => key !== conflictedKey));
         } else {
+            setStateVersions(remoteVersions);
             markSynced([]);
         }
-        lastSnapshot = JSON.stringify(localRecords());
+        rememberSnapshot();
         clearStateReasons(reasons);
         return true;
     } catch (error) {
@@ -344,17 +496,17 @@ export const syncERPState = async({ force = false } = {}) => {
 
 export const flushERPState = async() => {
     if (permissionBlocked) return false;
-    const records = localRecords();
-    const snapshot = JSON.stringify(records);
-    if (snapshot === lastSnapshot || inFlight) return false;
+    const local = localRecords();
+    const records = changedRecords(local);
     const sentKeys = Object.keys(records);
+    if (!sentKeys.length || inFlight) return false;
     const reasons = stateMutationReasons(lastSnapshot, records);
     try {
         inFlight = true;
-        await request('/state', { method: 'PUT', body: JSON.stringify({ records, reasons }) });
-        lastSnapshot = snapshot;
+        const conflictedKey = await putStateRecords(records, reasons);
+        rememberSnapshot();
         clearStateReasons(reasons);
-        markSynced(sentKeys);
+        markSynced(sentKeys.filter((key) => key !== conflictedKey));
         return true;
     } catch (error) {
         markUnsynced(error);
@@ -375,31 +527,30 @@ export const saveERPRecord = async(key, value, options = {}) => {
     pendingKeys.add(key);
     emitStatus();
     try {
-        await request(`/state/${encodeURIComponent(key)}`, {
+        const result = await request(`/state/${encodeURIComponent(key)}`, {
             method: 'PUT',
-            body: JSON.stringify({ data: value, reasons: stateMutationReasons(lastSnapshot, { [key]: value }) })
+            body: JSON.stringify({
+                data: value,
+                version: versionsFor([key])[key],
+                reasons: stateMutationReasons(lastSnapshot, { [key]: value })
+            })
         });
+        if (Number.isFinite(Number(result?.version))) {
+            setStateVersions({ ...getStateVersions(), [key]: Number(result.version) });
+        }
         pendingKeys.delete(key);
         clearStateReasons({ [key]: true });
         setStatus({ connected: true, lastSyncAt: new Date().toISOString(), lastError: null });
-        return withError ? { ok: true, error: null } : true;
+        return withError ? { ok: true, conflicted: false, error: null } : true;
     } catch (error) {
+        if (error.status === 409 && error.current?.key) {
+            const conflictedKey = applyStateConflict(key, error.current);
+            setStatus({ connected: true, lastError: null });
+            return withError ? { ok: true, conflicted: true, key: conflictedKey } : true;
+        }
         markUnsynced(error);
-        warnThrottled(`Direct save for '${key}' failed, will retry via mirror: ${error.message}`);
+        warnThrottled(`Direct save for '${key}' failed: ${error.message}`);
         return withError ? { ok: false, error: error.message || 'Database save failed.' } : false;
-    }
-};
-
-export const deleteCustomerDirectoryRecord = async(customerId) => {
-    const id = String(customerId || '').trim();
-    if (!id) return { ok: false, error: 'A valid customer ID is required.', status: 400 };
-    try {
-        const result = await request(`/state/customerDirectory/${encodeURIComponent(id)}`, { method: 'DELETE' });
-        pendingKeys.delete('customerDirectory');
-        emitStatus();
-        return { ok: true, data: result };
-    } catch (error) {
-        return { ok: false, error: error.message || 'Customer deletion failed.', status: error.status };
     }
 };
 
@@ -543,17 +694,17 @@ export const startERPStateMirror = () => {
     let debounceTimer = null;
     const runSync = async() => {
         if (permissionBlocked) return;
-        const records = localRecords();
-        const snapshot = JSON.stringify(records);
-        if (snapshot === lastSnapshot || inFlight) return;
+        const local = localRecords();
+        const records = changedRecords(local);
         const sentKeys = Object.keys(records);
+        if (!sentKeys.length || inFlight) return;
         const reasons = stateMutationReasons(lastSnapshot, records);
         try {
             inFlight = true;
-            await request('/state', { method: 'PUT', body: JSON.stringify({ records, reasons }) });
-            lastSnapshot = snapshot;
+            const conflictedKey = await putStateRecords(records, reasons);
+            rememberSnapshot();
             clearStateReasons(reasons);
-            markSynced(sentKeys);
+            markSynced(sentKeys.filter((key) => key !== conflictedKey));
         } catch (error) {
             markUnsynced(error);
             if (error.name !== 'AbortError') warnThrottled(`ERP PostgreSQL write unavailable; ${pendingKeys.size} change(s) remain queued. ${error.message}`);
@@ -578,19 +729,16 @@ export const startERPStateMirror = () => {
     };
 
     const onUnloadOrHide = () => {
-        const records = localRecords();
-        const snapshot = JSON.stringify(records);
-        if (snapshot === lastSnapshot) return;
+        const records = changedRecords(localRecords());
+        const keys = Object.keys(records);
+        if (!keys.length) return;
         try {
             const reasons = stateMutationReasons(lastSnapshot, records);
-            const body = JSON.stringify({ records, reasons });
-            if (navigator?.sendBeacon) {
-                fetch(`${API_BASE}/state`, { method: 'PUT', headers: { 'Content-Type': 'application/json', ...authHeaders() }, body, keepalive: true }).catch(() => {});
-            } else {
-                fetch(`${API_BASE}/state`, { method: 'PUT', headers: { 'Content-Type': 'application/json', ...authHeaders() }, body, keepalive: true }).catch(() => {});
-            }
-            lastSnapshot = snapshot;
-            markSynced(Object.keys(records));
+            // Keepalive cannot read a 409 response, so the baseline is NOT
+            // advanced here. The next load re-reads the server version and
+            // surfaces any conflict instead of optimistically claiming success.
+            const body = JSON.stringify({ records, versions: versionsFor(keys), reasons });
+            fetch(`${API_BASE}/state`, { method: 'PUT', headers: { 'Content-Type': 'application/json', ...authHeaders() }, body, keepalive: true }).catch(() => {});
         } catch {
             /* ignore unload failure */
         }
@@ -613,5 +761,5 @@ export const startERPStateMirror = () => {
 export const getERPStateApiBase = () => API_BASE;
 export const resetERPStateSyncBaseline = () => {
     permissionBlocked = false;
-    lastSnapshot = JSON.stringify(localRecords());
+    rememberSnapshot();
 };

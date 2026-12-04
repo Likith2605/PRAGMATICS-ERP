@@ -14,8 +14,7 @@ import RecordSearchBar from '../components/RecordSearchBar.jsx';
 import { filterMaterialRecords } from '../utils/historySearch.js';
 import VendorMasterAutocomplete from '../components/VendorMasterAutocomplete.jsx';
 import { listMasters } from '../services/masterApi.js';
-import { listSupplierInvoicesApi, createSupplierInvoiceApi, updateSupplierInvoiceApi, getSupplierInvoiceMigrationPreviewApi, importSupplierInvoicesApi, listPurchaseOrders, getPurchaseOrder } from '../services/procurementIntakeApi.js';
-import { isAdmin } from '../utils/auth.js';
+import { listSupplierInvoicesApi, createSupplierInvoiceApi, updateSupplierInvoiceApi, listPurchaseOrders, getPurchaseOrder } from '../services/procurementIntakeApi.js';
 import { listMaterialReceiptsApi } from '../services/materialReceiptApi.js';
 import {
   getReceipts,
@@ -49,9 +48,7 @@ const SupplierInvoicePage = () => {
   const [editingInvoice, setEditingInvoice] = useState(null);
   const [savingInvoice, setSavingInvoice] = useState(false);
   const [pendingInvoiceCreateToken, setPendingInvoiceCreateToken] = useState('');
-  const [migrationPreview, setMigrationPreview] = useState(null);
-  const [migrationSelection, setMigrationSelection] = useState([]);
-  const [migrationMessage, setMigrationMessage] = useState('');
+  const [sourceReceiptError, setSourceReceiptError] = useState('');
   const [poList, setPoList] = useState([]);
   const [selectedInvoice, setSelectedInvoice] = useState(null);
   const [reportTab, setReportTab] = useState('invoices'); // 'invoices' | 'purchase' | 'payables' | 'advances'
@@ -119,32 +116,13 @@ const SupplierInvoicePage = () => {
   const [vendorInvoices, setVendorInvoices] = useState([]);
   const [sourceReceipt, setSourceReceipt] = useState('');
 
-  const openMigrationPreview = async () => {
-    try {
-      const preview = await getSupplierInvoiceMigrationPreviewApi();
-      setMigrationPreview(preview);
-      setMigrationSelection([]);
-      setMigrationMessage('');
-    } catch (error) { setMigrationMessage(`Migration preview failed: ${error.message}`); }
-  };
-  const importSelectedLegacyInvoices = async () => {
-    if (!migrationSelection.length) return;
-    try {
-      const result = await importSupplierInvoicesApi(migrationSelection);
-      setHistory(result.records);
-      setMigrationMessage(`Imported ${result.imported.length}; unchanged conflicts ${result.conflicts.length}; skipped ${result.skipped.length}.`);
-      setMigrationPreview(null);
-      setHistoryReady(true);
-    } catch (error) { setMigrationMessage(`Import failed: ${error.message}`); }
-  };
-
   const refreshVendorInvoices = async () => {
     try {
       const records = await listMaterialReceiptsApi();
       setVendorInvoices(records.filter((r) => String(r.invoiceNumber || '').trim()));
     } catch (error) {
       setVendorInvoices([]);
-      setMigrationMessage(`Material Receipts could not be loaded from PostgreSQL: ${error.message}`);
+      setSourceReceiptError(`Material Receipts could not be loaded from PostgreSQL: ${error.message}`);
     }
   };
 
@@ -543,31 +521,8 @@ const SupplierInvoicePage = () => {
             <>
             <div className="block-header">
               <h2>Supplier Invoice Records</h2>
-              {isAdmin() && <button type="button" className="button-secondary" onClick={openMigrationPreview}>Review legacy records</button>}
             </div>
-            {migrationMessage && <div role="status" className="form-info">{migrationMessage}</div>}
-            {migrationPreview && (
-              <section className="content-block" aria-label="Supplier Invoice migration review">
-                <h3>Legacy Supplier Invoice migration preview</h3>
-                <p>Eligible: {migrationPreview.counts?.eligible || 0} · Existing: {migrationPreview.counts?.existing || 0} · Conflicts: {migrationPreview.counts?.conflicts || 0} · Invalid: {migrationPreview.counts?.invalid || 0}</p>
-                <p>Only selected eligible records will be imported. Existing, conflicting and invalid records remain unchanged.</p>
-                <div style={{ maxHeight: 260, overflow: 'auto' }}>
-                  {(migrationPreview.eligible || []).map((record) => (
-                    <label key={record.reference} style={{ display: 'block', padding: '5px 0' }}>
-                      <input type="checkbox" checked={migrationSelection.includes(record.reference)} onChange={(event) => setMigrationSelection((current) => event.target.checked ? [...current, record.reference] : current.filter((id) => id !== record.reference))} />{' '}
-                      {record.reference} · {record.vendor} · {record.total}
-                    </label>
-                  ))}
-                  {(migrationPreview.existing || []).map((record) => <div key={`existing-${record.reference}`} role="status">Already present, unchanged: {record.reference}</div>)}
-                  {(migrationPreview.conflicts || []).map((entry) => <div key={`conflict-${entry.record.reference}`} role="status">Conflict, unchanged: {entry.record.reference}</div>)}
-                  {(migrationPreview.invalid || []).map((entry, index) => <div key={`invalid-${index}`} role="status">Invalid, unchanged: {entry.record?.reference || 'unidentified'} — {entry.reason}</div>)}
-                </div>
-                <div className="form-actions">
-                  <button type="button" className="button-secondary" onClick={() => setMigrationPreview(null)}>Close review</button>
-                  <button type="button" className="button-primary" disabled={!migrationSelection.length} onClick={importSelectedLegacyInvoices}>Import selected records</button>
-                </div>
-              </section>
-            )}
+            {sourceReceiptError && <div role="status" className="form-info">{sourceReceiptError}</div>}
             <RecordSearchBar value={invoiceSearch} onChange={setInvoiceSearch} placeholder="Search bill, PO, supplier, invoice date, due date, value, status..." label="Search supplier bills" />
             <div className="history-table-wrapper">
               <table className="history-table">

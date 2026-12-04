@@ -11,11 +11,9 @@ import {
   createAdvance,
   createAdvanceAdjustment,
   deleteAdvance,
-  importLegacyAdvances,
   listAdvanceAdjustments,
   listAdvanceAudit,
   listAdvances,
-  previewLegacyAdvances,
   reverseAdvanceAdjustment,
   updateAdvance
 } from '../services/advanceApi.js';
@@ -69,8 +67,6 @@ const AdvanceRegister = ({
   const [groupByParty, setGroupByParty] = useState(false);
   const [adjusting, setAdjusting] = useState(null);
   const [adjustmentForm, setAdjustmentForm] = useState({ invoiceNumber: '', amount: '' });
-  const [migrationPreview, setMigrationPreview] = useState(null);
-  const [migrationSelection, setMigrationSelection] = useState(new Set());
   const [historyRecord, setHistoryRecord] = useState(null);
   const [adjustmentHistory, setAdjustmentHistory] = useState([]);
   const [auditHistory, setAuditHistory] = useState([]);
@@ -215,27 +211,6 @@ const AdvanceRegister = ({
     } finally { setBusy(false); }
   };
 
-  const handleLegacyPreview = async () => {
-    setBusy(true);
-    try {
-      setMigrationPreview(await previewLegacyAdvances(kind));
-      setMigrationSelection(new Set());
-      setError('');
-    } catch (previewError) { setError(`Legacy preview failed: ${previewError.message}`); }
-    finally { setBusy(false); }
-  };
-  const handleLegacyImport = async () => {
-    setBusy(true);
-    try {
-      const result = await importLegacyAdvances(kind, [...migrationSelection]);
-      setMigrationPreview(null);
-      setMigrationSelection(new Set());
-      await reload();
-      await onRefresh();
-      setError(`${result.imported.length} imported; ${result.conflicts.length} conflict(s) left unchanged.`);
-    } catch (importError) { setError(`Selected import failed: ${importError.message}`); }
-    finally { setBusy(false); }
-  };
   const openHistory = async (record) => {
     setBusy(true);
     try {
@@ -392,28 +367,6 @@ const AdvanceRegister = ({
       </form>
 
       {error && <div role="alert" className="form-error">{error}</div>}
-      {isAdmin() && <button type="button" className="button-secondary button-small" disabled={busy} onClick={handleLegacyPreview}>Preview Preserved Legacy Advances</button>}
-      {migrationPreview && (
-        <div className="content-block">
-          <h4>Legacy import preview (no records are imported automatically)</h4>
-          <p>Eligible: {migrationPreview.counts.eligible}; Existing: {migrationPreview.counts.existing}; Conflicts: {migrationPreview.counts.conflicts}</p>
-          {migrationPreview.eligible.map((entry) => (
-            <label key={entry.number} style={{ display: 'block' }}>
-              <input type="checkbox" checked={migrationSelection.has(entry.number)} onChange={(event) => {
-                setMigrationSelection((current) => {
-                  const next = new Set(current);
-                  if (event.target.checked) next.add(entry.number); else next.delete(entry.number);
-                  return next;
-                });
-              }} />
-              {entry.number} · {entry.payload.party} · {entry.payload.amount} INR
-            </label>
-          ))}
-          {migrationPreview.conflicts.map((item, index) => <div key={`${item.number}-${index}`} className="field-hint">{item.number || '(missing number)'}: {item.reason}</div>)}
-          <button type="button" className="button-primary" disabled={busy || migrationSelection.size === 0} onClick={handleLegacyImport}>Import Selected</button>
-          <button type="button" className="button-secondary" onClick={() => setMigrationPreview(null)}>Close Preview</button>
-        </div>
-      )}
 
       <div className="report-filter-bar">
         <input aria-label="From date" type="date" className="action-select form-input" value={draftFrom} onChange={(event) => { setDraftFrom(event.target.value); setFilterError(''); }} />

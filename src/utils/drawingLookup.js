@@ -1,11 +1,12 @@
 /**
  * Project-tagged drawing lookups.
  *
- * The Enquiry / Project Request screen stores the drawing PDF in IndexedDB
- * under `${projectId}::${drawingNo}` (drawingStorage.js) and keeps only the
- * file name on the enquiry record (items[].drawingFileName). Any screen that
- * lets the user choose a Project ID can therefore auto-fetch the drawing
- * instead of asking for another upload:
+ * The Enquiry / Project Request screen stores the drawing PDF in PostgreSQL
+ * file storage under `drawing::${projectId}::${drawingNo}` (drawingStorage.js)
+ * and keeps only the file name on the enquiry record
+ * (items[].drawingFileName). Any screen that lets the user choose a Project ID
+ * can therefore auto-fetch the verified server drawing instead of asking for
+ * another upload:
  *
  *   getDrawingInfo(projectId, drawingNo) -> { found, drawingNo, fileName, dataUrl }
  *   openDrawing(projectId, drawingNo)    -> opens the PDF (alert when missing)
@@ -17,21 +18,19 @@
  * the enquiry lines (or the header field they already auto-filled).
  */
 import { getDrawing } from './drawingStorage.js';
+import { getAuthorityProjectRequests } from './projectTracker.js';
 import { viewDrawingFile } from './fileViewer.js';
 import { saveWorkflowDocument } from './workflowFiles.js';
 
-/** File name recorded on the enquiry item (localStorage fallback for the name). */
+/** File name recorded on the PostgreSQL enquiry item. */
 const enquiryFileName = (projectId, drawingNo) => {
-  try {
-    const projects = JSON.parse(localStorage.getItem('projectRequests') || '[]');
-    const project = projects.find((p) => String(p.projectId) === String(projectId));
-    const item = (project?.items || []).find(
-      (i) => String(i.drawingNo || '').trim() === String(drawingNo || '').trim()
-    );
-    return item?.drawingFileName || '';
-  } catch {
-    return '';
-  }
+  const project = getAuthorityProjectRequests().find(
+    (p) => String(p.projectId) === String(projectId)
+  );
+  const item = (project?.items || []).find(
+    (i) => String(i.drawingNo || '').trim() === String(drawingNo || '').trim()
+  );
+  return item?.drawingFileName || '';
 };
 
 export const getDrawingInfo = async (projectId, drawingNo) => {

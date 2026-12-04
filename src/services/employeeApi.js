@@ -53,10 +53,3 @@ export const restoreEmployee = (id, version, reason, idempotencyToken = token('e
   method: 'POST',
   body: JSON.stringify({ version, reason, idempotencyToken })
 });
-
-export const getLegacyEmployeesPreview = async () => (await request('/legacy/preview')).entries || [];
-
-export const importLegacyEmployees = (selected, idempotencyToken = token('employee-import')) => request('/legacy/import', {
-  method: 'POST',
-  body: JSON.stringify({ selected, idempotencyToken })
-});

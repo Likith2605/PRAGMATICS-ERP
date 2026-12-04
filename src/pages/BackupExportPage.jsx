@@ -1,13 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { Boxes, ClipboardList, Factory, FileText, Settings2, Trash2 } from 'lucide-react';
+import { Boxes, ClipboardList, Factory, FileText, Settings2 } from 'lucide-react';
 import { NEUTRAL_LOGO_DATA_URI as defaultLogoUrl } from '../utils/companyBranding.js';
 import { useCompanyBranding } from '../utils/companyBranding.js';
-import { downloadBackupWorkbook, buildFullBackupWorkbookSheets } from '../utils/backupWorkbook.js';
-import {
-  triggerFullManualBackupAndDownload,
-  restoreSystemFromJSON,
-  collectAllERPData
-} from '../utils/backupManager.js';
+import { downloadBackupWorkbook } from '../utils/backupWorkbook.js';
 import { listJobCards } from '../services/productionApi.js';
 import { listInventoryItems } from '../services/inventoryApi.js';
 import { listQuotations } from '../services/quotationApi.js';
@@ -19,6 +14,7 @@ import { listDeliveryChallans } from '../services/deliveryChallanApi.js';
 import { listPurchaseOrders, listSupplierInvoicesFromPostgres } from '../services/procurementIntakeApi.js';
 import {
   createDatabaseBackup,
+  deleteDatabaseBackup,
   downloadDatabaseBackup,
   getDatabaseBackupStatus,
   listDatabaseBackups,
@@ -54,6 +50,7 @@ const BackupExportPage = () => {
   const [databaseBackups, setDatabaseBackups] = useState([]);
   const [backupBusy, setBackupBusy] = useState('');
   const [backupError, setBackupError] = useState('');
+  const [backupNotice, setBackupNotice] = useState('');
   const [exportDataError, setExportDataError] = useState('');
 
   const refreshData = async () => {
@@ -125,24 +122,14 @@ const BackupExportPage = () => {
     refreshPostgresBackups();
   }, []);
 
-  const handleManualBackup = () => {
-    const { dataset } = collectAllERPData();
-    const log = triggerFullManualBackupAndDownload();
-    const sheets = buildFullBackupWorkbookSheets(dataset);
-    if (sheets.length) downloadBackupWorkbook(`VYAVASTA-full-backup-data-${new Date().toISOString().slice(0, 10)}.xlsx`, 'VYAVASTA ERP Full Backup Data', sheets);
-    setRestoreStatus({
-      success: true,
-      message: `Legacy browser-only archive downloaded at ${log.time} on ${log.date} (${log.totalRecords} browser records). It is not a PostgreSQL backup.`
-    });
-    refreshData();
-  };
-
   const handleCreatePostgresBackup = async () => {
     setBackupBusy('create');
     setBackupError('');
+    setBackupNotice('');
     try {
-      await createDatabaseBackup();
+      const backup = await createDatabaseBackup();
       await refreshPostgresBackups();
+      setBackupNotice(`PostgreSQL backup ${backup.filename} was created and verified (SHA-256 ${backup.sha256.slice(0, 12)}…).`);
     } catch (err) {
       setBackupError(err.message || 'PostgreSQL backup could not be created.');
     } finally { setBackupBusy(''); }
@@ -151,9 +138,11 @@ const BackupExportPage = () => {
   const handleVerifyPostgresBackup = async (id) => {
     setBackupBusy(id);
     setBackupError('');
+    setBackupNotice('');
     try {
       await verifyDatabaseBackup(id);
       await refreshPostgresBackups();
+      setBackupNotice(`Backup ${id} passed checksum, archive and database identity verification.`);
     } catch (err) {
       setBackupError(err.message || 'PostgreSQL backup integrity check failed.');
     } finally { setBackupBusy(''); }
@@ -162,9 +151,13 @@ const BackupExportPage = () => {
   const handleDownloadPostgresBackup = async (id) => {
     setBackupBusy(id);
     setBackupError('');
-    try { await downloadDatabaseBackup(id); }
-    catch (err) { setBackupError(err.message || 'PostgreSQL backup could not be downloaded.'); }
-    finally { setBackupBusy(''); }
+    setBackupNotice('');
+    try {
+      await downloadDatabaseBackup(id);
+      setBackupNotice(`Verified backup ${id} was downloaded.`);
+    } catch (err) {
+      setBackupError(err.message || 'PostgreSQL backup could not be downloaded.');
+    } finally { setBackupBusy(''); }
   };
 
   const handleRestorePostgresBackup = async (backup) => {
@@ -174,7 +167,7 @@ const BackupExportPage = () => {
       `This replaces database contents. Current database identity fingerprint: ${databaseBackupStatus.identityFingerprint}\nType "${confirmationPhrase}" to continue.`
     );
     if (confirmation !== confirmationPhrase) return;
-    const reason = window.prompt('Enter the recovery reason (required):');
+    const reason = window.prompt('Enter the restore reason (required):');
     if (!reason?.trim()) return;
     setBackupBusy(backup.id);
     setBackupError('');
@@ -191,6 +184,21 @@ const BackupExportPage = () => {
       await refreshPostgresBackups();
     } catch (err) {
       setBackupError(err.message || 'PostgreSQL restore did not complete.');
+    } finally { setBackupBusy(''); }
+  };
+
+  const handleDeletePostgresBackup = async (backup) => {
+    if (!window.confirm(`Delete PostgreSQL backup ${backup.filename}? This cannot be undone.`)) return;
+    const reason = window.prompt('Enter the deletion reason (required):');
+    if (!reason?.trim()) return;
+    setBackupBusy(backup.id);
+    setBackupError('');
+    try {
+      await deleteDatabaseBackup(backup.id, reason.trim());
+      await refreshPostgresBackups();
+      setBackupNotice(`Backup ${backup.filename} was deleted as requested.`);
+    } catch (err) {
+      setBackupError(err.message || 'PostgreSQL backup could not be deleted.');
     } finally { setBackupBusy(''); }
   };
 
@@ -408,102 +416,6 @@ const BackupExportPage = () => {
     ]
   });
 
-  // Restore JSON file
-  const handleRestoreFile = (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      try {
-        const json = JSON.parse(event.target.result);
-        if (window.confirm('Restore system data from this backup file? Existing records will be updated with backup contents.')) {
-          const log = restoreSystemFromJSON(json);
-          setRestoreStatus({
-            success: true,
-            message: `Restored ${log.totalRecords} records from a legacy browser archive at ${log.time} on ${log.date}. PostgreSQL was not changed.`
-          });
-          refreshData();
-          setTimeout(() => window.location.reload(), 1500);
-        }
-      } catch (err) {
-        setRestoreStatus({ success: false, message: 'Failed to parse backup file: ' + err.message });
-      }
-    };
-    reader.readAsText(file);
-  };
-
-  // Clear all test data
-  const handleClearAllData = () => {
-    if (
-      window.confirm(
-        'Are you sure you want to delete all test records? This clears Quotations, Sales Orders, Customer POs, Project Requests, Job Cards, Material Requests, Store Issues/Returns, Purchase Requests, Vendor Enquiries & Quotations, HT Outsource requests, Inventory, Invoices, Challans, audit log and notifications — and resets document numbering back to 000001.'
-      )
-    ) {
-      const keysToClear = [
-        // Sales
-        'projectRequests',
-        'quotationHistory',
-        'currentQuotation',
-        'customerPOHistory',
-        'salesOrderHistory',
-        // Production
-        // Store / Warehouse
-        'materialRequests',
-        'storeIssueHistory',
-        'materialReturnHistory',
-        'storePurchaseRequests',
-        'employeeIssueLog',
-        // Inventory
-        'inventoryItems',
-        'stockTransactions',
-        'inventoryBatches',
-        'storeGRNs',
-        'stockTransfers',
-        'stockVerifications',
-        'purchaseReturnHistory',
-        'salesReturnHistory',
-        // Purchase
-        'supplierPOHistory',
-        'supplierInvoiceHistory',
-        'vendorEnquiries',
-        'vendorQuotations',
-        'currentVendorEnquiry',
-        'currentVendorQuotation',
-        'htOutsourceRequests',
-        // Dispatch & Billing
-        'deliveryChallanHistory',
-        'customerInvoiceHistory',
-        // Activity trails (they only reference the test records above)
-        'storeAuditLog',
-        'notifications'
-      ];
-      // Document-number counters so MR/SI/VE/VQ/HTR/... restart from 000001.
-      // vendorMasterSequence is deliberately NOT reset (vendor master is real data).
-      const sequencesToReset = [
-        'materialRequestSequence',
-        'storeIssueSequence',
-        'materialReturnSequence',
-        'storePurchaseRequestSequence',
-        'vendorEnquirySequence',
-        'vendorQuotationSequence',
-        'htOutsourceSequence',
-        'grnSequence',
-        'stockTransferSequence',
-        'stockVerificationSequence',
-        'projectRequestSequence',
-        'quotationSequence',
-        'customerPOSequence',
-        'purchaseOrderSequence',
-        'customerInvoiceSequence'
-      ];
-      keysToClear.forEach((k) => localStorage.removeItem(k));
-      sequencesToReset.forEach((k) => localStorage.removeItem(k));
-      setRestoreStatus({ success: true, message: 'All test data has been successfully deleted! System is clean and ready.' });
-      setTimeout(() => window.location.reload(), 1200);
-    }
-  };
-
   return (
     <div className="page-section">
       <div className="page-header">
@@ -512,16 +424,6 @@ const BackupExportPage = () => {
         </div>
         <div className="header-actions no-print">
           <img className="page-header-logo" src={logoUrl} alt={`${brandName} logo`} />
-          <button
-            className="button-secondary"
-            style={{ color: '#dc2626', borderColor: '#fecaca' }}
-            onClick={handleClearAllData}
-          >
-            <Trash2 size={15} aria-hidden="true" /> Delete All Test Data
-          </button>
-          <button className="button-secondary" onClick={handleManualBackup}>
-            Download legacy browser archive
-          </button>
         </div>
       </div>
 
@@ -545,35 +447,59 @@ const BackupExportPage = () => {
         <div className="block-header">
           <h2>PostgreSQL Backup History</h2>
           <p style={{ fontSize: '13px', color: '#64748b' }}>
-            Server-generated full database backups with SHA-256 integrity verification. Browser archives below are legacy exports and are not database recovery files.
+            Server-generated full database backups with SHA-256 integrity verification.
           </p>
         </div>
         {backupError && <p role="alert" style={{ color: '#b91c1c' }}>{backupError}</p>}
+        {backupNotice && <p role="status" style={{ color: '#166534' }}>{backupNotice}</p>}
         <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap', marginBottom: 16 }}>
-          <button className="button-primary" disabled={!isAdmin() || backupBusy === 'create'} onClick={handleCreatePostgresBackup}>
+          <button className="button-primary" disabled={!isAdmin() || Boolean(backupBusy) || !databaseBackupStatus?.storage?.healthy} onClick={handleCreatePostgresBackup}>
             {backupBusy === 'create' ? 'Creating PostgreSQL backup...' : 'Create PostgreSQL backup'}
           </button>
           <span style={{ fontSize: 12, color: '#64748b', overflowWrap: 'anywhere' }}>
             Database identity: {databaseBackupStatus?.identityFingerprint || 'Loading...'}
           </span>
           {databaseBackupStatus && !databaseBackupStatus.backupDirectoryConfigured && (
-            <span style={{ fontSize: 12, color: '#b91c1c' }}>Server backup storage is not configured.</span>
+            <span role="alert" style={{ fontSize: 12, color: '#b91c1c' }}>
+              Server backup storage is not configured. {databaseBackupStatus.storage?.message || ''}
+            </span>
+          )}
+          {databaseBackupStatus?.storage && !databaseBackupStatus.storage.healthy && databaseBackupStatus.backupDirectoryConfigured && (
+            <span role="alert" style={{ fontSize: 12, color: '#b91c1c' }}>
+              Backup storage is unhealthy: {databaseBackupStatus.storage.message}
+            </span>
+          )}
+          {databaseBackupStatus?.storage?.healthy && (
+            <span style={{ fontSize: 12, color: '#64748b' }}>
+              Storage free: {Number(databaseBackupStatus.storage.freeBytes || 0).toLocaleString()} bytes
+            </span>
           )}
           {databaseBackupStatus && !databaseBackupStatus.restoreEnabled && (
             <span style={{ fontSize: 12, color: '#92400e' }}>Controlled restore is disabled in this environment.</span>
           )}
         </div>
-        {databaseBackups.length === 0 ? <p>No PostgreSQL backups have been recorded.</p> : (
+        {databaseBackups.length === 0 ? <p>No PostgreSQL backups have been recorded yet.</p> : (
           <div style={{ overflowX: 'auto' }}>
             <table>
-              <thead><tr><th>Created</th><th>Created by</th><th>Size</th><th>Integrity</th><th>Actions</th></tr></thead>
+              <thead><tr>
+                <th>Filename</th><th>Created</th><th>Created by</th><th>Size</th>
+                <th>SHA-256</th><th>Database identity</th><th>Status</th><th>Verification</th><th>Actions</th>
+              </tr></thead>
               <tbody>
                 {databaseBackups.map((backup) => (
                   <tr key={backup.id}>
+                    <td>{backup.filename || `${backup.id}.dump`}</td>
                     <td>{new Date(backup.createdAt).toLocaleString()}</td>
                     <td>{backup.createdBy}</td>
                     <td>{Number(backup.byteSize).toLocaleString()} bytes</td>
-                    <td>{backup.integrityStatus}{backup.verifiedAt ? ` — ${new Date(backup.verifiedAt).toLocaleString()}` : ''}</td>
+                    <td><code title={backup.sha256}>{String(backup.sha256 || '').slice(0, 12)}…</code></td>
+                    <td><code title={backup.identityFingerprint}>{String(backup.identityFingerprint || '').slice(0, 12)}…</code></td>
+                    <td>{backup.status || 'COMPLETED'}{backup.preRestore ? ' (pre-restore safety)' : ''}</td>
+                    <td>
+                      {backup.verificationStatus || backup.integrityStatus}
+                      {backup.verifiedAt ? ` — ${new Date(backup.verifiedAt).toLocaleString()}` : ''}
+                      {backup.verifiedBy ? ` by ${backup.verifiedBy}` : ''}
+                    </td>
                     <td>
                       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                         {isAdmin() && <>
@@ -582,6 +508,7 @@ const BackupExportPage = () => {
                           {databaseBackupStatus?.restoreEnabled && (
                             <button className="button-secondary" disabled={Boolean(backupBusy)} onClick={() => handleRestorePostgresBackup(backup)}>Restore</button>
                           )}
+                          <button className="button-secondary" disabled={Boolean(backupBusy) || backup.preRestore} onClick={() => handleDeletePostgresBackup(backup)}>Delete</button>
                         </>}
                       </div>
                     </td>
@@ -713,68 +640,6 @@ const BackupExportPage = () => {
             </p>
             <button className="button-secondary" style={{ width: '100%' }} onClick={handleExportJobCards}>
               📥 Export Job Cards (.xlsx)
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* System Backup, Restore & Data Reset Section */}
-      <div className="content-block">
-        <div className="block-header">
-          <h2>Legacy Browser Archive and Data Export</h2>
-        </div>
-
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '20px', marginTop: '14px' }}>
-          {/* Backup Box */}
-          <div style={{ border: '1px solid #cbd5e1', borderRadius: '10px', padding: '20px', background: '#ffffff' }}>
-            <h3 style={{ fontSize: '16px', marginBottom: '8px', color: '#0f172a' }}>Download Browser Archive</h3>
-            <p style={{ fontSize: '13px', color: '#64748b', lineHeight: '1.5', marginBottom: '16px' }}>
-              Downloads the browser's legacy JSON data archive and workbook. It does not contain PostgreSQL records or server-side uploaded files.
-            </p>
-            <button className="button-primary" style={{ width: '100%' }} onClick={handleManualBackup}>
-              Download Legacy Browser Archive (.json + .xlsx)
-            </button>
-          </div>
-
-          {/* Restore Box */}
-          <div style={{ border: '1px solid #cbd5e1', borderRadius: '10px', padding: '20px', background: '#ffffff' }}>
-            <h3 style={{ fontSize: '16px', marginBottom: '8px', color: '#0f172a' }}>Restore Browser Archive Only</h3>
-            <p style={{ fontSize: '13px', color: '#64748b', lineHeight: '1.5', marginBottom: '16px' }}>
-              Select a legacy `.json` archive to restore browser storage only. This never restores PostgreSQL records.
-            </p>
-            <label
-              className="button-secondary"
-              style={{
-                display: 'block',
-                textAlign: 'center',
-                cursor: 'pointer',
-                padding: '10px',
-                width: '100%',
-                boxSizing: 'border-box'
-              }}
-            >
-              Select Browser Archive (.json)
-              <input
-                type="file"
-                accept=".json"
-                style={{ display: 'none' }}
-                onChange={handleRestoreFile}
-              />
-            </label>
-          </div>
-
-          {/* Wipe / Clean Box */}
-          <div style={{ border: '1px solid #fecaca', borderRadius: '10px', padding: '20px', background: '#fff5f5' }}>
-            <h3 style={{ fontSize: '16px', marginBottom: '8px', color: '#991b1b' }}>Clean All Test Data</h3>
-            <p style={{ fontSize: '13px', color: '#7f1d1d', lineHeight: '1.5', marginBottom: '16px' }}>
-              Deletes all past test quotations, test orders, job cards, invoices, and inventory logs to start completely fresh.
-            </p>
-            <button
-              className="button-secondary"
-              style={{ width: '100%', color: '#b91c1c', borderColor: '#fca5a5', fontWeight: 'bold' }}
-              onClick={handleClearAllData}
-            >
-              <Trash2 size={15} aria-hidden="true" /> Wipe All Test Records
             </button>
           </div>
         </div>

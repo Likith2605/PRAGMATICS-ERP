@@ -5,8 +5,8 @@ import { authHeaders } from '../utils/auth.js';
  *
  * The list/create/update calls below are the only authority for permanent
  * master records. Customer, vendor, machine and company data stay in memory;
- * their legacy browser keys are preserved only for explicit Admin migration.
- * Material and UOM compatibility caches are populated only by confirmed reads.
+ * browser copies are never treated as business authorities.
+ * The UOM compatibility cache is populated only by confirmed reads.
  */
 const base = () => typeof window !== 'undefined' && window.location
   ? (window.location.port === '5173' ? `http://${window.location.hostname || 'localhost'}:3001/api` : '/api')
@@ -28,11 +28,10 @@ const request = async (path, options = {}) => {
   return body;
 };
 
-// These keys are write-only mirrors of confirmed PostgreSQL responses. Legacy
+// These keys are write-only mirrors of confirmed PostgreSQL responses. Other
 // business-module keys are deliberately NOT overwritten by master reads: a
 // master page must never make localStorage authoritative for permanent data.
 const CACHE_KEYS = {
-  materials: 'masterMaterialCache',
   uoms: 'masterUomCache'
 };
 
@@ -126,6 +125,16 @@ export const createMaster = async (kind, data, token = newMasterToken()) => {
   if (body.record) cacheRecord(kind, body.record);
   return body;
 };
+export const createMachineBatch = async (records, token = newMasterToken('machine-import')) => {
+  const body = await request('/machines', { method: 'POST', body: JSON.stringify({ data: records, createToken: token }) });
+  if (Array.isArray(body.records)) body.records.forEach((record) => cacheRecord('machines', record));
+  return body;
+};
+export const createVendorBatch = async (records, token = newMasterToken('vendor-import')) => {
+  const body = await request('/vendors', { method: 'POST', body: JSON.stringify({ data: records, createToken: token }) });
+  if (Array.isArray(body.records)) body.records.forEach((record) => cacheRecord('vendors', record));
+  return body;
+};
 export const updateMaster = async (kind, id, data, version, token = newMasterToken()) => {
   const body = await request(`/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`, {
     method: 'PUT', body: JSON.stringify({ data, version, idempotencyToken: token })
@@ -157,10 +166,6 @@ export const saveCompanySettings = async (data, version, token = newMasterToken(
 };
 export const getMasterHistory = async (kind, id) => (await request(`/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/history`)).entries || [];
 export const getMasterModuleHistory = async (kind) => (await request(`/${encodeURIComponent(kind)}/history`)).entries || [];
-export const getLegacyMasterPreview = async (kind) => (await request(`/${encodeURIComponent(kind)}/legacy/preview`)).entries || [];
-export const importSelectedMasters = async (kind, selected, token = newMasterToken('import')) => request(`/${encodeURIComponent(kind)}/legacy/import`, {
-  method: 'POST', body: JSON.stringify({ selected, idempotencyToken: token })
-});
 export const getMasterReferences = async () => request('/references');
 export const searchMaster = async (kind, query = '', { productFilter = '' } = {}) => {
   const records = await listMasters(kind);

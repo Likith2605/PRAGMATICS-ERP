@@ -47,8 +47,3 @@ export const reverseAdvanceAdjustment = (kind, number, adjustmentId, version, re
   `${pathFor(kind)}/${encodeURIComponent(number)}/adjustments/${encodeURIComponent(adjustmentId)}`,
   { method: 'DELETE', body: JSON.stringify({ version, reason }) }
 );
-export const previewLegacyAdvances = (kind) => request(`${pathFor(kind)}/migration-preview`);
-export const importLegacyAdvances = (kind, numbers) => request(`${pathFor(kind)}/migration-preview/import`, {
-  method: 'POST',
-  body: JSON.stringify({ numbers })
-});

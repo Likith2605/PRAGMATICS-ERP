@@ -12,12 +12,14 @@ const erpStateSync = await read('src/services/erpStateSync.js');
 const erpStateRoutes = await read('server/erpStateRoutes.js');
 
 assert.match(productionPage, /listJobCards/);
-assert.match(productionPage, /listSalesOrders/);
-assert.match(productionPage, /getCustomerPurchaseOrders/);
+assert.match(productionPage, /listProductionSalesOrderReferences/);
+assert.match(productionPage, /listProductionCustomerOrderReferences/);
+assert.doesNotMatch(productionPage, /listSalesOrders|getCustomerPurchaseOrders/);
 assert.match(materialRequestsPage, /getServerMaterialRequests/);
 assert.match(materialRequestsPage, /listJobCards/);
 assert.match(materialRequestsPage, /listBoms/);
-assert.match(materialRequestsPage, /listInventoryItems/);
+assert.match(materialRequestsPage, /listProductionInventoryItems/);
+assert.match(materialRequestsPage, /listProductionSalesOrderReferences/);
 assert.doesNotMatch(materialRequestsPage, /getJobCards\(\)|getBOMs\(\)|getInventoryItems\(\)|getMaterialRequests\(\)/);
 
 assert.doesNotMatch(projectTracker, /getStoredList\('productionJobCards'\)/);

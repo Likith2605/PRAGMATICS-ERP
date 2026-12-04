@@ -10,54 +10,15 @@ import { amountInWords as wordsFor, convertToINR, CURRENCIES, getCurrency, isFor
 import { generateQuotationPDF } from '../services/pdfGenerator.js';
 import { getAllProjectsSummary, getFullProjectData } from '../utils/projectTracker.js';
 import { listMasters } from '../services/masterApi.js';
+import { listSalesOrders } from '../services/salesOrderApi.js';
 import { getInvoiceBillTo, getInvoiceShipTo, makeInvoiceAddress } from '../utils/invoiceAddresses.js';
 import { pushNotification, appendAuditLog } from '../utils/storeService.js';
 import WorkflowNavigator from '../components/WorkflowNavigator.jsx';
 import ProjectIdAutocomplete from '../components/ProjectIdAutocomplete.jsx';
-import ReportRegister from '../components/ReportRegister.jsx';
-import AdvanceRegister from '../components/AdvanceRegister.jsx';
+import { getCustomerInvoiceProjectId } from '../utils/customerInvoiceProject.js';
 import { isAdmin } from '../utils/auth.js';
-import { listCustomerInvoices, reserveNextCustomerInvoiceNumber, createCustomerInvoice, updateCustomerInvoice, deleteCustomerInvoice, getCustomerInvoiceMigrationPreview, importMissingCustomerInvoices } from '../services/customerInvoiceApi.js';
-
-const parseINR = (v) => Number(String(v || '').replace(/[^0-9.-]/g, '')) || 0;
-
-const invCurrency = (row) => row?.payload?.invoiceDetails?.currency || row?.currency || 'INR';
-const invTotalINR = (row) => {
-  const stored = Number(row?.amountINR);
-  if (Number.isFinite(stored) && stored > 0) return stored;
-  if (invCurrency(row) !== 'INR') return Number(row?.payload?.amountINR) || 0;
-  return parseINR(row?.total);
-};
-const invReceivedINR = (row) => {
-  const stored = Number(row?.receivedINR);
-  if (Number.isFinite(stored) && stored > 0) return stored;
-  if (invCurrency(row) !== 'INR') return Number(row?.payload?.receivedINR) || 0;
-  return parseINR(row?.amountReceived);
-};
-const invAdvanceINR = (row) => Number(
-  row?.advanceAdjustedINR ??
-  row?.payload?.advanceAdjustedINR ??
-  row?.payload?.invoiceDetails?.advanceAdjustedINR ??
-  row?.payload?.invoiceDetails?.advanceAdjusted
-) || 0;
-const invBalanceINR = (row) => {
-  const stored = Number(row?.balanceINR);
-  if (Number.isFinite(stored) && stored > 0) return stored;
-  if (invCurrency(row) !== 'INR') return Number(row?.payload?.balanceINR) || 0;
-  return parseINR(row?.status === 'Paid' ? 0 : row?.balanceDue);
-};
-const invTotalCell = (row) =>
-  isForeignCurrency(invCurrency(row)) ? row?.total || '' : invTotalINR(row).toLocaleString('en-IN', { maximumFractionDigits: 2 });
-const invReceivedCell = (row) =>
-  isForeignCurrency(invCurrency(row))
-    ? row?.amountReceived || ''
-    : invReceivedINR(row).toLocaleString('en-IN', { maximumFractionDigits: 2 });
-const invBalanceCell = (row) =>
-  isForeignCurrency(invCurrency(row))
-    ? row?.status === 'Paid'
-      ? '0.00'
-      : row?.balanceDue || ''
-    : invBalanceINR(row).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+import { listCustomerInvoices, reserveNextCustomerInvoiceNumber, createCustomerInvoice, updateCustomerInvoice, deleteCustomerInvoice } from '../services/customerInvoiceApi.js';
+import { normalizeCustomerDetails } from '../utils/customerDetails.js';
 
 const emptyItem = {
   itemCode: '',
@@ -84,7 +45,7 @@ const findExactMasterCustomer = (name, masterCustomers) => {
 
 const customerDetailsFromMaster = (master, fallback = {}) => {
   const masterAddress = makeInvoiceAddress({ ...fallback, ...master });
-  return {
+  return normalizeCustomerDetails({
     customerName: master.contactPerson || master.customerName || fallback.customerName || '',
     companyName: master.companyName || master.customerName || fallback.companyName || '',
     address: master.address || fallback.address || '',
@@ -94,7 +55,7 @@ const customerDetailsFromMaster = (master, fallback = {}) => {
     state: master.state || masterAddress.state || fallback.state || '',
     city: master.city || masterAddress.city || fallback.city || '',
     pinCode: master.pinCode || master.pincode || master.postalCode || masterAddress.pinCode || fallback.pinCode || ''
-  };
+  });
 };
 
 const InvoiceAddressDocumentBox = ({ title, address }) => {
@@ -125,13 +86,11 @@ const CustomerInvoicePage = () => {
   const [masterCustomers, setMasterCustomers] = useState([]);
   const [customerMasterError, setCustomerMasterError] = useState('');
   const [historyError, setHistoryError] = useState('');
+  const [salesOrderError, setSalesOrderError] = useState('');
+  const [salesOrders, setSalesOrders] = useState([]);
   const [historyLoading, setHistoryLoading] = useState(true);
   const [selectedInvoice, setSelectedInvoice] = useState(null);
   const [editingInvoice, setEditingInvoice] = useState(null);
-  const [migrationPreview, setMigrationPreview] = useState(null);
-  const [migrationSelection, setMigrationSelection] = useState(new Set());
-  const [migrationBusy, setMigrationBusy] = useState(false);
-  const [reportTab, setReportTab] = useState('invoices'); // 'invoices' | 'sales' | 'receivables' | 'advances'
 
   // Form states
   const [invoiceDetails, setInvoiceDetails] = useState({
@@ -174,7 +133,7 @@ const CustomerInvoicePage = () => {
   const [shipTo, setShipTo] = useState(makeInvoiceAddress());
 
   const applyCustomerDetails = (details, shippingDetails) => {
-    const customer = details || {};
+    const customer = normalizeCustomerDetails(details);
     const billingAddress = makeInvoiceAddress(customer);
     setCustomerDetails(customer);
     setBillTo(billingAddress);
@@ -228,12 +187,19 @@ const CustomerInvoicePage = () => {
 
   const [items, setItems] = useState([{ ...emptyItem }]);
 
-  // Invoice history and receivable source rows are loaded from PostgreSQL.
+  // Invoice history is loaded from PostgreSQL.
   useEffect(() => {
     let active = true;
     listCustomerInvoices().then((records) => { if (active) { setHistory(records); setHistoryError(''); } })
       .catch((error) => { if (active) setHistoryError(`Could not load Customer Invoices from PostgreSQL: ${error.message}`); })
       .finally(() => { if (active) setHistoryLoading(false); });
+    return () => { active = false; };
+  }, []);
+  useEffect(() => {
+    let active = true;
+    listSalesOrders()
+      .then((records) => { if (active) { setSalesOrders(records); setSalesOrderError(''); } })
+      .catch((error) => { if (active) setSalesOrderError(`Sales Orders could not be loaded from PostgreSQL: ${error.message}`); });
     return () => { active = false; };
   }, []);
   useEffect(() => {
@@ -494,23 +460,6 @@ const CustomerInvoicePage = () => {
     });
   };
 
-  const previewLegacyInvoices = async () => {
-    setMigrationBusy(true);
-    try { setMigrationPreview(await getCustomerInvoiceMigrationPreview()); setMigrationSelection(new Set()); setHistoryError(''); }
-    catch (error) { setHistoryError(`Could not preview legacy invoices: ${error.message}`); }
-    finally { setMigrationBusy(false); }
-  };
-  const importSelectedInvoices = async () => {
-    setMigrationBusy(true);
-    try {
-      const selected = migrationPreview.eligible.filter((record) => migrationSelection.has(record.number));
-      const result = await importMissingCustomerInvoices(selected.map((record) => record.payload));
-      setHistory(await listCustomerInvoices()); setMigrationPreview(null);
-      setHistoryError(result.conflicts.length ? `${result.imported.length} imported; ${result.conflicts.length} conflicts remain unchanged.` : `${result.imported.length} legacy invoices imported.`);
-    } catch (error) { setHistoryError(`Invoice import was not confirmed: ${error.message}`); }
-    finally { setMigrationBusy(false); }
-  };
-
   const handleSaveInvoice = async (e) => {
     e.preventDefault();
     if (!String(billTo.name || customerDetails.companyName || customerDetails.customerName || '').trim()) {
@@ -620,7 +569,6 @@ const CustomerInvoicePage = () => {
             </button>
           ) : (
             <div style={{ display: 'flex', gap: 8 }}>
-            {isAdmin() && <button type="button" className="button-secondary" onClick={previewLegacyInvoices} disabled={migrationBusy}>Review Legacy Data</button>}
             <button
               className="button-primary"
               onClick={() => {
@@ -675,75 +623,43 @@ const CustomerInvoicePage = () => {
 
       <div className="content-block">
         {historyError && <div role="alert" className="alert alert-error">{historyError}</div>}
+        {salesOrderError && <div role="alert" className="alert alert-error">{salesOrderError}</div>}
         {customerMasterError && <div role="alert" className="alert alert-error">{customerMasterError}</div>}
-        {migrationPreview && isAdmin() && mode === 'list' && <section className="content-block" aria-label="Legacy invoice migration preview">
-          <h2>Legacy Customer Invoice Migration Preview</h2>
-          <p>Eligible: {migrationPreview.counts.eligible}; existing: {migrationPreview.counts.existing}; conflicts: {migrationPreview.counts.conflicts}; deleted IDs blocked: {migrationPreview.counts.deleted}.</p>
-          {migrationPreview.eligible.map((record) => <label key={record.number} style={{ display: 'block', padding: 4 }}><input type="checkbox" checked={migrationSelection.has(record.number)} onChange={(event) => setMigrationSelection((current) => { const next = new Set(current); if (event.target.checked) next.add(record.number); else next.delete(record.number); return next; })} /> {record.number} · {record.payload?.billTo?.name || record.payload?.customerDetails?.companyName || ''}</label>)}
-          {[...migrationPreview.conflicts, ...migrationPreview.deleted].map((record,index) => <p key={`${record.number}-${index}`}>{record.number}: {record.reason || 'Previously deleted; import blocked.'}</p>)}
-          <button type="button" className="button-primary" disabled={migrationBusy || !migrationSelection.size} onClick={importSelectedInvoices}>Import Selected</button>{' '}
-          <button type="button" className="button-secondary" onClick={() => setMigrationPreview(null)}>Close Preview</button>
-        </section>}
         {mode === 'list' && (
           <>
-            <div className="tab-nav report-tabs">
-              <button type="button" className={`tab-link ${reportTab === 'invoices' ? 'active' : ''}`} onClick={() => setReportTab('invoices')}>
-                Invoices
-              </button>
-              <button type="button" className={`tab-link ${reportTab === 'sales' ? 'active' : ''}`} onClick={() => setReportTab('sales')}>
-                Sales Report
-              </button>
-              <button type="button" className={`tab-link ${reportTab === 'receivables' ? 'active' : ''}`} onClick={() => setReportTab('receivables')}>
-                Accounts Receivable
-              </button>
-              <button type="button" className={`tab-link ${reportTab === 'advances' ? 'active' : ''}`} onClick={() => setReportTab('advances')}>
-                Advances Received
-              </button>
-            </div>
-
-            {reportTab === 'invoices' && (
-            <>
             <div className="block-header">
               <h2>Invoice History</h2>
             </div>
             <div className="history-table-wrapper">
               <table className="history-table customer-invoice-history-table">
                 <colgroup>
+                  <col className="customer-invoice-history-project" />
                   <col className="customer-invoice-history-date" />
-                  <col className="customer-invoice-history-number" />
                   <col className="customer-invoice-history-quotation" />
                   <col className="customer-invoice-history-customer" />
-                  <col className="customer-invoice-history-job-card" />
                   <col className="customer-invoice-history-total" />
                   <col className="customer-invoice-history-action" />
                 </colgroup>
                 <thead>
                   <tr>
+                    <th>Project ID</th>
                     <th>Date</th>
-                    <th>Invoice No</th>
                     <th>Quotation Ref</th>
                     <th>Customer / Company</th>
-                    <th>Job Card (QC)</th>
                     <th className="customer-invoice-total-cell">Total Value</th>
                     <th>Action</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {historyLoading ? <tr><td colSpan="7" className="no-history-row">Loading invoices from PostgreSQL…</td></tr> : history.length > 0 ? (
+                  {historyLoading ? <tr><td colSpan="6" className="no-history-row">Loading invoices from PostgreSQL…</td></tr> : history.length > 0 ? (
                     history.map((inv, idx) => {
-                      const invoicePayload = inv.payload || {};
-                      const invoiceProject = invoicePayload.invoiceDetails?.projectId;
-                      const linkedJobCard = invoiceProject ? getFullProjectData(invoiceProject, invoicePayload) : null;
-                      const qcPassed = Boolean(linkedJobCard?.jobCardComplete);
+                      const projectId = getCustomerInvoiceProjectId(inv, salesOrders);
                       return (
                       <tr key={idx}>
+                        <td>{projectId || '—'}</td>
                         <td>{inv.date}</td>
-                        <td><strong>{inv.reference}</strong></td>
                         <td>{inv.quotationRef || '-'}</td>
                         <td>{inv.company}</td>
-                        <td style={{ color: qcPassed ? '#166534' : '#64748b', fontWeight: qcPassed ? 600 : 400 }}>
-                          {linkedJobCard?.jobCardNumber ? `${linkedJobCard.jobCardNumber} · ${qcPassed ? 'Completed / QC Pass' : 'Pending'}` : 'Not linked · Pending'}
-                        </td>
                         <td className="customer-invoice-total-cell">{inv.total}</td>
                         <td>
                           <div style={{ display: 'flex', gap: '6px' }}>
@@ -761,7 +677,7 @@ const CustomerInvoicePage = () => {
                               onClick={() => {
                                 const p = inv.payload;
                                 setInvoiceDetails(p.invoiceDetails);
-                                setCustomerDetails(p.customerDetails);
+                                setCustomerDetails(normalizeCustomerDetails(p.customerDetails));
                                 setBillTo(getInvoiceBillTo(p));
                                 setShipTo(getInvoiceShipTo(p));
                                 setCompanyDetails(p.companyDetails);
@@ -784,7 +700,7 @@ const CustomerInvoicePage = () => {
                     })
                   ) : (
                     <tr>
-                      <td colSpan="7" className="no-history-row">
+                      <td colSpan="6" className="no-history-row">
                         No Invoices yet. Convert a Quotation or click "+ Create Invoice".
                       </td>
                     </tr>
@@ -792,74 +708,6 @@ const CustomerInvoicePage = () => {
                 </tbody>
               </table>
             </div>
-            </>
-            )}
-
-            {reportTab === 'sales' && (
-              <ReportRegister
-                title="Sales Report"
-                subTitle="Customer Invoices (Sales Register)"
-                filename={`Sales-Report-${new Date().toISOString().slice(0, 10)}`}
-                dateField="date"
-                columns={[
-                  { key: 'date', label: 'Date' },
-                  { key: 'reference', label: 'Invoice No' },
-                  { key: 'quotationRef', label: 'Quotation Ref', render: (r) => r.quotationRef || '-' },
-                  { key: 'company', label: 'Customer / Company' },
-                  { key: 'gt', label: 'Gross Total (INR)', align: 'right', render: invTotalCell },
-                  { key: 'received', label: 'Received (INR)', align: 'right', render: invReceivedCell },
-                  { key: 'advance', label: 'Advance Applied (INR)', align: 'right', render: (r) => invAdvanceINR(r).toLocaleString('en-IN', { maximumFractionDigits: 2 }) },
-                  { key: 'bal', label: 'Balance Due (INR)', align: 'right', render: invBalanceCell },
-                ]}
-                rows={history}
-                excludeCommonFilterKeys={['status']}
-                totals={[
-                  { colKey: 'gt', render: (rs) => rs.reduce((a, r) => a + invTotalINR(r), 0) },
-                  { colKey: 'received', render: (rs) => rs.reduce((a, r) => a + invReceivedINR(r), 0) },
-                  { colKey: 'advance', render: (rs) => rs.reduce((a, r) => a + invAdvanceINR(r), 0) },
-                  { colKey: 'bal', render: (rs) => rs.reduce((a, r) => a + invBalanceINR(r), 0) }
-                ]}
-              />
-            )}
-
-            {reportTab === 'receivables' && (
-              <ReportRegister
-                title="Accounts Receivable"
-                subTitle="Outstanding customer balances"
-                filename={`Accounts-Receivable-${new Date().toISOString().slice(0, 10)}`}
-                dateField="date"
-                columns={[
-                  { key: 'date', label: 'Invoice Date' },
-                  { key: 'reference', label: 'Invoice No' },
-                  { key: 'company', label: 'Customer / Company' },
-                  { key: 'gt', label: 'Invoice Total (INR)', align: 'right', render: invTotalCell },
-                  { key: 'received', label: 'Received (INR)', align: 'right', render: invReceivedCell },
-                  { key: 'advance', label: 'Advance Applied (INR)', align: 'right', render: (r) => invAdvanceINR(r).toLocaleString('en-IN', { maximumFractionDigits: 2 }) },
-                  { key: 'bal', label: 'Outstanding (INR)', align: 'right', render: invBalanceCell },
-                ]}
-                rows={history.filter((r) => r.status !== 'Paid')}
-                excludeCommonFilterKeys={['status']}
-                totals={[
-                  { colKey: 'gt', render: (rs) => rs.reduce((a, r) => a + invTotalINR(r), 0) },
-                  { colKey: 'received', render: (rs) => rs.reduce((a, r) => a + invReceivedINR(r), 0) },
-                  { colKey: 'advance', render: (rs) => rs.reduce((a, r) => a + invAdvanceINR(r), 0) },
-                  { colKey: 'bal', render: (rs) => rs.reduce((a, r) => a + invBalanceINR(r), 0) }
-                ]}
-              />
-            )}
-
-            {reportTab === 'advances' && (
-              <AdvanceRegister
-                kind="customer"
-                title="Advance Received from Customers"
-                filenamer={`Advance-Received-${new Date().toISOString().slice(0, 10)}`}
-                partyLabel="Customer"
-                prefix="CAR"
-                againstLabel="Against Invoice / SO / PO"
-                invoiceOptions={history}
-                onRefresh={async () => setHistory(await listCustomerInvoices())}
-              />
-            )}
           </>
         )}
 
@@ -1300,7 +1148,7 @@ const CustomerInvoicePage = () => {
                 className="button-secondary"
                 onClick={() => {
                   setInvoiceDetails(selectedInvoice.invoiceDetails);
-                  setCustomerDetails(selectedInvoice.customerDetails);
+                  setCustomerDetails(normalizeCustomerDetails(selectedInvoice.customerDetails));
                   setBillTo(getInvoiceBillTo(selectedInvoice));
                   setShipTo(getInvoiceShipTo(selectedInvoice));
                   setCompanyDetails(selectedInvoice.companyDetails);

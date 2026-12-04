@@ -1,5 +1,7 @@
 import { authHeaders } from '../utils/auth.js';
 import { hasPermission, isAdmin } from '../utils/permissions.js';
+import { hasInitialQualityCheckApprovalValues, hasQualityCheckApprovalChanges, isPendingQualityCheckData } from '../../shared/qualityCheckPermissions.js';
+import { notifyBusinessDataResetEpochChange, reconcileBusinessDataResetEpoch } from './dataResetEpoch.js';
 
 /**
  * Per-record sync engine (Phase 2: true multi-user safety).
@@ -50,6 +52,16 @@ const normalizeRecord = (key, record) => {
     const id = record[RECORD_ID_FIELDS[key]];
     return id ? { ...record, id: String(id) } : record;
 };
+// These ledgers/history lists are never deleted by omitting an id from a
+// browser cache. Cancellation/reversal is a reasoned status update made through
+// the owning workflow; a missing id means the cache is stale, not that the
+// PostgreSQL record should be removed. Keep this in sync with
+// CONTROLLED_WORKFLOW_DELETE_KEYS in server/moduleRecordsRoutes.js.
+const CONTROLLED_WORKFLOW_KEYS = new Set([
+    'stockTransactions', 'productionDispatchRequests',
+    'materialArrivals', 'qualityChecks', 'rejectionReports',
+    'soMaterialAvailabilityChecks'
+]);
 const VERSIONS_STORAGE_KEY = 'erp_record_versions';
 const RETRY_INTERVAL_MS = 2000;
 const SAVE_DEBOUNCE_MS = 250;
@@ -68,6 +80,10 @@ const pendingSaves = new Set();
 const inFlight = new Set();
 const statusBy = {};
 const failedPulls = new Set();
+// Rejected controlled-workflow deletes are kept for manual review. They are
+// never retried as permanent deletes and are never reported as confirmed.
+const rejectedOperations = new Map();
+const permissionDeniedKeys = new Set();
 let pullInFlight = false;
 
 const loadVersions = () => {
@@ -132,10 +148,25 @@ const canReadModule = (key) => isAdmin() || (key === 'productionDispatchRequests
         : key === 'materialArrivals'
             ? hasPermission('receipt.view') || hasPermission('material_issue.view')
             : key === 'qualityChecks'
-                ? hasPermission('production.qc.view') || hasPermission('receipt.view')
+            ? hasPermission('production.qc.view') || hasPermission('receipt.view')
                 : key === 'rejectionReports'
                     ? hasPermission('rejection.view') || hasPermission('receipt.view')
                     : hasPermission('inventory.view'));
+const writePermissionHint = (key) => key === 'qualityChecks'
+    ? 'production.qc.manage (or receipt.create for pending Quality Checks)'
+    : 'the permission required for this record operation';
+const permissionError = (key) => Object.assign(
+    new Error(`Requires permission: ${writePermissionHint(key)}.`),
+    { status: 403 }
+);
+const canStoreWriteQualityChecks = (records) => records.every(({ id, data }) => {
+    if (!isPendingQualityCheckData(data)) return false;
+    const baseline = lastSynced.get('qualityChecks')?.get(String(id));
+    if (!baseline) return !hasInitialQualityCheckApprovalValues(data);
+    let before;
+    try { before = JSON.parse(baseline); } catch { return false; }
+    return !hasQualityCheckApprovalChanges(before, data);
+});
 const canWriteModule = (key) => isAdmin() || (key === 'productionDispatchRequests'
     ? hasPermission('job_card.dispatch_request') || hasPermission('delivery.create')
     : key === 'stockTransactions'
@@ -143,11 +174,27 @@ const canWriteModule = (key) => isAdmin() || (key === 'productionDispatchRequest
         : key === 'materialArrivals'
             ? ['arrival.create','receipt.create','material_issue.confirm'].some(hasPermission)
             : key === 'qualityChecks'
-                ? hasPermission('production.qc.manage')
+            ? hasPermission('production.qc.manage') || hasPermission('receipt.create')
                 : key === 'rejectionReports'
                     ? hasPermission('rejection.forward') || hasPermission('receipt.create')
                     : hasPermission('inventory.adjust'));
 const isPermissionError = (error) => error?.status === 401 || error?.status === 403;
+const markPermissionDenied = (key, error) => {
+    permissionDeniedKeys.add(key);
+    pendingSaves.delete(key);
+    setStatus(key, {
+        permissionDenied: true,
+        connected: true,
+        lastError: error?.message || permissionError(key).message,
+        pending: 0
+    });
+};
+const clearPermissionDenials = () => {
+    for (const key of permissionDeniedKeys) {
+        permissionDeniedKeys.delete(key);
+        setStatus(key, { permissionDenied: false, lastError: null });
+    }
+};
 
 const request = async(path, options = {}) => {
     const controller = new AbortController();
@@ -162,6 +209,11 @@ const request = async(path, options = {}) => {
         if (!response.ok) {
             const error = new Error(payload.error || `Records request failed (${response.status})`);
             error.status = response.status;
+            if (payload.code) error.code = payload.code;
+            if (payload.code === 'RESET_EPOCH_MISMATCH') {
+                await reconcileBusinessDataResetEpoch(payload.resetEpoch);
+                notifyBusinessDataResetEpochChange();
+            }
             throw error;
         }
         return payload;
@@ -210,13 +262,15 @@ const mergeServerRecords = (key, serverRecords) => {
     return merged.length;
 };
 
-/** Pulls every module key from the server. Safe while offline (keeps local). */
-export const pullRecordsFromServer = async() => {
+/** Pulls module keys from the server. Safe while offline (keeps local). */
+export const pullRecordsFromServer = async(keys = MODULE_KEYS) => {
     if (pullInFlight) return;
+    const requested = Array.isArray(keys) ? keys.filter((key) => MODULE_KEYS.includes(key)) : MODULE_KEYS;
+    if (!requested.length) return;
     pullInFlight = true;
     if (!versions || Object.keys(versions).length === 0) loadVersions();
     try {
-        for (const key of MODULE_KEYS) {
+        for (const key of requested) {
             if (!canReadModule(key)) {
                 failedPulls.delete(key);
                 setStatus(key, { permissionDenied: true, connected: null, lastError: 'Not synchronized for the selected department role.', pending: 0 });
@@ -226,9 +280,15 @@ export const pullRecordsFromServer = async() => {
                 const payload = await request(`/records/${encodeURIComponent(key)}`);
                 mergeServerRecords(key, Array.isArray(payload.records) ? payload.records : []);
                 failedPulls.delete(key);
-                setStatus(key, { connected: true, permissionDenied: false, lastSyncAt: new Date().toISOString(), lastError: null, pending: 0 });
-                // Local records the server has never seen (first run after the
-                // migration, or work done while offline) are pushed right away.
+                setStatus(key, {
+                    connected: true,
+                    permissionDenied: false,
+                    lastSyncAt: new Date().toISOString(),
+                    pending: 0,
+                    ...(statusBy[key]?.manualReviewRequired ? {} : { lastError: null })
+                });
+                // Local records the server has never seen (first run after a
+                // cache rebuild, or work done while offline) are pushed right away.
                 const versionMap = versionsFor(key);
                 const hasUnsynced = readLocalArray(key).some((record) => {
                     const id = String(record?.id ?? '');
@@ -250,6 +310,15 @@ export const pullRecordsFromServer = async() => {
 /* Save: diff local -> server (per record, with versions)              */
 /* ------------------------------------------------------------------ */
 
+/** Ids the server confirmed but the current browser cache no longer holds.
+ *  For controlled-workflow keys this is a stale cache signal, never a delete. */
+const missingSyncedIds = (key, local) => {
+    const synced = lastSynced.get(key);
+    if (!synced || !CONTROLLED_WORKFLOW_KEYS.has(key)) return [];
+    const seen = new Set(local.map((record) => String(record?.id ?? '')).filter(Boolean));
+    return [...synced.keys()].filter((id) => id && !seen.has(id));
+};
+
 const computeDiff = (key, local) => {
     const synced = lastSynced.get(key) || new Map();
     const versionMap = versionsFor(key);
@@ -266,8 +335,12 @@ const computeDiff = (key, local) => {
             records.push({ id, data: record, version: Number(versionMap[id] || 0) });
         }
     }
-    for (const [id, json] of synced) {
-        if (!seen.has(id)) deletes.push({ id, version: Number(versionMap[id] || 0) });
+    // A missing id in a ledger/history cache is never a permanent-delete
+    // request. Reconcile from the server instead of replaying the illegal PUT.
+    if (!CONTROLLED_WORKFLOW_KEYS.has(key)) {
+        for (const [id] of synced) {
+            if (!seen.has(id)) deletes.push({ id, version: Number(versionMap[id] || 0) });
+        }
     }
     return { records, deletes };
 };
@@ -284,7 +357,7 @@ const clearDeletionReasons = (key, ids) => {
         for (const id of ids) delete reasons[id];
         all[key] = reasons;
         localStorage.setItem('erp_record_delete_reasons', JSON.stringify(all));
-    } catch { /* leave recovery metadata untouched */ }
+    } catch { /* leave deletion audit metadata untouched */ }
 };
 
 /** Applies the server response: versions up, conflicts adopted locally. */
@@ -332,15 +405,34 @@ const applySaveResult = (key, local, payload, sentRecords, sentDeletes) => {
 
 export const saveRecordsToServer = async(key) => {
     if (!MODULE_KEYS.includes(key) || inFlight.has(key)) return false;
+    if (permissionDeniedKeys.has(key)) return false;
     if (!canWriteModule(key)) {
-        setStatus(key, { permissionDenied: true, connected: null, lastError: 'Changes are retained until an authorized department is selected.', pending: 0 });
+        markPermissionDenied(key, permissionError(key));
         return false;
     }
-    const local = readLocalArray(key);
+
+    let local = readLocalArray(key);
+    // If a cache filter or storage reset dropped ids that the server already
+    // confirmed, heal the cache before diffing. The authoritative row stays
+    // untouched; only the local working copy is rebuilt.
+    if (missingSyncedIds(key, local).length) {
+        await pullRecordsFromServer([key]);
+        local = readLocalArray(key);
+    }
+
     const { records, deletes } = computeDiff(key, local);
+    if (key === 'qualityChecks' && !isAdmin() && !hasPermission('production.qc.manage') &&
+        !canStoreWriteQualityChecks(records)) {
+        markPermissionDenied(key, Object.assign(
+            new Error('Requires permission: production.qc.manage to approve or change Quality Check results.'),
+            { status: 403 }
+        ));
+        return false;
+    }
     if (records.length === 0 && deletes.length === 0) {
         pendingSaves.delete(key);
-        setStatus(key, { pending: 0 });
+        // A retained rejected operation keeps its review notice until explicitly acknowledged.
+        setStatus(key, { pending: 0, connected: true, ...(statusBy[key]?.manualReviewRequired ? {} : { lastError: null }) });
         return true;
     }
     inFlight.add(key);
@@ -352,21 +444,64 @@ export const saveRecordsToServer = async(key) => {
         });
         pendingSaves.delete(key);
         const conflicts = applySaveResult(key, local, payload, records, deletes);
-        setStatus(key, { connected: true, permissionDenied: false, lastSyncAt: new Date().toISOString(), lastError: null, pending: 0 });
+        setStatus(key, {
+            connected: true,
+            permissionDenied: false,
+            lastSyncAt: new Date().toISOString(),
+            pending: 0,
+            ...(statusBy[key]?.manualReviewRequired ? {} : { lastError: null })
+        });
         emit('erp-records-synced', { key, saved: (payload.saved || []).length, deleted: (payload.deleted || []).length, conflicts: conflicts.length });
         if (conflicts.length) {
             console.warn(`[${key}] ${conflicts.length} record(s) were changed by another user — the server copy was applied.`);
             emit('erp-records-conflict', { key, conflicts });
         }
         // A conflict adopt re-wrote localStorage: check whether more changes remain
-        const followUp = computeDiff(key, readLocalArray(key));
+        const nextLocal = readLocalArray(key);
+        const followUp = computeDiff(key, nextLocal);
+        if (missingSyncedIds(key, nextLocal).length) pullRecordsFromServer([key]);
         if (followUp.records.length || followUp.deletes.length) scheduleSave(key);
         return true;
     } catch (error) {
         const denied = isPermissionError(error);
-        if (denied) pendingSaves.delete(key);
+        const protectedDelete = error?.status === 409 && (
+            error.code === 'PROTECTED_DELETE' ||
+            /must be reversed or cancelled through its controlled workflow/i.test(error.message || '')
+        );
+        if (denied || protectedDelete) pendingSaves.delete(key);
         else pendingSaves.add(key); // only transient failures are auto-retried
-        setStatus(key, { permissionDenied: denied, connected: denied ? true : false, lastError: error.message, pending: denied ? 0 : records.length + deletes.length });
+
+        if (protectedDelete) {
+            rejectedOperations.set(key, {
+                key,
+                at: new Date().toISOString(),
+                code: error.code || 'PROTECTED_DELETE',
+                error: error.message,
+                records,
+                deletes
+            });
+            // Do not mark the rejected change as synced. Rebuild only the local
+            // cache from the authoritative server; the rejected operation is
+            // retained above for review.
+            pullRecordsFromServer([key]);
+            setStatus(key, {
+                permissionDenied: false,
+                connected: true,
+                manualReviewRequired: true,
+                rejectedCount: deletes.length || records.length,
+                lastError: `${error.message} The server record was retained; refresh and use the controlled workflow.`,
+                pending: 0
+            });
+        } else {
+            if (denied) markPermissionDenied(key, error);
+            else setStatus(key, {
+                    permissionDenied: false,
+                    connected: false,
+                    manualReviewRequired: false,
+                    lastError: error.message,
+                    pending: records.length + deletes.length
+                });
+        }
         return false;
     } finally {
         inFlight.delete(key);
@@ -376,13 +511,21 @@ export const saveRecordsToServer = async(key) => {
 /** Atomically create a module record. A duplicate id is returned as a conflict. */
 export const createRecordOnServer = async(key, record) => {
     if (!MODULE_KEYS.includes(key)) throw new Error(`Unsupported shared record key '${key}'.`);
+    if (permissionDeniedKeys.has(key)) throw permissionError(key);
+    if (!canWriteModule(key)) throw permissionError(key);
     const normalized = normalizeRecord(key, record);
     const id = String(normalized?.id || '');
     if (!id) throw new Error('A shared record needs an id.');
-    const payload = await request(`/records/${encodeURIComponent(key)}`, {
-        method: 'PUT',
-        body: JSON.stringify({ records: [{ id, data: normalized, version: 0 }], deletes: [], updatedBy: getUpdatedBy() })
-    });
+    let payload;
+    try {
+        payload = await request(`/records/${encodeURIComponent(key)}`, {
+            method: 'PUT',
+            body: JSON.stringify({ records: [{ id, data: normalized, version: 0 }], deletes: [], updatedBy: getUpdatedBy() })
+        });
+    } catch (error) {
+        if (isPermissionError(error)) markPermissionDenied(key, error);
+        throw error;
+    }
     if (!(payload.saved || []).some((saved) => String(saved.id) === id)) {
         await pullRecordsFromServer();
         throw new Error(`A record with id '${id}' already exists.`);
@@ -394,15 +537,29 @@ export const createRecordOnServer = async(key, record) => {
 /** Update a record using the server version as a compare-and-swap guard. */
 export const updateRecordOnServer = async(key, id, update) => {
     if (!MODULE_KEYS.includes(key)) throw new Error(`Unsupported shared record key '${key}'.`);
+    if (permissionDeniedKeys.has(key)) throw permissionError(key);
+    if (!canWriteModule(key)) throw permissionError(key);
     const recordId = String(id || '');
-    const remote = await request(`/records/${encodeURIComponent(key)}`);
+    let remote;
+    try {
+        remote = await request(`/records/${encodeURIComponent(key)}`);
+    } catch (error) {
+        if (isPermissionError(error)) markPermissionDenied(key, error);
+        throw error;
+    }
     const current = (remote.records || []).find((record) => String(record.id) === recordId);
     if (!current) throw new Error(`Shared record '${recordId}' was not found.`);
     const next = typeof update === 'function' ? update(current.data) : update;
-    const payload = await request(`/records/${encodeURIComponent(key)}`, {
-        method: 'PUT',
-        body: JSON.stringify({ records: [{ id: recordId, data: next, version: current.version }], deletes: [], updatedBy: getUpdatedBy() })
-    });
+    let payload;
+    try {
+        payload = await request(`/records/${encodeURIComponent(key)}`, {
+            method: 'PUT',
+            body: JSON.stringify({ records: [{ id: recordId, data: next, version: current.version }], deletes: [], updatedBy: getUpdatedBy() })
+        });
+    } catch (error) {
+        if (isPermissionError(error)) markPermissionDenied(key, error);
+        throw error;
+    }
     if (!(payload.saved || []).some((saved) => String(saved.id) === recordId)) {
         await pullRecordsFromServer();
         throw new Error(`Shared record '${recordId}' changed in another session. Refresh and retry.`);
@@ -422,8 +579,19 @@ export const flushRecords = async() => {
     return ok;
 };
 
-export const getRecordsStatus = (key) => ({ ...(statusBy[key] || { pending: 0 }) });
+export const getRecordsStatus = (key) => ({
+    ...(statusBy[key] || { pending: 0 }),
+    rejectedOperation: rejectedOperations.has(key) ? { ...rejectedOperations.get(key) } : null
+});
 export const getModuleRecordKeys = () => [...MODULE_KEYS];
+
+/** Explicitly acknowledge a rejected controlled-workflow operation. The
+ *  rejection is never cleared by a successful save or an automatic retry. */
+export const acknowledgeRejectedOperation = (key) => {
+    if (!rejectedOperations.delete(key)) return false;
+    setStatus(key, { manualReviewRequired: false, rejectedCount: 0, lastError: null });
+    return true;
+};
 
 /* ------------------------------------------------------------------ */
 /* Wiring: watch for local changes to module keys                      */
@@ -449,11 +617,13 @@ export const startRecordsSync = () => {
     window.addEventListener('erp-department-changed', () => {
         // Reconcile retained local edits before pulling server snapshots, so a
         // department switch cannot replace an unsent local change.
+        clearPermissionDenials();
         Promise.all(MODULE_KEYS.filter(canWriteModule).map((key) => saveRecordsToServer(key)))
             .finally(() => pullRecordsFromServer());
     });
 
     window.addEventListener('erp-auth-permissions-updated', () => {
+        clearPermissionDenials();
         Promise.all(MODULE_KEYS.filter(canWriteModule).map((key) => saveRecordsToServer(key)))
             .finally(() => pullRecordsFromServer());
     });
@@ -477,9 +647,18 @@ export const startRecordsSync = () => {
     const flushOnHide = () => {
         if (pendingSaves.size === 0) return;
         for (const key of pendingSaves) {
+            if (!canWriteModule(key) || permissionDeniedKeys.has(key)) continue;
             const local = readLocalArray(key);
             const { records, deletes } = computeDiff(key, local);
             if (records.length === 0 && deletes.length === 0) continue;
+            if (key === 'qualityChecks' && !isAdmin() && !hasPermission('production.qc.manage') &&
+                !canStoreWriteQualityChecks(records)) {
+                markPermissionDenied(key, Object.assign(
+                    new Error('Requires permission: production.qc.manage to approve or change Quality Check results.'),
+                    { status: 403 }
+                ));
+                continue;
+            }
             const body = JSON.stringify({ records, deletes, reasons: deletionReasonsFor(key), updatedBy: getUpdatedBy() });
             try {
                 if (navigator?.sendBeacon) {

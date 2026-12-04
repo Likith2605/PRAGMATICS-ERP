@@ -4,6 +4,7 @@ import { getPool } from './database.js';
 import { requireAdmin, safeAuditValues } from './auth.js';
 import { hasPermissionForRole } from './departmentAccess.js';
 import { findChangedContactValidationError } from '../shared/fieldValidation.js';
+import { requireCurrentResetEpoch } from './dataResetEpoch.js';
 
 const router = express.Router();
 const KEY = 'projectRequests';
@@ -22,6 +23,8 @@ const canonicalJSON = (value) => {
 };
 const drawingFileId = (projectId, drawingNo) =>
     `drawing::${encodeURIComponent(projectId)}::${encodeURIComponent(drawingNo)}`;
+
+router.use(requireCurrentResetEpoch);
 
 const validateDrawingReferences = async (client, projectId, data) => {
     for (const item of data.items || []) {
@@ -86,36 +89,6 @@ router.get('/', async (_req, res) => {
     res.json({ records: result.rows.map(view) });
 });
 
-// Side-by-side migration input only. Neither source is imported until the user
-// reviews the preview and explicitly confirms the missing-record import.
-router.get('/migration-preview', async (_req, res) => {
-    const pool = getPool();
-    const [active, legacy] = await Promise.all([
-        pool.query('SELECT record_id, data, version, updated_at FROM module_records WHERE storage_key=$1 ORDER BY record_id', [KEY]),
-        pool.query("SELECT data,updated_at FROM erp_state WHERE storage_key=$1", [KEY])
-    ]);
-    const legacyRecords = Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : [];
-    const tombstones = await pool.query('SELECT record_id,deleted_at FROM enquiry_tombstones ORDER BY deleted_at DESC');
-    const activeById = new Map(active.rows.map((row) => [row.record_id, row]));
-    const candidates = new Map();
-    const conflicts = [];
-    const deletedIds = new Set(tombstones.rows.map((row) => row.record_id));
-    for (const item of legacyRecords) {
-        const id = String(item?.projectId || item?.id || '').trim();
-        if (!id) continue;
-        const current = activeById.get(id);
-        if (deletedIds.has(id)) continue;
-        if (current) {
-            const data = { ...item }; delete data.projectId; delete data.id; delete data.version; delete data.updatedAt;
-            if (canonicalJSON(current.data) !== canonicalJSON(data)) conflicts.push({ id, serverVersion: Number(current.version) });
-            continue;
-        }
-        if (!candidates.has(id)) candidates.set(id, item);
-        else if (canonicalJSON(candidates.get(id)) !== canonicalJSON(item)) conflicts.push({ id, reason: 'duplicate_legacy_id' });
-    }
-    res.json({ records: active.rows.map(view), eligible: [...candidates.values()], existing: active.rows.map((row) => row.record_id), conflicts, deleted: tombstones.rows, legacyRecords, legacyUpdatedAt: legacy.rows[0]?.updated_at || null });
-});
-
 router.get('/:id', async (req, res) => {
     const id = String(req.params.id || '');
     if (!ID_RE.test(id)) throw badRequest('Invalid enquiry ID.');
@@ -125,51 +98,6 @@ router.get('/:id', async (req, res) => {
     );
     if (!result.rowCount) throw notFound(`Enquiry '${id}' was not found in PostgreSQL.`);
     res.json({ record: view(result.rows[0]) });
-});
-
-router.post('/migration-preview/import-missing', requireAdmin, async (req, res) => {
-    const records = Array.isArray(req.body?.records) ? req.body.records : [];
-    if (records.length > 2000) throw badRequest('Migration preview is limited to 2000 records per import.');
-    const client = await getPool().connect();
-    try {
-        await client.query('BEGIN');
-        // Serialize imports with ID allocation so an imported legacy number
-        // cannot race a new enquiry and collide with its sequence.
-        await client.query("SELECT pg_advisory_xact_lock(hashtext('projectRequests-sequence'))");
-        const imported = [];
-        const existing = [];
-        const conflicts = [];
-        const deleted = [];
-        for (const item of records) {
-            const id = String(item?.projectId || item?.id || '').trim();
-            const data = { ...item };
-            delete data.version;
-            delete data.updatedAt;
-            delete data.projectId;
-            delete data.id;
-            if (!ID_RE.test(id)) throw badRequest(`Invalid enquiry ID '${id.slice(0, 60)}'.`);
-            if (!data || typeof data !== 'object' || Array.isArray(data)) throw badRequest(`Invalid enquiry data for '${id}'.`);
-            if (JSON.stringify(data).length > MAX_RECORD_BYTES) throw Object.assign(new Error(`Enquiry '${id}' exceeds the migration size limit.`), { status: 413 });
-            await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`projectRequests-id:${id}`]);
-            const tombstone = await client.query('SELECT 1 FROM enquiry_tombstones WHERE record_id=$1', [id]);
-            if (tombstone.rowCount) { deleted.push(id); continue; }
-            const current = await client.query('SELECT data,version FROM module_records WHERE storage_key=$1 AND record_id=$2 FOR UPDATE', [KEY, id]);
-            if (current.rowCount) {
-                if (canonicalJSON(current.rows[0].data) === canonicalJSON(data)) existing.push(id);
-                else conflicts.push({ id, serverVersion: Number(current.rows[0].version) });
-                continue;
-            }
-            await validateDrawingReferences(client, id, data);
-            await client.query('INSERT INTO module_records(storage_key,record_id,data,version,updated_at,updated_by) VALUES($1,$2,$3::jsonb,1,now(),$4)', [KEY, id, JSON.stringify(data), String(req.user.email || 'unknown').slice(0, 120)]);
-            await audit(client, req, { id, action: 'MIGRATE_IMPORT', after: data });
-            imported.push(id);
-        }
-        await client.query('COMMIT');
-        res.json({ imported, alreadyPresent: existing, conflicts, deleted });
-    } catch (error) {
-        await client.query('ROLLBACK');
-        throw error;
-    } finally { client.release(); }
 });
 
 router.post('/', async (req, res) => {
@@ -193,10 +121,6 @@ router.post('/', async (req, res) => {
             `SELECT COALESCE(MAX(n),0) AS max_seq FROM (
                SELECT NULLIF(regexp_replace(record_id, '^.*-', ''), '')::bigint AS n
                  FROM module_records WHERE storage_key=$1 AND record_id ~ '-[0-9]+$'
-               UNION ALL
-               SELECT NULLIF(regexp_replace(elem->>'projectId', '^.*-', ''), '')::bigint AS n
-                 FROM erp_state e CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(e.data)='array' THEN e.data ELSE '[]'::jsonb END) elem
-                WHERE e.storage_key=$1 AND COALESCE(elem->>'projectId','') ~ '-[0-9]+$'
                UNION ALL
                SELECT NULLIF(regexp_replace(record_id, '^.*-', ''), '')::bigint AS n
                  FROM enquiry_tombstones WHERE record_id ~ '-[0-9]+$'
@@ -283,8 +207,7 @@ router.delete('/:id', requireAdmin, async (req, res) => {
         }
         const pattern = `%${id}%`;
         const refs = await client.query(
-            `SELECT EXISTS(SELECT 1 FROM erp_state WHERE storage_key <> $1 AND data::text LIKE $2)
-                  OR EXISTS(SELECT 1 FROM module_records WHERE storage_key <> $1 AND data::text LIKE $2)
+            `SELECT EXISTS(SELECT 1 FROM module_records WHERE storage_key <> $1 AND data::text LIKE $2)
                   OR EXISTS(SELECT 1 FROM customer_purchase_orders WHERE header_data::text LIKE $2)
                   OR EXISTS(SELECT 1 FROM customer_purchase_order_items WHERE item_data::text LIKE $2) AS referenced`, [KEY, pattern]
         );

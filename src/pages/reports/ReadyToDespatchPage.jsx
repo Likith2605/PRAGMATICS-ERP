@@ -8,7 +8,7 @@ const list = (v) => Array.isArray(v) ? v : [];
 const num = (v) => Number.isFinite(Number(v)) ? Number(v) : 0;
 const clean = (v) => String(v || '').trim();
 const norm = (v) => clean(v).toLocaleLowerCase().replace(/\s+/g, ' ');
-// PostgreSQL job-card rows expose acceptedQuantity; legacy browser rows kept
+// PostgreSQL job-card rows expose acceptedQuantity; older records may carry
 // qualityControl.finalQC.acceptedQty. Both shapes are read, neither is written.
 const acceptedQty = (jc) => num(jc?.qualityControl?.finalQC?.acceptedQty ?? jc?.acceptedQuantity);
 const ReadyToDespatchPage = () => {

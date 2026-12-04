@@ -66,5 +66,11 @@ assert.equal(newItems[1].unit, 'Nos');
 assert.ok(newItems.every((item) => item.id !== existing[0].id && item.itemCode !== existing[0].itemCode));
 assert.equal(new Set([...existing, ...newItems].map((item) => item.itemCode.toLowerCase())).size, 3, 'generated item codes stay unique without replacing existing codes');
 assert.equal(existing[0].currentQty, 50, 'existing stock quantity is not overwritten');
+const sameNameDifferentCategories = createInventoryItemsFromExcelRows([
+  { 'Item Description': 'Shared fastener', Category: 'Fasteners' },
+  { 'Item Description': 'Shared fastener', Category: 'Components' }
+], [], 123456790);
+assert.notEqual(sameNameDifferentCategories[0].itemCode, sameNameDifferentCategories[1].itemCode, 'same-name rows in different categories remain distinct item identities');
+assert.deepEqual(sameNameDifferentCategories.map((item) => item.category), ['Fasteners', 'Components']);
 
 console.log('Inventory Excel import checks passed: exact XLSX template, alias mapping, preview validation, stock arithmetic, and append-only records.');

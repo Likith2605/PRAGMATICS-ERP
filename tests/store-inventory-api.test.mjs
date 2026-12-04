@@ -40,9 +40,13 @@ const suffix = randomUUID().slice(0, 8);
 const itemCode = `STI-${suffix}`;
 const expiryItemCode = `STX-${suffix}`;
 const expiryBatchNo = `EXPIRED-${suffix}`;
+const allocationItemCode = `STA-${suffix}`;
+const insufficientItemCode = `STS-${suffix}`;
 const mrNumber = `MR-${Date.now()}-${suffix}`;
 const issueNumber = `SI-${Date.now()}-${suffix}`;
 const returnNumber = `SR-${Date.now()}-${suffix}`;
+const allocationMrNumber = `MR-AUTO-${Date.now()}-${suffix}`;
+const insufficientMrNumber = `MR-SHORT-${Date.now()}-${suffix}`;
 const jobCardNumber = `JC-ST-${suffix}`;
 const legacyNumber = `MR-LEGACY-${randomUUID()}`;
 const openingKey = `opening-${randomUUID()}`;
@@ -70,6 +74,7 @@ let verificationNumber = '';
 let staleVerificationNumber = '';
 let batchVerificationNumber = '';
 let rejectedVerificationNumber = '';
+const additionalIssueNumbers = [];
 try {
   await start(); token = await login();
   assert(Boolean(token), 'Admin session authenticates');
@@ -173,6 +178,10 @@ try {
   const stockAfterIssue = await pool.query('SELECT current_qty FROM inventory_items WHERE item_code=$1', [itemCode]);
   const issueLedger = await pool.query("SELECT id FROM stock_ledger_entries WHERE source_doc_ref=$1 AND movement_type='OUT'", [issueNumber]);
   assert(Number(stockAfterIssue.rows[0].current_qty) === 15 && issueLedger.rowCount === 1, 'Issue deducts stock exactly once in the central ledger');
+  const availabilityAfterIssue = await api(`/api/production/inventory-availability?search=${encodeURIComponent(itemCode)}`);
+  const issuedRow = availabilityAfterIssue.body.records?.find((row) => row.item_code === itemCode);
+  assert(availabilityAfterIssue.status === 200 && Number(issuedRow?.current_qty) === 15 && Number(issuedRow?.availableQty) === 15,
+    'post-issue stock is reflected by the Production inventory availability API');
   const mrAfterIssue = await api(`/api/store/requests?search=${encodeURIComponent(mrNumber)}`);
   const mrRecord = (mrAfterIssue.body.records || []).find((row) => row.mrNumber === mrNumber);
   assert(mrRecord?.status === 'Partially Issued' && Number(mrRecord.items[0].issuedQty) === 5, 'Material Request balance is updated from the committed issue');
@@ -182,6 +191,140 @@ try {
   );
   assert(jobCardRow.rowCount === 1 && jobCardRow.rows[0].payload?.materialStatus === 'Partially Issued',
     'Store Issue updates the linked PostgreSQL Job Card material status in the same transaction');
+
+  const allocationItem = await api('/api/inventory/items', json('POST', {
+    data: { itemCode: allocationItemCode, materialName: `Auto allocation ${suffix}`, unit: 'Nos', location: 'Unassigned' }
+  }));
+  const earlyBatchNo = `AUTO-EARLY-${suffix}`;
+  const lateBatchNo = `AUTO-LATE-${suffix}`;
+  const earlyOpening = await api('/api/inventory/opening-stock', json('POST', {
+    idempotencyKey: `opening-${randomUUID()}`, itemCode: allocationItemCode, quantity: 3,
+    batchNo: earlyBatchNo, lotNumber: `LOT-EARLY-${suffix}`,
+    expiryDate: new Date(Date.now() + 5 * 86400000).toISOString().slice(0, 10),
+    location: 'Unassigned', reason: 'Automatic allocation fixture'
+  }));
+  const lateOpening = await api('/api/inventory/opening-stock', json('POST', {
+    idempotencyKey: `opening-${randomUUID()}`, itemCode: allocationItemCode, quantity: 6,
+    batchNo: lateBatchNo, lotNumber: `LOT-LATE-${suffix}`,
+    expiryDate: new Date(Date.now() + 10 * 86400000).toISOString().slice(0, 10),
+    location: 'Unassigned', reason: 'Automatic allocation fixture'
+  }));
+  const allocationBatches = await pool.query(
+    'SELECT id,batch_number,lot_number,available_qty FROM inventory_batches WHERE item_code=$1 ORDER BY expiry_date,batch_number',
+    [allocationItemCode]
+  );
+  const allocationRequest = await api('/api/store/requests', json('POST', {
+    data: {
+      mrNumber: allocationMrNumber, date: new Date().toISOString().slice(0, 10),
+      department: 'Production', requestedBy: 'Isolated Tester', status: 'Submitted',
+      items: [{ materialId: allocationItemCode, materialName: `Auto allocation ${suffix}`, requiredQty: 10, unit: 'Nos' }]
+    }
+  }));
+  assert(allocationItem.status === 201 && earlyOpening.status === 201 && lateOpening.status === 201
+    && allocationBatches.rowCount === 2 && allocationRequest.status === 201,
+  'Automatic allocation fixtures use two registered PostgreSQL receipt batches');
+  const autoIssuePayload = {
+    createToken: randomUUID(),
+    mrNumber: allocationMrNumber,
+    receiver: { name: 'Isolated Store Employee', employeeId: `EMP-${suffix}`, acknowledged: true },
+    issueQtyById: { [allocationItemCode]: 7 },
+    batchInfo: {}
+  };
+  const autoIssueResponses = await Promise.all([
+    api('/api/store/issue', json('POST', autoIssuePayload)),
+    api('/api/store/issue', json('POST', autoIssuePayload))
+  ]);
+  const autoIssueResult = autoIssueResponses.find((result) => result.status === 201);
+  const autoIssueNumber = autoIssueResult?.body.record?.issueNumber || '';
+  if (autoIssueNumber) additionalIssueNumbers.push(autoIssueNumber);
+  const recordedAllocations = autoIssueResult?.body.record?.items?.[0]?.batchAllocations || [];
+  const autoLedger = await pool.query(
+    "SELECT batch_no,quantity FROM stock_ledger_entries WHERE source_doc_ref=$1 AND movement_type='OUT' ORDER BY id",
+    [autoIssueNumber]
+  );
+  const afterAutoAllocation = await pool.query(
+    `SELECT i.current_qty,b.batch_number,b.available_qty
+       FROM inventory_items i JOIN inventory_batches b ON b.item_code=i.item_code
+      WHERE i.item_code=$1 ORDER BY b.expiry_date,b.batch_number`,
+    [allocationItemCode]
+  );
+  assert(autoIssueResponses.filter((result) => result.status === 201).length === 1
+    && autoIssueResponses.filter((result) => result.status === 200 && result.body.duplicate).length === 1
+    && recordedAllocations.length === 2
+    && recordedAllocations[0].batchNo === earlyBatchNo && Number(recordedAllocations[0].quantity) === 3
+    && recordedAllocations[1].batchNo === lateBatchNo && Number(recordedAllocations[1].quantity) === 4,
+  'Omitting the batch allocates by FEFO across batches and safely deduplicates concurrent submissions');
+  assert(autoLedger.rowCount === 2
+    && autoLedger.rows[0].batch_no === earlyBatchNo && Number(autoLedger.rows[0].quantity) === 3
+    && autoLedger.rows[1].batch_no === lateBatchNo && Number(autoLedger.rows[1].quantity) === 4
+    && Number(afterAutoAllocation.rows[0]?.current_qty) === 2
+    && Number(afterAutoAllocation.rows[0]?.available_qty) === 0
+    && Number(afterAutoAllocation.rows[1]?.available_qty) === 2
+    && afterAutoAllocation.rows.every((row) => Number(row.available_qty) >= 0),
+  'Automatic allocation records each batch movement and keeps item and batch balances non-negative');
+
+  const lateBatch = allocationBatches.rows.find((row) => row.batch_number === lateBatchNo);
+  const selectedBatchIssue = await api('/api/store/issue', json('POST', {
+    createToken: randomUUID(),
+    mrNumber: allocationMrNumber,
+    receiver: { name: 'Isolated Store Employee', employeeId: `EMP-${suffix}`, acknowledged: true },
+    issueQtyById: { [allocationItemCode]: 2 },
+    batchInfo: {
+      [allocationItemCode]: {
+        receiptBatchId: lateBatch.id,
+        batchNo: lateBatch.batch_number,
+        lotNumber: lateBatch.lot_number
+      }
+    }
+  }));
+  const selectedBatchIssueNumber = selectedBatchIssue.body.record?.issueNumber || '';
+  if (selectedBatchIssueNumber) additionalIssueNumbers.push(selectedBatchIssueNumber);
+  const afterSelectedBatchIssue = await pool.query(
+    `SELECT i.current_qty,b.available_qty
+       FROM inventory_items i JOIN inventory_batches b ON b.item_code=i.item_code
+      WHERE i.item_code=$1 AND b.batch_number=$2`,
+    [allocationItemCode, lateBatchNo]
+  );
+  assert(selectedBatchIssue.status === 201
+    && selectedBatchIssue.body.record.items[0].batchAllocations.length === 1
+    && selectedBatchIssue.body.record.items[0].batchAllocations[0].batchId === lateBatch.id
+    && Number(afterSelectedBatchIssue.rows[0]?.current_qty) === 0
+    && Number(afterSelectedBatchIssue.rows[0]?.available_qty) === 0,
+  'An explicitly selected receipt batch continues to issue and update its own balance');
+
+  const insufficientItem = await api('/api/inventory/items', json('POST', {
+    data: { itemCode: insufficientItemCode, materialName: `Insufficient stock ${suffix}`, unit: 'Nos', location: 'Unassigned' }
+  }));
+  const insufficientOpening = await api('/api/inventory/opening-stock', json('POST', {
+    idempotencyKey: `opening-${randomUUID()}`, itemCode: insufficientItemCode, quantity: 3,
+    batchNo: `SHORT-${suffix}`, lotNumber: `LOT-SHORT-${suffix}`,
+    location: 'Unassigned', reason: 'Insufficient stock fixture'
+  }));
+  const insufficientRequest = await api('/api/store/requests', json('POST', {
+    data: {
+      mrNumber: insufficientMrNumber, date: new Date().toISOString().slice(0, 10),
+      department: 'Production', requestedBy: 'Isolated Tester', status: 'Submitted',
+      items: [{ materialId: insufficientItemCode, materialName: `Insufficient stock ${suffix}`, requiredQty: 5, unit: 'Nos' }]
+    }
+  }));
+  const insufficientIssue = await api('/api/store/issue', json('POST', {
+    createToken: randomUUID(),
+    mrNumber: insufficientMrNumber,
+    receiver: { name: 'Isolated Store Employee', employeeId: `EMP-${suffix}`, acknowledged: true },
+    issueQtyById: { [insufficientItemCode]: 4 },
+    batchInfo: {}
+  }));
+  const afterInsufficientIssue = await pool.query(
+    `SELECT i.current_qty,b.available_qty
+       FROM inventory_items i JOIN inventory_batches b ON b.item_code=i.item_code
+      WHERE i.item_code=$1`,
+    [insufficientItemCode]
+  );
+  assert(insufficientItem.status === 201 && insufficientOpening.status === 201
+    && insufficientRequest.status === 201 && insufficientIssue.status === 400
+    && Number(afterInsufficientIssue.rows[0]?.current_qty) === 3
+    && Number(afterInsufficientIssue.rows[0]?.available_qty) === 3,
+  'Insufficient total stock is rejected without changing item or batch balances');
 
   const overReturn = await api('/api/store/returns', json('POST', { returnNumber: `SR-OVER-${suffix}`, issueNumber, receiver: { name: 'Isolated Store Employee', employeeId: `EMP-${suffix}`, acknowledged: true }, returnItems: [{ materialId: itemCode, quantity: 99 }] }));
   assert(overReturn.status === 400, 'Return beyond issued quantity is rejected');
@@ -198,6 +341,10 @@ try {
   const stockAfterReturn = await pool.query('SELECT current_qty FROM inventory_items WHERE item_code=$1', [itemCode]);
   const returnLedger = await pool.query("SELECT id FROM stock_ledger_entries WHERE source_doc_ref=$1 AND movement_type='RETURN'", [returnNumber]);
   assert(Number(stockAfterReturn.rows[0].current_qty) === 17 && returnLedger.rowCount === 1, 'Return restores stock exactly once in the central ledger');
+  const availabilityAfterReturn = await api(`/api/production/inventory-availability?search=${encodeURIComponent(itemCode)}`);
+  const returnedRow = availabilityAfterReturn.body.records?.find((row) => row.item_code === itemCode);
+  assert(availabilityAfterReturn.status === 200 && Number(returnedRow?.current_qty) === 17 && Number(returnedRow?.availableQty) === 17,
+    'material return restores the quantity reported by the availability API');
   const audit = await api(`/api/store/audit?issueNumber=${encodeURIComponent(issueNumber)}`);
   assert(audit.status === 200 && (audit.body.records || []).some((row) => row.action === 'MATERIAL_ISSUE'), 'Store audit history is durable');
 
@@ -509,21 +656,19 @@ try {
     [
       [transferNumber, rejectedTransferNumber, batchTransferNumber, ...competingTransferNumbers,
         verificationNumber, staleVerificationNumber, batchVerificationNumber, rejectedVerificationNumber].filter(Boolean),
-      [itemCode, expiryItemCode, concurrencyItemCode],
+      [itemCode, expiryItemCode, concurrencyItemCode, allocationItemCode, insufficientItemCode],
       mrNumber
     ]
   );
-  await pool.query('DELETE FROM material_issue_audit WHERE issue_number=$1', [issueNumber]);
+  await pool.query('DELETE FROM material_issue_audit WHERE issue_number=ANY($1::text[])', [[issueNumber, ...additionalIssueNumbers]]);
   await pool.query('DELETE FROM job_card_audit WHERE job_card_number=$1', [jobCardNumber]);
   await pool.query('DELETE FROM job_card_items WHERE job_card_number=$1', [jobCardNumber]);
   await pool.query('DELETE FROM job_card_operations WHERE job_card_number=$1', [jobCardNumber]);
   await pool.query('DELETE FROM job_cards WHERE job_card_number=$1', [jobCardNumber]);
   await pool.query('DELETE FROM store_returns WHERE return_number=$1', [returnNumber]);
-  await pool.query('DELETE FROM store_issues WHERE issue_number=$1', [issueNumber]);
-  await pool.query('DELETE FROM material_requests WHERE mr_number IN ($1,$2)', [mrNumber, legacyNumber]);
-  await pool.query('DELETE FROM inventory_items WHERE item_code=$1', [itemCode]);
-  await pool.query('DELETE FROM inventory_items WHERE item_code=$1', [expiryItemCode]);
-  await pool.query('DELETE FROM inventory_items WHERE item_code=$1', [concurrencyItemCode]);
+  await pool.query('DELETE FROM store_issues WHERE issue_number=ANY($1::text[])', [[issueNumber, ...additionalIssueNumbers]]);
+  await pool.query('DELETE FROM material_requests WHERE mr_number=ANY($1::text[])', [[mrNumber, legacyNumber, allocationMrNumber, insufficientMrNumber]]);
+  await pool.query('DELETE FROM inventory_items WHERE item_code=ANY($1::text[])', [[itemCode, expiryItemCode, concurrencyItemCode, allocationItemCode, insufficientItemCode]]);
   await pool.query("UPDATE erp_state SET data=(SELECT COALESCE(jsonb_agg(item),'[]'::jsonb) FROM jsonb_array_elements(data) item WHERE item->>'mrNumber'<> $1) WHERE storage_key='materialRequests'", [legacyNumber]);
   await stop(); await pool.end();
 }

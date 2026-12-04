@@ -36,16 +36,27 @@ put('customerInvoiceHistory', [{ reference: 'INV-WORKFLOW-001', payload: sourceI
 
 const vite = await createServer({ server: { middlewareMode: true }, appType: 'custom' });
 try {
-  const [{ getFullProjectData }, { default: WorkflowNavigator }] = await Promise.all([
+  const [{ getFullProjectData, setProjectAuthorityData }, { default: WorkflowNavigator }, { cacheJobCards }] = await Promise.all([
     vite.ssrLoadModule('/src/utils/projectTracker.js'),
-    vite.ssrLoadModule('/src/components/WorkflowNavigator.jsx')
+    vite.ssrLoadModule('/src/components/WorkflowNavigator.jsx'),
+    vite.ssrLoadModule('/src/services/productionAuthorityCache.js')
   ]);
+  setProjectAuthorityData({
+    enquiries: JSON.parse(localStorage.getItem('projectRequests') || '[]'),
+    salesOrders: JSON.parse(localStorage.getItem('salesOrderHistory') || '[]'),
+    deliveryChallans: JSON.parse(localStorage.getItem('deliveryChallanHistory') || '[]'),
+    customerInvoices: JSON.parse(localStorage.getItem('customerInvoiceHistory') || '[]')
+  });
   const render = () => renderToStaticMarkup(React.createElement(
     MemoryRouter,
     null,
     React.createElement(WorkflowNavigator, { projectId, currentStage: 'enquiry', sourceDocument: sourceInvoice })
   ));
-  const setJobCard = (record) => put('productionJobCards', record ? [record] : []);
+  const setJobCard = (record) => {
+    const rows = record ? [record] : [];
+    put('productionJobCards', rows);
+    cacheJobCards(rows);
+  };
   const htmlForJobCard = (record) => {
     setJobCard(record);
     const data = getFullProjectData(projectId, sourceInvoice);

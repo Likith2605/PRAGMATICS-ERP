@@ -1,6 +1,8 @@
 import express from 'express';
 import { getPool } from './database.js';
 import { findChangedContactValidationError } from '../shared/fieldValidation.js';
+import { hasInitialQualityCheckApprovalValues, hasQualityCheckApprovalChanges, isPendingQualityCheckData } from '../shared/qualityCheckPermissions.js';
+import { requireCurrentResetEpoch } from './dataResetEpoch.js';
 import { hasPermissionForRole } from './departmentAccess.js';
 
 /**
@@ -22,6 +24,7 @@ import { hasPermissionForRole } from './departmentAccess.js';
  */
 
 const router = express.Router();
+router.use(requireCurrentResetEpoch);
 
 // Whitelist: only module-owned list keys live here (one authority per module).
 const RECORD_KEYS = new Set([
@@ -33,6 +36,14 @@ const RECORD_KEYS = new Set([
     'soMaterialAvailabilityChecks'
 ]);
 
+// These records are retained by design. A client omitting an id from its cache
+// is never a delete request; cancellations/reversals must go through the owning
+// workflow and are saved as reasoned status changes.
+const CONTROLLED_WORKFLOW_DELETE_KEYS = new Set([
+    'stockTransactions', 'productionDispatchRequests', 'materialArrivals',
+    'qualityChecks', 'rejectionReports', 'soMaterialAvailabilityChecks'
+]);
+
 const SAFE_KEY = /^[A-Za-z][A-Za-z0-9_]{0,60}$/;
 const SAFE_ID = /^[A-Za-z0-9._:-]{1,120}$/;
 const MAX_ITEM_BYTES = Number(process.env.MAX_RECORD_ITEM_BYTES || 2 * 1024 * 1024);
@@ -40,8 +51,15 @@ const MAX_ITEMS_PER_PUT = Number(process.env.MAX_RECORD_ITEMS || 2000);
 
 const badRequest = (message) => Object.assign(new Error(message), { status: 400 });
 const admin = (req) => req.user?.roleKey === 'admin' || req.user?.role === 'Administrator';
+const hasProductionQcManage = (req) => hasPermissionForRole(req.user?.roleKey, 'production.qc.manage', req.user?.rolePermissions);
+const hasReceiptCreate = (req) => hasPermissionForRole(req.user?.roleKey, 'receipt.create', req.user?.rolePermissions);
 const requireRecordPermission = (req, res, key, mutation = false) => {
     if (admin(req)) return true;
+    if (key === 'qualityChecks' && mutation) {
+        if (hasProductionQcManage(req) || hasReceiptCreate(req)) return true;
+        res.status(403).json({ error: 'Requires permission: production.qc.manage (or receipt.create for pending Quality Checks).' });
+        return false;
+    }
     const required = key === 'inventoryItems'
         ? (mutation ? ['inventory.adjust'] : ['inventory.view'])
         : key === 'stockTransactions'
@@ -56,10 +74,22 @@ const requireRecordPermission = (req, res, key, mutation = false) => {
                         ? (mutation ? ['rejection.forward','receipt.create'] : ['rejection.view','receipt.view'])
                         : (mutation ? ['job_card.dispatch_request','delivery.create'] : ['job_card.view','delivery.view']);
     if (!hasPermissionForRole(req.user?.roleKey, required, req.user?.rolePermissions)) {
-        res.status(403).json({ error: 'Your selected department role does not allow this record operation.' });
+        res.status(403).json({ error: `Requires one of these permissions: ${required.join(', ')}.` });
         return false;
     }
     return true;
+};
+
+const assertPendingQualityCheckWrite = (before, after) => {
+    if (!isPendingQualityCheckData(after)) {
+        throw Object.assign(new Error('Requires permission: production.qc.manage to approve, partially approve, or reject a Quality Check.'), { status: 403 });
+    }
+    if (before && hasQualityCheckApprovalChanges(before, after)) {
+        throw Object.assign(new Error('Requires permission: production.qc.manage to change Quality Check approval fields.'), { status: 403 });
+    }
+    if (!before && hasInitialQualityCheckApprovalValues(after)) {
+        throw Object.assign(new Error('Requires permission: production.qc.manage to set Quality Check approval fields.'), { status: 403 });
+    }
 };
 
 const isSalesDispatchEditor = (req, key) => key === 'productionDispatchRequests' &&
@@ -176,6 +206,14 @@ router.put('/:key', async(req, res) => {
             }
             const incoming = toVersion(entry.version);
 
+            if (key === 'qualityChecks' && !hasProductionQcManage(req) && !admin(req)) {
+                const currentQc = await client.query(
+                    'SELECT data FROM module_records WHERE storage_key = $1 AND record_id = $2 FOR UPDATE',
+                    [key, id]
+                );
+                assertPendingQualityCheckWrite(currentQc.rows[0]?.data || null, entry.data);
+            }
+
             if (isSalesDispatchEditor(req, key)) {
                 const existing = await client.query('SELECT data FROM module_records WHERE storage_key = $1 AND record_id = $2', [key, id]);
                 if (!existing.rowCount) throw Object.assign(new Error('Sales cannot create Production Dispatch Requests.'), { status: 403 });
@@ -205,6 +243,9 @@ router.put('/:key', async(req, res) => {
                 'SELECT data, version, updated_at, updated_by FROM module_records WHERE storage_key = $1 AND record_id = $2',
                 [key, id]
             );
+            if (key === 'qualityChecks' && !hasProductionQcManage(req) && !admin(req)) {
+                assertPendingQualityCheckWrite(current.rows[0].data, entry.data);
+            }
             const serverVersion = Number(current.rows[0].version);
             const afterData = entry.data;
             const sensitive = sensitiveStatusChange(current.rows[0].data, afterData);
@@ -240,10 +281,11 @@ router.put('/:key', async(req, res) => {
         }
 
         for (const entry of deletes) {
-            if (key === 'stockTransactions' || key === 'productionDispatchRequests' ||
-                key === 'materialArrivals' || key === 'qualityChecks' || key === 'rejectionReports' ||
-                key === 'soMaterialAvailabilityChecks') {
-                throw Object.assign(new Error('This record type must be reversed or cancelled through its controlled workflow; permanent deletion is not allowed.'), { status: 409 });
+            if (CONTROLLED_WORKFLOW_DELETE_KEYS.has(key)) {
+                throw Object.assign(
+                    new Error('This record type must be reversed or cancelled through its controlled workflow; permanent deletion is not allowed.'),
+                    { status: 409, code: 'PROTECTED_DELETE' }
+                );
             }
             if (req.user?.roleKey !== 'admin' && req.user?.role !== 'Administrator') {
                 throw Object.assign(new Error('Administrator access is required to delete shared records.'), { status: 403 });
@@ -274,15 +316,19 @@ router.put('/:key', async(req, res) => {
                 if (Number(item.currentQty || 0) !== 0 || Number(item.reservedQty || 0) !== 0) {
                     throw Object.assign(new Error('Inventory items with stock or reserved quantity cannot be deleted.'), { status: 409 });
                 }
-                const history = await client.query("SELECT data FROM erp_state WHERE storage_key = ANY($1::text[])", [['stockIssueHistory','stockReturnHistory','materialReceipts','purchaseOrders','salesOrders','productionJobCards','inventoryBatches']]);
-                const tx = await client.query("SELECT data FROM module_records WHERE storage_key = ANY($1::text[])", [['stockTransactions','qualityChecks','materialArrivals','rejectionReports']]);
+                const itemCode = String(item.itemCode || item.code || id || '');
+                const [batches, ledger, tx] = await Promise.all([
+                    client.query('SELECT 1 FROM inventory_batches WHERE lower(item_code)=lower($1) LIMIT 1', [itemCode]),
+                    client.query('SELECT 1 FROM stock_ledger_entries WHERE lower(item_code)=lower($1) LIMIT 1', [itemCode]),
+                    client.query("SELECT data FROM module_records WHERE storage_key = ANY($1::text[])", [['stockTransactions','qualityChecks','materialArrivals','rejectionReports']])
+                ]);
                 const needles = [id, item.itemCode, item.code, item.itemName, item.name].filter(Boolean).map(String);
                 const refers = (value, parentKey = '') => {
                     if (Array.isArray(value)) return value.some((v) => refers(v, parentKey));
                     if (!value || typeof value !== 'object') return ['itemid','inventoryitemid','materialid','itemcode','materialcode','itemname','materialname','item'].includes(parentKey.toLowerCase()) && needles.includes(String(value));
                     return Object.entries(value).some(([field, child]) => refers(child, field));
                 };
-                if ([...history.rows.map((row) => row.data), ...tx.rows.map((row) => row.data)].some((value) => refers(value))) {
+                if (batches.rowCount || ledger.rowCount || tx.rows.some((row) => refers(row.data))) {
                     throw Object.assign(new Error('Inventory items referenced by transaction, purchase, sales, production, or quality history cannot be deleted.'), { status: 409 });
                 }
             }

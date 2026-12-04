@@ -2,6 +2,7 @@ import express from 'express';
 import { getPool } from './database.js';
 import { requireAdmin, safeAuditValues } from './auth.js';
 import { money, convertToINR } from '../src/utils/currency.js';
+import { sameCustomer } from '../src/utils/salesOrderCustomerPOs.js';
 
 const router = express.Router();
 const badRequest = (message) => Object.assign(new Error(message), { status: 400 });
@@ -121,29 +122,80 @@ const insertItems = async (client, number, items) => {
     );
   }
 };
+const normalizedLinkValue = (value) => String(value || '').trim().toLowerCase();
+const assertLinkedRecordMatches = (label, projectId, customer, recordProjectId, recordCustomer) => {
+  if (normalizedLinkValue(projectId) !== normalizedLinkValue(recordProjectId)) {
+    throw conflict(`${label} must belong to the selected Project ID.`);
+  }
+  if (!sameCustomer(customer, recordCustomer)) {
+    throw conflict(`${label} must belong to the selected customer.`);
+  }
+};
 const linkedStatus = async (client, req, payload, soNumber) => {
   const quotationRef = String(payload.soDetails?.quotationRef || '').trim();
   const poNumber = String(payload.soDetails?.customerPoNumber || '').trim();
+  const projectId = String(payload.soDetails?.projectId || '').trim();
+  const customer = payload.customerDetails || {};
+  let quoteRow = null;
+  let poRow = null;
+
   if (quotationRef) {
     const quote = await client.query('SELECT * FROM quotations WHERE lower(quotation_number)=lower($1) AND deleted_at IS NULL FOR UPDATE', [quotationRef]);
     if (!quote.rowCount) throw conflict(`Quotation ${quotationRef} is not available in PostgreSQL. Review/import it before conversion.`);
-    if (/^(converted|invoiced)/i.test(String(quote.rows[0].balance_status || ''))) throw conflict(`Quotation ${quotationRef} is already converted or invoiced.`);
-    const status = `Converted (${soNumber})`;
-    const payloadAfter = { ...quote.rows[0].payload, balanceStatus: status };
-    await client.query('UPDATE quotations SET balance_status=$2,payload=$3::jsonb,version=version+1,updated_at=now(),updated_by=$4 WHERE quotation_number=$1', [quote.rows[0].quotation_number, status, JSON.stringify(payloadAfter), req.user.email]);
-    await audit(client, req, { number: quotationRef, action: 'CONVERT_TO_SALES_ORDER', before: quote.rows[0].payload, after: payloadAfter, reason: soNumber });
+    quoteRow = quote.rows[0];
+    const quotePayload = quoteRow.payload || {};
+    assertLinkedRecordMatches(
+      `Quotation ${quotationRef}`,
+      projectId,
+      customer,
+      quoteRow.project_id || quotePayload.quotationDetails?.projectId,
+      {
+        customerName: quotePayload.customerDetails?.customerName || quoteRow.customer_name,
+        companyName: quotePayload.customerDetails?.companyName || quoteRow.company_name,
+        gstNumber: quotePayload.customerDetails?.gstNumber || quotePayload.customerDetails?.gstin,
+        customerCode: quotePayload.customerDetails?.customerCode || quotePayload.customerDetails?.customerId
+      }
+    );
+    if (/^(converted|invoiced)/i.test(String(quoteRow.balance_status || ''))) throw conflict(`Quotation ${quotationRef} is already converted or invoiced.`);
   }
   if (poNumber) {
     const po = await client.query('SELECT * FROM customer_purchase_orders WHERE lower(po_number)=lower($1) AND deleted_at IS NULL FOR UPDATE', [poNumber]);
     if (!po.rowCount) throw conflict(`Customer PO ${poNumber} is not available in PostgreSQL. Review/import it before conversion.`);
-    if (/^Converted/i.test(String(po.rows[0].status || ''))) throw conflict(`Customer PO ${poNumber} has already been converted.`);
+    poRow = po.rows[0];
+    const poPayload = poRow.header_data || {};
+    assertLinkedRecordMatches(
+      `Customer PO ${poNumber}`,
+      projectId,
+      customer,
+      poPayload.poDetails?.projectId,
+      {
+        customerName: poPayload.customerDetails?.customerName || poRow.customer_name,
+        companyName: poPayload.customerDetails?.companyName || '',
+        gstNumber: poPayload.customerDetails?.gstNumber || poPayload.customerDetails?.gstin,
+        customerCode: poPayload.customerDetails?.customerCode || poPayload.customerDetails?.customerId
+      }
+    );
+    if (/^(converted|cancelled|canceled)\b/i.test(String(poRow.status || ''))) throw conflict(`Customer PO ${poNumber} is not available for conversion.`);
+    const poQuotationRef = String(poPayload.poDetails?.quotationRef || '').trim();
+    if (poQuotationRef && normalizedLinkValue(poQuotationRef) !== normalizedLinkValue(quotationRef)) {
+      throw conflict(`Customer PO ${poNumber} is linked to Quotation ${poQuotationRef}.`);
+    }
+  }
+
+  if (quoteRow) {
+    const status = `Converted (${soNumber})`;
+    const payloadAfter = { ...quoteRow.payload, balanceStatus: status };
+    await client.query('UPDATE quotations SET balance_status=$2,payload=$3::jsonb,version=version+1,updated_at=now(),updated_by=$4 WHERE quotation_number=$1', [quoteRow.quotation_number, status, JSON.stringify(payloadAfter), req.user.email]);
+    await audit(client, req, { number: quotationRef, action: 'CONVERT_TO_SALES_ORDER', before: quoteRow.payload, after: payloadAfter, reason: soNumber });
+  }
+  if (poRow) {
     const status = `Converted (${soNumber})`;
     await client.query(
       `UPDATE customer_purchase_orders SET status=$2,
        header_data=jsonb_set(header_data,'{poDetails,poStatus}',to_jsonb($2::text),true),
-       version=version+1,updated_at=now() WHERE id=$1`, [po.rows[0].id, status]
+       version=version+1,updated_at=now() WHERE id=$1`, [poRow.id, status]
     );
-    await audit(client, req, { number: poNumber, action: 'CONVERT_TO_SALES_ORDER', before: po.rows[0].header_data, after: { ...po.rows[0].header_data, status }, reason: soNumber });
+    await audit(client, req, { number: poNumber, action: 'CONVERT_TO_SALES_ORDER', before: poRow.header_data, after: { ...poRow.header_data, status }, reason: soNumber });
   }
 };
 
@@ -158,62 +210,6 @@ router.get('/', async (_req, res) => {
     records.push(view(row, itemRows.rows));
   }
   res.json({ records });
-});
-router.get('/migration-preview', requireAdmin, async (_req, res) => {
-  const pool = getPool();
-  const [legacy, current] = await Promise.all([
-    pool.query("SELECT data FROM erp_state WHERE storage_key='salesOrderHistory'"),
-    pool.query('SELECT so_number,payload,deleted_at FROM sales_orders')
-  ]);
-  const records = Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : [];
-  const byId = new Map(current.rows.map((row) => [row.so_number.toLowerCase(), row]));
-  const eligible = [], existing = [], conflicts = [], deleted = [], seen = new Set();
-  for (const item of records) {
-    const payload = item?.payload;
-    const number = String(payload?.soDetails?.soNumber || item?.reference || '').trim();
-    if (!number || seen.has(number.toLowerCase())) { if (number) conflicts.push({ number, reason: 'Duplicate legacy ID' }); continue; }
-    seen.add(number.toLowerCase());
-    const currentRow = byId.get(number.toLowerCase());
-    if (currentRow?.deleted_at) deleted.push({ number });
-    else if (currentRow) {
-      const server = typeof currentRow.payload === 'string' ? JSON.parse(currentRow.payload) : currentRow.payload;
-      (JSON.stringify(server) === JSON.stringify(payload) ? existing : conflicts).push({ number });
-    } else {
-      try { validPayload(payload); eligible.push({ number, payload }); }
-      catch (error) { conflicts.push({ number, reason: error.message }); }
-    }
-  }
-  res.json({ eligible, existing, conflicts, deleted, counts: { eligible: eligible.length, existing: existing.length, conflicts: conflicts.length, deleted: deleted.length } });
-});
-router.post('/migration-preview/import-missing', requireAdmin, async (req, res) => {
-  const records = Array.isArray(req.body?.records) ? req.body.records : [];
-  if (!records.length || records.length > 1000) throw badRequest('Select between 1 and 1000 Sales Orders to import.');
-  const client = await getPool().connect();
-  try {
-    await client.query('BEGIN');
-    const imported = [], conflicts = [];
-    for (const payload of records) {
-      const number = validPayload(payload);
-      await client.query("SELECT pg_advisory_xact_lock(hashtext('sales-order:' || $1))", [number]);
-      const exists = await client.query('SELECT deleted_at FROM sales_orders WHERE so_number=$1 FOR UPDATE', [number]);
-      if (exists.rowCount) { conflicts.push({ number, reason: exists.rows[0].deleted_at ? 'Deleted ID is protected' : 'Record already exists' }); continue; }
-      const details = payload.soDetails || {}, customer = payload.customerDetails || {};
-      const currency = String(details.currency || 'INR');
-      const total = finite(payload.totals?.grandTotal);
-      const amountINR = convertToINR(total, currency, details.exchangeRate);
-      await client.query(
-        `INSERT INTO sales_orders (so_number,so_date,customer_name,project_id,quotation_ref,customer_po_number,status,currency,grand_total,amount_inr,payload,created_by,updated_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$12)`,
-        [number, details.soDate, customer.customerName || customer.companyName, details.projectId || '', details.quotationRef || '', details.customerPoNumber || '', details.orderStatus || 'Confirmed', currency, total, amountINR, JSON.stringify(payload), req.user.email]
-      );
-      await insertItems(client, number, payload.items);
-      await audit(client, req, { number, action: 'IMPORT', after: payload, reason: 'Admin-confirmed legacy Sales Order import' });
-      imported.push(number);
-    }
-    await client.query('COMMIT');
-    res.json({ imported, conflicts });
-  } catch (error) { await client.query('ROLLBACK'); throw error; }
-  finally { client.release(); }
 });
 router.get('/:number', async (req, res) => {
   const result = await getPool().query('SELECT * FROM sales_orders WHERE so_number=$1 AND deleted_at IS NULL', [String(req.params.number || '')]);
@@ -296,13 +292,16 @@ router.delete('/:number', requireAdmin, async (req, res) => {
     const current = await client.query('SELECT * FROM sales_orders WHERE so_number=$1 AND deleted_at IS NULL FOR UPDATE', [number]);
     if (!current.rowCount) throw Object.assign(new Error('Sales Order not found.'), { status: 404 });
     if (Number(current.rows[0].version) !== version) throw conflict('Sales Order changed on the server. Reload before deleting.', view(current.rows[0]));
-    const [linked, linkedModuleRecords] = await Promise.all([
-      client.query("SELECT storage_key,data FROM erp_state WHERE storage_key=ANY($1::text[])", [['deliveryChallanHistory','customerInvoiceHistory','exportInvoiceHistory','productionJobCards']]),
+    const [deliveries, invoices, exportInvoices, jobCards, linkedModuleRecords] = await Promise.all([
+      client.query('SELECT 1 FROM delivery_challans WHERE lower(sales_order_ref)=lower($1) AND deleted_at IS NULL LIMIT 1', [number]),
+      client.query('SELECT 1 FROM customer_invoices WHERE lower(sales_order_ref)=lower($1) AND deleted_at IS NULL LIMIT 1', [number]),
+      client.query('SELECT 1 FROM export_invoices WHERE lower(source_sales_order)=lower($1) AND deleted_at IS NULL LIMIT 1', [number]),
+      client.query('SELECT 1 FROM job_cards WHERE lower(so_number)=lower($1) AND deleted_at IS NULL LIMIT 1', [number]),
       client.query('SELECT data FROM module_records')
     ]);
     const needle = number.toLowerCase();
     const hasRef = (value) => typeof value === 'string' ? value.trim().toLowerCase() === needle : Array.isArray(value) ? value.some(hasRef) : value && typeof value === 'object' ? Object.values(value).some(hasRef) : false;
-    if (linked.rows.some((row) => hasRef(row.data)) || linkedModuleRecords.rows.some((row) => hasRef(row.data))) throw conflict('Sales Order is referenced by a delivery, invoice, or production record and cannot be moved to the Recycle Bin.');
+    if (deliveries.rowCount || invoices.rowCount || exportInvoices.rowCount || jobCards.rowCount || linkedModuleRecords.rows.some((row) => hasRef(row.data))) throw conflict('Sales Order is referenced by a delivery, invoice, or production record and cannot be moved to the Recycle Bin.');
     const reason = String(req.body?.reason || '').trim();
     await client.query('UPDATE sales_orders SET deleted_at=now(),deleted_by=$2,delete_reason=$3,version=version+1,updated_at=now(),updated_by=$2 WHERE so_number=$1', [number, req.user.email, reason]);
     await audit(client, req, { number, action: 'SOFT_DELETE', before: current.rows[0].payload, reason });

@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import Sidebar from './components/Sidebar.jsx';
 import Header from './components/Header.jsx';
+import ErrorBoundary from './components/ErrorBoundary.jsx';
 import LoginPage, { getStoredAuth } from './pages/LoginPage.jsx';
-import { hasAnyPermission } from './utils/permissions.js';
+import { hasAnyPermission, hasPermission } from './utils/permissions.js';
 import { authHeaders, setStoredAuth } from './utils/auth.js';
 import { homePathFor } from './utils/roleNavigation.js';
 import DashboardPage from './pages/DashboardPage.jsx';
@@ -21,7 +22,6 @@ import InventoryPage from './pages/InventoryPage.jsx';
 import StoreInventoryPage from './pages/StoreInventoryPage.jsx';
 import EmployeeMasterPage from './pages/EmployeeMasterPage.jsx';
 import MachineMasterPage from './pages/MachineMasterPage.jsx';
-import MasterDataPage from './pages/MasterDataPage.jsx';
 import ProductionMaterialRequestsPage from './pages/ProductionMaterialRequestsPage.jsx';
 import BOMPage from './pages/BOMPage.jsx';
 import StoreMaterialRequestsPage from './pages/StoreMaterialRequestsPage.jsx';
@@ -36,6 +36,7 @@ import DeliveryChallanPage from './pages/DeliveryChallanPage.jsx';
 import VendorEnquiryPage from './pages/VendorEnquiryPage.jsx';
 import VendorEnquiryPreviewPage from './pages/VendorEnquiryPreviewPage.jsx';
 import VendorQuotationPage from './pages/VendorQuotationPage.jsx';
+import VendorQuotationReviewPage from './pages/VendorQuotationReviewPage.jsx';
 import VendorQuotationPreviewPage from './pages/VendorQuotationPreviewPage.jsx';
 import VendorMasterPage from './pages/VendorMasterPage.jsx';
 import HTOutsourcePage from './pages/HTOutsourcePage.jsx';
@@ -83,8 +84,14 @@ import { pullRecordsFromServer, startRecordsSync } from './services/recordsSync.
 import SyncStatusBar from './components/SyncStatusBar.jsx';
 import { installContactValidation } from './utils/installContactValidation.js';
 import { hydrateProjectAuthorityData } from './utils/projectTracker.js';
-import { hydrateSalesOrderAuthority } from './utils/workflowService.js';
-import { hydrateInventoryBatchAuthority, hydrateInventoryItemAuthority } from './utils/storeService.js';
+import { hydrateAddableMasterAuthority } from './utils/addableMasters.js';
+import { hydrateDebitNoteAuthority, hydrateSalesOrderAuthority } from './utils/workflowService.js';
+import { notifyBusinessDataResetEpochChange, reconcileBusinessDataResetEpoch } from './services/dataResetEpoch.js';
+import {
+  clearInventoryAuthorityCache,
+  hydrateInventoryBatchAuthority,
+  hydrateInventoryItemAuthority
+} from './utils/storeService.js';
 import './styles/quotation.css';
 import './styles/erp-theme.css';
 import './styles/ballooning-tailwind.css';
@@ -147,6 +154,11 @@ const Guard = ({ perm, children }) => {
   return <Navigate to={homePathFor(getStoredAuth())} replace />;
 };
 
+const RouteErrorBoundary = ({ children }) => {
+  const location = useLocation();
+  return <ErrorBoundary key={location.key}>{children}</ErrorBoundary>;
+};
+
 // Scopes every selector of styles/ballooning-tailwind.css to this wrapper so
 // the ballooning pages keep their original look without touching ERP styles.
 const BalloonScope = ({ flush = false, children }) => (
@@ -155,13 +167,30 @@ const BalloonScope = ({ flush = false, children }) => (
   </div>
 );
 
+const hydrateAccessibleProductionAuthority = async () => {
+  const requests = [];
+  if (hasAnyPermission(['job_card.view', 'job_card.create', 'production.view'])) requests.push(listJobCards());
+  if (hasAnyPermission(['production.view', 'material_request.create'])) requests.push(listBoms());
+  if (hasAnyPermission(['production.requirement.manage', 'production.view', 'job_card.view', 'store.module'])) requests.push(listRequirements());
+  await Promise.all(requests);
+};
+
 function App() {
   const [auth, setAuth] = useState(() => getStoredAuth());
   const [erpReady, setErpReady] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [masterDataError, setMasterDataError] = useState('');
+  const reportMasterDataLoadError = (label, error) => {
+    if (error?.status === 403) return;
+    setMasterDataError(`${label}: ${error?.message || 'Request failed.'}`);
+  };
 
   useEffect(() => installContactValidation(), []);
+  useEffect(() => {
+    const reloadAfterReset = () => window.location.reload();
+    window.addEventListener('erp-data-reset-epoch-changed', reloadAfterReset);
+    return () => window.removeEventListener('erp-data-reset-epoch-changed', reloadAfterReset);
+  }, []);
   useEffect(() => {
     const showAuditError = (event) => window.alert(event.detail?.message || 'Audit event could not be saved.');
     window.addEventListener('erp-audit-write-error', showAuditError);
@@ -174,6 +203,20 @@ function App() {
     let permissionRefreshTimer = null;
 
     const initializeERP = async () => {
+      const saved = getStoredAuth();
+      let verifiedSession = null;
+      if (saved?.token) {
+        try {
+          const base = window.location.port === '5173' ? `http://${window.location.hostname || 'localhost'}:3001/api` : '/api';
+          const check = await fetch(`${base}/auth/me`, { headers: authHeaders() });
+          if (!check.ok) throw new Error('Session expired');
+          verifiedSession = await check.json();
+          await reconcileBusinessDataResetEpoch(verifiedSession.resetEpoch);
+        } catch (error) {
+          console.warn('ERP session could not be verified before cache synchronization.', error.message);
+        }
+      }
+
       // localStorage is a single ~5 MB quota shared by every module; reclaim
       // space from old derived data before anything else writes to it.
       enforceStorageBudget();
@@ -187,50 +230,65 @@ function App() {
       migrateWorkflowRecords();
 
       if (disposed) return;
-      const saved = getStoredAuth();
-      if (saved?.token) {
+      if (saved?.token && verifiedSession) {
         try {
-          const base = window.location.port === '5173' ? `http://${window.location.hostname || 'localhost'}:3001/api` : '/api';
-          const check = await fetch(`${base}/auth/me`, { headers: authHeaders() });
-          if (!check.ok) throw new Error('Session expired');
-          const session = await check.json();
-          const verified = { ...session.user, token: saved.token, expiresAt: saved.expiresAt };
+          const verified = { ...verifiedSession.user, token: saved.token, expiresAt: saved.expiresAt };
           localStorage.setItem('erp_auth', JSON.stringify(verified));
           try {
             await getCompanySettings();
             setMasterDataError('');
           } catch (error) {
-            setMasterDataError(`Company settings could not be loaded from PostgreSQL: ${error.message}`);
+            reportMasterDataLoadError('Company settings could not be loaded from PostgreSQL', error);
           }
           try {
-            await Promise.all([listJobCards(), listBoms(), listRequirements()]);
+            await hydrateAccessibleProductionAuthority();
           } catch (error) {
-            setMasterDataError(`Production authority could not be loaded from PostgreSQL: ${error.message}`);
+            reportMasterDataLoadError('Production authority could not be loaded from PostgreSQL', error);
           }
           try {
-            await Promise.all([hydrateProjectAuthorityData(), hydrateSalesOrderAuthority(), hydrateInventoryItemAuthority(), hydrateInventoryBatchAuthority()]);
+            await hydrateAddableMasterAuthority();
           } catch (error) {
-            setMasterDataError(`ERP PostgreSQL authority data could not be loaded: ${error.message}`);
+            reportMasterDataLoadError('Unit and category masters could not be loaded from PostgreSQL', error);
           }
-          try {
-            await hydrateProjectAuthorityData();
-          } catch (error) {
-            setMasterDataError(`Project Sales Order and Customer Invoice authority could not be loaded from PostgreSQL: ${error.message}`);
+          if (hasPermission('inventory.view')) {
+            try {
+              await Promise.all([hydrateInventoryItemAuthority(), hydrateInventoryBatchAuthority()]);
+            } catch (error) {
+              reportMasterDataLoadError('ERP PostgreSQL authority data could not be loaded', error);
+            }
           }
-          try {
-            await hydrateSalesOrderAuthority();
-          } catch (error) {
-            setMasterDataError(`Sales Order workflow authority could not be loaded from PostgreSQL: ${error.message}`);
+          if (hasPermission('sales_order.view') && hasPermission('invoice.view')) {
+            try {
+              await hydrateProjectAuthorityData();
+            } catch (error) {
+              reportMasterDataLoadError('Project lifecycle authority could not be loaded from PostgreSQL', error);
+            }
           }
-          try {
-            await hydrateInventoryBatchAuthority();
-          } catch (error) {
-            setMasterDataError(`Inventory batch authority could not be loaded from PostgreSQL: ${error.message}`);
+          if (hasPermission('sales_order.view')) {
+            try {
+              await hydrateSalesOrderAuthority();
+            } catch (error) {
+              reportMasterDataLoadError('Sales Order workflow authority could not be loaded from PostgreSQL', error);
+            }
           }
-          try {
-            await hydrateInventoryItemAuthority();
-          } catch (error) {
-            setMasterDataError(`Inventory Item Master could not be loaded from PostgreSQL: ${error.message}`);
+          if (hasPermission('debitnote.view')) {
+            try {
+              await hydrateDebitNoteAuthority();
+            } catch (error) {
+              reportMasterDataLoadError('Debit Note relationship authority could not be loaded from PostgreSQL', error);
+            }
+          }
+          if (hasPermission('inventory.view')) {
+            try {
+              await hydrateInventoryBatchAuthority();
+            } catch (error) {
+              reportMasterDataLoadError('Inventory batch authority could not be loaded from PostgreSQL', error);
+            }
+            try {
+              await hydrateInventoryItemAuthority();
+            } catch (error) {
+              reportMasterDataLoadError('Inventory Item Master could not be loaded from PostgreSQL', error);
+            }
           }
           setAuth(verified);
           await syncERPState();
@@ -242,6 +300,7 @@ function App() {
           setAuth(null);
         }
       } else {
+        if (saved?.token) localStorage.removeItem('erp_auth');
         clearMasterCaches();
         clearProductionAuthorityCaches();
         setAuth(null);
@@ -258,6 +317,10 @@ function App() {
         const response = await fetch(`${base}/auth/me`, { headers: authHeaders() });
         if (!response.ok || disposed) return;
         const payload = await response.json();
+        if (await reconcileBusinessDataResetEpoch(payload.resetEpoch)) {
+          notifyBusinessDataResetEpochChange();
+          return;
+        }
         const current = getStoredAuth();
         if (!current?.token || current.token !== saved.token) return;
         const verified = { ...current, ...payload.user, token: saved.token, expiresAt: saved.expiresAt };
@@ -277,6 +340,7 @@ function App() {
   }, []);
 
   const handleLoginSuccess = async (authData) => {
+    await reconcileBusinessDataResetEpoch(authData.resetEpoch);
     const nextAuth = { ...authData, activeDepartment: authData.assignments?.length === 1 ? authData.assignments[0].department : '' };
     setStoredAuth(nextAuth);
     clearMasterCaches();
@@ -285,12 +349,17 @@ function App() {
       await getCompanySettings();
       setMasterDataError('');
     } catch (error) {
-      setMasterDataError(`Company settings could not be loaded from PostgreSQL: ${error.message}`);
+      reportMasterDataLoadError('Company settings could not be loaded from PostgreSQL', error);
     }
     try {
-      await Promise.all([listJobCards(), listBoms(), listRequirements()]);
+      await hydrateAccessibleProductionAuthority();
     } catch (error) {
-      setMasterDataError(`Production authority could not be loaded from PostgreSQL: ${error.message}`);
+      reportMasterDataLoadError('Production authority could not be loaded from PostgreSQL', error);
+    }
+    try {
+      await hydrateAddableMasterAuthority();
+    } catch (error) {
+      reportMasterDataLoadError('Unit and category masters could not be loaded from PostgreSQL', error);
     }
     setAuth(nextAuth);
     if (nextAuth.assignments?.length > 1) return;
@@ -311,6 +380,23 @@ function App() {
       const nextAuth = { ...saved, ...payload.user, token: saved.token, expiresAt: saved.expiresAt, activeDepartment: payload.user.department, department: payload.user.department, role: payload.user.role, roleKey: payload.user.roleKey };
       setStoredAuth(nextAuth);
       setAuth(nextAuth);
+      setMasterDataError('');
+      if (hasPermission('inventory.view')) {
+        try {
+          await Promise.all([hydrateInventoryItemAuthority(), hydrateInventoryBatchAuthority()]);
+        } catch (error) {
+          console.warn('Inventory authority could not be refreshed after department switch.', error);
+        }
+      } else {
+        clearInventoryAuthorityCache();
+      }
+      if (hasPermission('debitnote.view')) {
+        try {
+          await hydrateDebitNoteAuthority();
+        } catch (error) {
+          console.warn('Debit Note authority could not be refreshed after department switch.', error);
+        }
+      }
       window.dispatchEvent(new CustomEvent('erp-department-changed', { detail: { department: nextAuth.activeDepartment } }));
       resetERPStateSyncBaseline();
       await syncERPState();
@@ -365,6 +451,7 @@ function App() {
           {masterDataError && <div role="alert" className="form-error">{masterDataError}</div>}
           <Header auth={auth} onDepartmentChange={handleDepartmentChange} onLogout={handleLogout} onMenuToggle={() => setMobileNavOpen((open) => !open)} />
           <main className="main-content">
+            <RouteErrorBoundary>
             <Routes>
               <Route path="/" element={<HomeRoute auth={auth} />} />
               <Route path="/dashboard" element={<HomeRoute auth={auth} />} />
@@ -374,6 +461,7 @@ function App() {
               <Route path="/quotation/preview" element={<Guard perm="sales.quotation"><QuotationPreviewPage /></Guard>} />
               <Route path="/customer-purchase-order" element={<Guard perm="sales.customer_order"><CustomerPurchaseOrderPage /></Guard>} />
               <Route path="/sales-order" element={<Guard perm="sales_order.view"><SalesOrderPage /></Guard>} />
+              <Route path="/production/job-cards/:number" element={<Guard perm="production.view"><ProductionPage /></Guard>} />
               <Route path="/production" element={<Guard perm="production.view"><ProductionPage /></Guard>} />
               <Route path="/inventory" element={<Guard perm="inventory.view"><InventoryPage /></Guard>} />
               <Route path="/store" element={<Navigate to="/inventory" replace />} />
@@ -388,7 +476,7 @@ function App() {
               {/* Store: Items to Review (new workflow). Legacy /store/sales-orders kept as an alias. */}
               <Route path="/store/item-requirements" element={<Guard perm="store.module"><StoreItemRequirementsPage /></Guard>} />
               <Route path="/store/sales-orders" element={<Guard perm="store.module"><StoreItemRequirementsPage /></Guard>} />
-              <Route path="/production/item-requirements" element={<Guard perm="production.requirement.manage"><ProductionItemRequirementsPage /></Guard>} />
+              <Route path="/production/item-requirements" element={<Guard perm={['production.requirement.manage', 'production.view']}><ProductionItemRequirementsPage /></Guard>} />
               <Route
                 path="/purchase-indents"
                 element={<Guard perm={['indent.view', 'indent.create', 'indent.review', 'indent.additional']}><PurchaseIndentsPage /></Guard>}
@@ -426,11 +514,12 @@ function App() {
               <Route path="/ht-outsource" element={<Guard perm={['ht_outsource.view', 'material_request.create', 'purchase.order', 'store.module']}><HTOutsourcePage /></Guard>} />
               <Route path="/employees" element={<Guard perm="employee.view"><EmployeeMasterPage /></Guard>} />
         <Route path="/machines" element={<Guard perm="settings.view"><MachineMasterPage /></Guard>} />
-        <Route path="/master-data" element={<Guard perm={['inventory.view', 'settings.view']}><MasterDataPage /></Guard>} />
+        <Route path="/master-data" element={<Navigate to="/" replace />} />
               <Route path="/purchase-order" element={<Guard perm="purchase.order"><PurchaseOrderPage /></Guard>} />
               <Route path="/supplier-invoice" element={<Guard perm="purchase.supplier_invoice"><SupplierInvoicePage /></Guard>} />
               <Route path="/vendor-enquiry" element={<Guard perm="purchase_request.view"><VendorEnquiryPage /></Guard>} />
               <Route path="/vendor-enquiry/preview" element={<Guard perm="purchase_request.view"><VendorEnquiryPreviewPage /></Guard>} />
+              <Route path="/vendor-quotations/review/:quotationNumber" element={<Guard perm="purchase_request.view"><VendorQuotationReviewPage /></Guard>} />
               <Route path="/vendor-quotations" element={<Guard perm="purchase_request.view"><VendorQuotationPage /></Guard>} />
               <Route path="/vendor-quotations/preview" element={<Guard perm="purchase_request.view"><VendorQuotationPreviewPage /></Guard>} />
               <Route path="/vendor-quotations/preview/:quotationNumber" element={<Guard perm="purchase_request.view"><VendorQuotationPreviewPage /></Guard>} />
@@ -483,6 +572,7 @@ function App() {
               <Route path="/customers" element={<Guard perm="sales_order.view"><CustomersPage /></Guard>} />
               <Route path="*" element={<Navigate to={homePathFor(auth)} replace />} />
             </Routes>
+            </RouteErrorBoundary>
           </main>
         </div>
         <SyncStatusBar />

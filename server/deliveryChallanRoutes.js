@@ -98,40 +98,6 @@ router.get('/', async (_req, res) => {
   const result = await getPool().query('SELECT * FROM delivery_challans WHERE deleted_at IS NULL ORDER BY dc_date DESC,dc_number DESC');
   res.json({ records: result.rows.map(view) });
 });
-router.get('/migration-preview', requireAdmin, async (_req, res) => {
-  const [legacy, current] = await Promise.all([
-    getPool().query("SELECT data FROM erp_state WHERE storage_key='deliveryChallanHistory'"),
-    getPool().query('SELECT dc_number,payload,deleted_at FROM delivery_challans')
-  ]);
-  const old = Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : [];
-  const rows = new Map(current.rows.map((r) => [r.dc_number.toLowerCase(), r]));
-  const eligible = [], existing = [], conflicts = [], deleted = [], seen = new Set();
-  for (const entry of old) {
-    const payload = entry?.payload; const number = String(payload?.dcDetails?.dcNumber || entry?.reference || '').trim();
-    if (!number || seen.has(number.toLowerCase())) { if (number) conflicts.push({ number, reason: 'Duplicate legacy ID' }); continue; }
-    seen.add(number.toLowerCase()); const row = rows.get(number.toLowerCase());
-    if (row?.deleted_at) deleted.push({ number });
-    else if (row) (JSON.stringify(row.payload) === JSON.stringify(payload) ? existing : conflicts).push({ number, reason: row.payload === payload ? undefined : 'Existing PostgreSQL record differs' });
-    else { try { validate(payload); eligible.push({ number, payload }); } catch (e) { conflicts.push({ number, reason: e.message }); } }
-  }
-  res.json({ eligible, existing, conflicts, deleted, counts: { eligible: eligible.length, existing: existing.length, conflicts: conflicts.length, deleted: deleted.length } });
-});
-router.post('/migration-preview/import-missing', requireAdmin, async (req, res) => {
-  const records = Array.isArray(req.body?.records) ? req.body.records : [];
-  if (!records.length || records.length > 1000) throw bad('Select between 1 and 1000 Delivery Challans to import.');
-  const client = await getPool().connect();
-  try {
-    await client.query('BEGIN'); const imported = [], conflicts = [];
-    for (const payload of records) {
-      const number = validate(payload); await client.query("SELECT pg_advisory_xact_lock(hashtext('delivery-challan:' || $1))", [number]);
-      const current = await client.query('SELECT deleted_at FROM delivery_challans WHERE dc_number=$1 FOR UPDATE', [number]);
-      if (current.rowCount) { conflicts.push({ number, reason: current.rows[0].deleted_at ? 'Deleted record is protected' : 'Record already exists' }); continue; }
-      await client.query('INSERT INTO delivery_challans(dc_number,dc_date,sales_order_ref,customer_name,status,payload,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$7)', [number, payload.dcDetails.dcDate, payload.dcDetails.salesOrderRef || '', payload.customerDetails.customerName || payload.customerDetails.companyName, payload.dcDetails.challanStatus || 'Dispatched', JSON.stringify(payload), req.user.email]);
-      await insertItems(client, number, payload.items); await audit(client, req, number, 'IMPORT', null, payload, 'Admin-confirmed legacy migration'); imported.push(number);
-    }
-    await client.query('COMMIT'); res.json({ imported, conflicts });
-  } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
-});
 router.get('/:number', async (req, res) => {
   const result = await getPool().query('SELECT * FROM delivery_challans WHERE dc_number=$1 AND deleted_at IS NULL', [req.params.number]);
   if (!result.rowCount) return res.status(404).json({ error: 'Delivery Challan not found.' });
@@ -187,9 +153,11 @@ router.delete('/:number', requireAdmin, async (req, res) => {
     await client.query('BEGIN'); const current = await client.query('SELECT * FROM delivery_challans WHERE dc_number=$1 AND deleted_at IS NULL FOR UPDATE', [number]);
     if (!current.rowCount) throw Object.assign(new Error('Delivery Challan not found.'), { status: 404 });
     if (Number(current.rows[0].version) !== version) throw conflict('Delivery Challan changed on the server. Reload before deleting.');
-    const references = await client.query("SELECT data FROM erp_state WHERE storage_key=ANY($1::text[])", [['customerInvoiceHistory','exportInvoiceHistory']]);
-    const contains = (v) => typeof v === 'string' ? v.toLowerCase() === number.toLowerCase() : Array.isArray(v) ? v.some(contains) : v && typeof v === 'object' ? Object.values(v).some(contains) : false;
-    if (references.rows.some((r) => contains(r.data))) throw conflict('Delivery Challan is referenced by an invoice and cannot be moved to the Recycle Bin.');
+    const [customerInvoices, exportInvoices] = await Promise.all([
+      client.query('SELECT 1 FROM customer_invoices WHERE lower(delivery_challan_ref)=lower($1) AND deleted_at IS NULL LIMIT 1', [number]),
+      client.query('SELECT 1 FROM export_invoices WHERE payload::text LIKE $1 AND deleted_at IS NULL LIMIT 1', [`%${number}%`])
+    ]);
+    if (customerInvoices.rowCount || exportInvoices.rowCount) throw conflict('Delivery Challan is referenced by an invoice and cannot be moved to the Recycle Bin.');
     const reason = String(req.body?.reason || '').trim(); await client.query('UPDATE delivery_challans SET deleted_at=now(),deleted_by=$2,delete_reason=$3,version=version+1,updated_by=$2,updated_at=now() WHERE dc_number=$1', [number, req.user.email, reason]);
     await audit(client, req, number, 'SOFT_DELETE', current.rows[0].payload, null, reason); await client.query('COMMIT'); res.json({ deleted: number });
   } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }

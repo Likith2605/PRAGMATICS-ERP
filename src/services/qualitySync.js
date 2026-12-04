@@ -35,7 +35,8 @@ const request = async (base, path, options = {}) => {
 /** Get the QualityApp base URL from settings or fallback. */
 const getBaseUrl = () => {
   const settings = getSettings();
-  return settings?.serverUrl || DEFAULT_SERVER_URL;
+  // QualityApp settings are persisted as `url` by src/quality/qualityApi.js.
+  return settings?.url || DEFAULT_SERVER_URL;
 };
 
 /** Convert a balloon value string like "Ø 7.2" to a numeric nominal. */

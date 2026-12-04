@@ -1,10 +1,11 @@
 import express from 'express';
+import { randomUUID } from 'node:crypto';
 import { getPool } from './database.js';
 import { requireAdmin } from './auth.js';
 import {
   bad, conflict, notFound, forbidden, text, num, dateOnly, idempotencyToken,
   readVersion, assertVersion, payloadSize, requirePermissions, writeAudit,
-  nextNumber, jobCardNumber, legacyRows, auditRows, historyEntry, isAdmin
+  nextNumber, jobCardNumber, auditRows, historyEntry, isAdmin
 } from './productionSupport.js';
 import { normalizeOperation, viewOperation, pendingOperations } from './routingSupport.js';
 import { moveHtStock } from './productionStock.js';
@@ -38,6 +39,185 @@ const requireNumber = (value, label) => {
   if (!SAFE_NUMBER.test(number)) throw bad(`A valid ${label} is required.`);
   return number;
 };
+
+const productionSalesOrderView = (row, items) => {
+  const payload = row.payload && typeof row.payload === 'object' ? row.payload : {};
+  const soDetails = payload.soDetails || {};
+  const customerDetails = payload.customerDetails || {};
+  return {
+    date: String(row.so_date).slice(0, 10),
+    reference: row.so_number,
+    company: String(customerDetails.companyName || customerDetails.customerName || row.customer_name || ''),
+    status: row.status,
+    payload: {
+      soDetails: {
+        soNumber: row.so_number,
+        soDate: String(row.so_date).slice(0, 10),
+        projectId: String(soDetails.projectId || row.project_id || ''),
+        projectName: String(soDetails.projectName || payload.projectName || ''),
+        customerPoNumber: String(soDetails.customerPoNumber || ''),
+        deliveryDate: String(soDetails.deliveryDate || soDetails.deliveryDueDate || '')
+      },
+      customerDetails: {
+        customerName: String(customerDetails.customerName || row.customer_name || ''),
+        companyName: String(customerDetails.companyName || row.customer_name || '')
+      },
+      items: items.map((item, index) => {
+        const line = item.payload && typeof item.payload === 'object' ? item.payload : {};
+        return {
+          lineNumber: Number(item.line_number) || index + 1,
+          lineId: String(line.lineId || line.line_id || ''),
+          itemCode: String(line.itemCode || line.item_code || line.materialCode || ''),
+          itemName: String(item.item_name || line.itemName || line.item_name || ''),
+          description: String(line.description || line.itemDescription || ''),
+          specification: String(line.specification || line.spec || ''),
+          size: String(line.size || line.sizeDimensions || ''),
+          purpose: String(line.purpose || ''),
+          drawingNo: String(line.drawingNo || line.drawingNumber || line.drawing_no || ''),
+          drawingRev: String(line.drawingRev || line.drawingRevision || ''),
+          materialSpec: String(line.materialSpec || line.material || ''),
+          quantity: Number(item.quantity) || 0,
+          unit: String(line.unit || 'Nos')
+        };
+      })
+    }
+  };
+};
+
+const salesOrderReferences = async (number = '') => {
+  const params = number ? [number] : [];
+  const where = number ? 'AND so_number=$1' : '';
+  const orders = await getPool().query(
+    `SELECT so_number,so_date,project_id,customer_name,status,payload
+       FROM sales_orders WHERE deleted_at IS NULL ${where}
+      ORDER BY so_date DESC,so_number DESC`,
+    params
+  );
+  const records = [];
+  for (const row of orders.rows) {
+    const items = await getPool().query(
+      'SELECT line_number,item_name,quantity,payload FROM sales_order_items WHERE so_number=$1 ORDER BY line_number',
+      [row.so_number]
+    );
+    records.push(productionSalesOrderView(row, items.rows));
+  }
+  return records;
+};
+
+const productionCustomerOrderView = (row, items) => {
+  const payload = row.header_data && typeof row.header_data === 'object' ? row.header_data : {};
+  const poDetails = payload.poDetails || {};
+  const customerDetails = payload.customerDetails || {};
+  return {
+    date: String(row.po_date).slice(0, 10),
+    reference: row.po_number,
+    company: String(customerDetails.companyName || customerDetails.customerName || row.customer_name || ''),
+    status: row.status,
+    payload: {
+      poDetails: {
+        customerPoNumber: row.po_number,
+        customerPoDate: String(row.po_date).slice(0, 10),
+        projectId: String(poDetails.projectId || ''),
+        projectName: String(poDetails.projectName || payload.projectName || '')
+      },
+      customerDetails: {
+        customerName: String(customerDetails.customerName || row.customer_name || ''),
+        companyName: String(customerDetails.companyName || row.customer_name || '')
+      },
+      items: items.map((item, index) => {
+        const line = item.item_data && typeof item.item_data === 'object' ? item.item_data : {};
+        return {
+          lineNumber: Number(item.line_number) || index + 1,
+          itemCode: String(line.itemCode || line.item_code || line.materialCode || ''),
+          itemName: String(line.itemName || line.itemDescription || line.description || item.description || ''),
+          drawingNo: String(line.drawingNo || line.drawingNumber || ''),
+          drawingRev: String(line.drawingRev || line.drawingRevision || ''),
+          materialSpec: String(line.materialSpec || line.material || ''),
+          quantity: Number(item.quantity) || 0,
+          unit: String(line.unit || 'Nos')
+        };
+      })
+    }
+  };
+};
+
+const customerOrderReferences = async () => {
+  const orders = await getPool().query(
+    `SELECT id,po_number,po_date,customer_name,status,header_data
+       FROM customer_purchase_orders
+      WHERE deleted_at IS NULL
+      ORDER BY po_date DESC,po_number DESC`
+  );
+  const records = [];
+  for (const row of orders.rows) {
+    const items = await getPool().query(
+      'SELECT line_number,item_data,description,quantity FROM customer_purchase_order_items WHERE customer_po_id=$1 ORDER BY line_number',
+      [row.id]
+    );
+    records.push(productionCustomerOrderView(row, items.rows));
+  }
+  return records;
+};
+
+router.get('/inventory-availability', async (req, res) => {
+  requirePermissions(req, 'production.view');
+  const rawSearch = req.query.search;
+  if (Array.isArray(rawSearch)) throw bad('Only one inventory search parameter is allowed.');
+  const search = text(rawSearch || '').trim();
+  if (search.length > 100) throw bad('Inventory search must be 100 characters or fewer.');
+  const pattern = `%${search.toLowerCase()}%`;
+  const result = await getPool().query(
+    `SELECT item_code,material_name,category,unit,current_qty,reorder_level,
+            COALESCE(payload->>'description',payload->>'itemDescription') AS description,
+            COALESCE(payload->>'specification',payload->>'spec') AS specification,
+            payload->>'spec' AS spec,
+            COALESCE(payload->>'hsnSac',payload->>'hsn_sac') AS "hsnSac",
+            CASE
+              WHEN COALESCE(NULLIF(payload->>'reservedQty',''),NULLIF(payload->>'reserved_qty',''),'') ~ '^-?[0-9]+([.][0-9]+)?$'
+              THEN GREATEST(COALESCE(NULLIF(payload->>'reservedQty',''),NULLIF(payload->>'reserved_qty',''))::numeric, 0)
+              ELSE 0
+            END AS "reservedQty"
+       FROM inventory_items
+      WHERE deleted_at IS NULL
+        AND ($1 = '' OR lower(material_name) LIKE $1 OR lower(item_code) LIKE $1
+          OR lower(COALESCE(payload->>'description',payload->>'itemDescription','')) LIKE $1)
+      ORDER BY material_name,item_code`,
+    [pattern]
+  );
+  // current_qty is maintained transactionally by postStockMovement for every
+  // receipt, accepted QC posting, issue, return and adjustment. Availability is
+  // derived here from that PostgreSQL balance, never from a browser snapshot.
+  const records = result.rows.map((row) => {
+    const currentQty = Number(row.current_qty) || 0;
+    const reservedQty = Math.max(0, Number(row.reservedQty) || 0);
+    return {
+      ...row,
+      itemCode: row.item_code,
+      itemName: row.material_name,
+      currentQty,
+      reservedQty,
+      availableQty: Math.max(0, currentQty - reservedQty)
+    };
+  });
+  res.json({ records, count: records.length, search });
+});
+
+router.get('/sales-order-references', async (req, res) => {
+  requirePermissions(req, 'production.view');
+  res.json({ records: await salesOrderReferences() });
+});
+
+router.get('/sales-order-references/:number', async (req, res) => {
+  requirePermissions(req, 'production.view');
+  const records = await salesOrderReferences(requireNumber(req.params.number, 'Sales Order number'));
+  if (!records.length) throw notFound('Sales Order reference not found.');
+  res.json({ record: records[0] });
+});
+
+router.get('/customer-order-references', async (req, res) => {
+  requirePermissions(req, 'production.view');
+  res.json({ records: await customerOrderReferences() });
+});
 
 /* ------------------------------------------------------------------ */
 /* Production Requirements                                              */
@@ -146,7 +326,7 @@ const replaceRequirementItems = async (client, number, items) => {
 };
 
 router.get('/requirements', async (req, res) => {
-  requirePermissions(req, 'production.requirement.manage', 'production.view', 'job_card.view');
+  requirePermissions(req, 'production.requirement.manage', 'production.view', 'job_card.view', 'store.module');
   const params = [];
   let where = 'deleted_at IS NULL';
   if (req.query.status) { params.push(text(req.query.status)); where += ` AND status=$${params.length}`; }
@@ -161,7 +341,7 @@ router.get('/requirements', async (req, res) => {
 });
 
 router.get('/requirements/:number/audit', async (req, res) => {
-  requirePermissions(req, 'production.requirement.manage', 'production.view', 'job_card.view');
+  requirePermissions(req, 'production.requirement.manage', 'production.view', 'job_card.view', 'store.module');
   const number = requireNumber(req.params.number, 'requirement number');
   const exists = await getPool().query('SELECT 1 FROM production_requirements WHERE requirement_number=$1', [number]);
   if (!exists.rowCount) throw notFound('Production requirement not found.');
@@ -169,7 +349,7 @@ router.get('/requirements/:number/audit', async (req, res) => {
 });
 
 router.get('/requirements/:number', async (req, res) => {
-  requirePermissions(req, 'production.requirement.manage', 'production.view', 'job_card.view');
+  requirePermissions(req, 'production.requirement.manage', 'production.view', 'job_card.view', 'store.module');
   const result = await getPool().query(
     'SELECT * FROM production_requirements WHERE requirement_number=$1 AND deleted_at IS NULL', [requireNumber(req.params.number, 'requirement number')]
   );
@@ -178,7 +358,7 @@ router.get('/requirements/:number', async (req, res) => {
 });
 
 router.post('/requirements', async (req, res) => {
-  requirePermissions(req, 'production.requirement.manage', 'material_request.create');
+  requirePermissions(req, 'production.requirement.manage');
   const createToken = idempotencyToken(req.body?.createToken);
   const payload = normalizeRequirement(req.body?.data, 'PENDING');
   payload.status = REQUIREMENT_STATUS.DRAFT;
@@ -203,7 +383,7 @@ router.post('/requirements', async (req, res) => {
 });
 
 router.put('/requirements/:number', async (req, res) => {
-  requirePermissions(req, 'production.requirement.manage', 'material_request.create');
+  requirePermissions(req, 'production.requirement.manage');
   const number = requireNumber(req.params.number, 'requirement number');
   const version = readVersion(req.body?.version);
   const payload = normalizeRequirement(req.body?.data, number);
@@ -269,6 +449,25 @@ const requirementTransition = async (req, res, allowed, nextStatus, action, opti
       [number, nextStatus, JSON.stringify(payload), text(req.user?.email)]
     );
     await writeAudit(client, req, { table: 'erp_audit_log', idColumn: 'record_id', global: false, id: number, action, before: { status: current.rows[0].status }, after: { status: nextStatus }, reason: text(req.body?.reason), module: 'production_requirements' });
+    if (action === 'SUBMIT') {
+      const projectId = text(current.rows[0].project_id || payload.projectId, 'Project ID not specified');
+      await client.query(
+        `INSERT INTO erp_notifications
+           (id, event_key, target_department, notification_type, title, message, reference_id, navigation_path, created_by)
+         VALUES ($1, $2, 'Store Department', 'item_requirement_submitted',
+                 'New Item Requirement Request',
+                 $3, $4, $5, $6)
+         ON CONFLICT (event_key) DO NOTHING`,
+        [
+          randomUUID(),
+          `item-requirement-submit:${number}:${Number(current.rows[0].version) + 1}`,
+          `New Item Requirement Request ${number} received from Production for Project ${projectId}.`,
+          number,
+          `/store/item-requirements?req=${encodeURIComponent(number)}`,
+          text(req.user?.email)
+        ]
+      );
+    }
     await client.query('COMMIT');
     res.json({ record: await viewRequirement(client, { ...current.rows[0], ...payload, version: version + 1 }) });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
@@ -1376,98 +1575,6 @@ router.post('/dispatch-requests/:id/release', async (req, res) => {
     );
     await client.query('COMMIT');
     res.json({ record: next });
-  } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
-});
-
-/* ------------------------------------------------------------------ */
-/* Admin-only legacy migration preview and selected import.             */
-/* ------------------------------------------------------------------ */
-
-const migrationGroups = async () => {
-  const [cards, requirements, ht] = await Promise.all([
-    legacyRows(getPool(), 'productionJobCards'),
-    legacyRows(getPool(), 'productionRequirements'),
-    legacyRows(getPool(), 'htOutsourceRequests')
-  ]);
-  const current = await Promise.all([
-    getPool().query('SELECT job_card_number,deleted_at FROM job_cards'),
-    getPool().query('SELECT requirement_number,deleted_at FROM production_requirements'),
-    getPool().query('SELECT htr_number,deleted_at FROM ht_outsource_requests')
-  ]);
-  const compare = (rows, idColumn, currentRows) => {
-    const seen = new Set();
-    const eligible = [], existing = [], conflicts = [], deleted = [];
-    const byNumber = new Map(currentRows.rows.map((row) => [String(row[idColumn]).toLowerCase(), row]));
-    for (const entry of rows) {
-      const number = text(entry?.jobCardNumber || entry?.requirementNumber || entry?.htrNumber);
-      if (!number || !SAFE_NUMBER.test(number)) { if (number) conflicts.push({ number, reason: 'Invalid document number' }); continue; }
-      if (seen.has(number.toLowerCase())) { conflicts.push({ number, reason: 'Duplicate legacy ID' }); continue; }
-      seen.add(number.toLowerCase());
-      const row = byNumber.get(number.toLowerCase());
-      if (row?.deleted_at) { deleted.push({ number }); continue; }
-      if (row) existing.push({ number });
-      else eligible.push({ number, payload: entry });
-    }
-    return { eligible, existing, conflicts, deleted };
-  };
-  return {
-    jobCards: compare(cards, 'job_card_number', current[0]),
-    requirements: compare(requirements, 'requirement_number', current[1]),
-    htOutsource: compare(ht, 'htr_number', current[2])
-  };
-};
-
-router.get('/migration-preview', requireAdmin, async (_req, res) => {
-  const groups = await migrationGroups();
-  res.json({
-    ...groups,
-    counts: {
-      jobCards: groups.jobCards.eligible.length,
-      requirements: groups.requirements.eligible.length,
-      htOutsource: groups.htOutsource.eligible.length
-    }
-  });
-});
-
-router.post('/migration-preview/import-missing', requireAdmin, async (req, res) => {
-  const kind = text(req.body?.kind);
-  const records = Array.isArray(req.body?.records) ? req.body.records : [];
-  if (!['jobCards', 'requirements', 'htOutsource'].includes(kind)) throw bad('kind must be jobCards, requirements or htOutsource.');
-  if (!records.length || records.length > 1000) throw bad('Select between 1 and 1000 records to import.');
-  const client = await getPool().connect();
-  const imported = [], conflicts = [];
-  try {
-    await client.query('BEGIN');
-    for (const entry of records) {
-      const number = text(entry?.jobCardNumber || entry?.requirementNumber || entry?.htrNumber);
-      if (!SAFE_NUMBER.test(number)) { conflicts.push({ number, reason: 'Invalid document number' }); continue; }
-      const table = kind === 'jobCards' ? 'job_cards' : kind === 'requirements' ? 'production_requirements' : 'ht_outsource_requests';
-      const column = kind === 'jobCards' ? 'job_card_number' : kind === 'requirements' ? 'requirement_number' : 'htr_number';
-      await client.query(`SELECT pg_advisory_xact_lock(hashtext($1 || ':' || $2))`, ['production-import', number]);
-      const exists = await client.query(`SELECT 1 FROM ${table} WHERE ${column}=$1`, [number]);
-      if (exists.rowCount) { conflicts.push({ number, reason: 'Record already exists (tombstones are protected)' }); continue; }
-      try {
-        if (kind === 'jobCards') {
-          const payload = normalizeJobCard(entry, number);
-          payload.history = [historyEntry(req, 'IMPORT', number)];
-          await insertCard(client, req, payload);
-          await writeAudit(client, req, { table: 'job_card_audit', idColumn: 'job_card_number', id: number, action: 'IMPORT', after: payload, reason: 'Admin-confirmed legacy migration', module: 'job_cards' });
-        } else if (kind === 'requirements') {
-          const payload = normalizeRequirement(entry, number);
-          payload.history = [historyEntry(req, 'IMPORT', number)];
-          await insertRequirement(client, req, payload);
-          await writeAudit(client, req, { table: 'erp_audit_log', idColumn: 'record_id', global: false, id: number, action: 'IMPORT', after: payload, reason: 'Admin-confirmed legacy migration', module: 'production_requirements' });
-        } else {
-          const payload = normalizeHt(entry, number);
-          payload.history = [historyEntry(req, 'IMPORT', number)];
-          await insertHt(client, req, payload);
-          await writeAudit(client, req, { table: 'ht_outsource_audit', idColumn: 'htr_number', id: number, action: 'IMPORT', after: payload, reason: 'Admin-confirmed legacy migration', module: 'ht_outsource' });
-        }
-        imported.push(number);
-      } catch (error) { conflicts.push({ number, reason: error.message }); }
-    }
-    await client.query('COMMIT');
-    res.json({ imported, conflicts });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
 });
 

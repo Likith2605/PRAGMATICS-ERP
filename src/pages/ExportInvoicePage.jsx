@@ -8,10 +8,23 @@ import {
   saveExportProfile,
   computeExportTotals,
   usdAmountInWords,
+  buildExportInvoiceWorkbookRows,
   DEFAULT_DECLARATION
 } from '../utils/exportInvoiceService.js';
+import { downloadBackupWorkbook } from '../utils/backupWorkbook.js';
 import { isAdmin } from '../utils/auth.js';
-import { listExportInvoicesApi, getExportInvoiceApi, reserveExportInvoiceNumber, createExportInvoiceApi, updateExportInvoiceApi, cancelExportInvoiceApi, getExportInvoiceMigrationPreview, importMissingExportInvoices } from '../services/exportInvoiceApi.js';
+import { listExportInvoicesApi, getExportInvoiceApi, reserveExportInvoiceNumber, createExportInvoiceApi, updateExportInvoiceApi, cancelExportInvoiceApi } from '../services/exportInvoiceApi.js';
+import { listSalesOrders } from '../services/salesOrderApi.js';
+import { listCustomerInvoices } from '../services/customerInvoiceApi.js';
+import { CURRENCIES, getCurrency, isForeignCurrency } from '../utils/currency.js';
+import {
+  buildExportProjectOptions,
+  findExportProjectOption,
+  findCustomerInvoicesForProject,
+  buildCustomerInvoiceChoices,
+  buildExportFormFromCustomerInvoice,
+  reapplyCustomerInvoiceConversion
+} from '../utils/exportInvoiceCustomerInvoice.js';
 
 const money = (v) => (Number.isFinite(Number(v)) ? Number(v).toFixed(2) : '0.00');
 const emptyItem = { packages: '', description: '', quantity: '', unit: '', rate: '' };
@@ -45,8 +58,12 @@ const blankForm = () => {
     grossWeight: '',
     declaration: DEFAULT_DECLARATION,
     swiftCode: profile.swiftCode || '',
+    currency: 'USD',
+    exchangeRate: '',
+    conversionDate: '',
     status: 'Draft',
     source: null,
+    customerInvoiceSource: null,
     items: [{ ...emptyItem }]
   };
 };
@@ -82,15 +99,31 @@ const payloadToForm = (payload) => ({
   netWeight: payload.netWeight || '',
   grossWeight: payload.grossWeight || '',
   declaration: payload.declaration || DEFAULT_DECLARATION,
-  swiftCode: payload.bankDetails?.swiftCode || '',
+  swiftCode: payload.bankDetails?.swiftCode || payload.swiftCode || '',
+  currency: payload.currency || 'USD',
+  exchangeRate: payload.exchangeRate ?? payload.invoiceDetails?.exchangeRate ?? '',
+  conversionDate: payload.conversionDate || '',
   status: payload.status || 'Draft',
   source: payload.source || null,
+  customerInvoiceSource: payload.customerInvoiceSource || null,
   items: (payload.items || []).map((it) => ({
     packages: it.packages || '',
     description: it.description || '',
     quantity: it.quantity ?? '',
     unit: it.unit || '',
-    rate: it.rate ?? ''
+    rate: it.rate ?? '',
+    itemCode: it.itemCode || '',
+    itemName: it.itemName || '',
+    drawingNo: it.drawingNo || '',
+    lotNumber: it.lotNumber || '',
+    hsnSac: it.hsnSac || '',
+    gstRate: it.gstRate ?? '',
+    unitPriceINR: it.unitPriceINR ?? '',
+    unitPriceConverted: it.unitPriceConverted ?? '',
+    lineAmountINR: it.lineAmountINR ?? '',
+    lineAmountConverted: it.lineAmountConverted ?? '',
+    taxAmountINR: it.taxAmountINR ?? '',
+    taxAmountConverted: it.taxAmountConverted ?? ''
   }))
 });
 
@@ -105,14 +138,36 @@ const ExportInvoicePage = () => {
   const [form, setForm] = useState(blankForm);
   const [versions, setVersions] = useState({});
   const [loadError, setLoadError] = useState('');
-  const [migrationPreview, setMigrationPreview] = useState(null);
-  const [migrationSelection, setMigrationSelection] = useState(new Set());
-  const [migrationBusy, setMigrationBusy] = useState(false);
+  const [projectOptions, setProjectOptions] = useState([]);
+  const [customerInvoices, setCustomerInvoices] = useState([]);
+  const [projectId, setProjectId] = useState('');
+  const [invoiceChoices, setInvoiceChoices] = useState([]);
+  const [invoiceRef, setInvoiceRef] = useState('');
+  const [sourceMessage, setSourceMessage] = useState('');
+  const [sourceLoadError, setSourceLoadError] = useState('');
+  const [conversionErrors, setConversionErrors] = useState([]);
 
   useEffect(() => {
     let active = true;
     listExportInvoicesApi().then((rows) => { if (active) { setList(rows); setVersions(Object.fromEntries(rows.map((row) => [row.reference, row.version]))); setLoadError(''); } })
       .catch((error) => { if (active) setLoadError(`Could not load Export Invoices from PostgreSQL: ${error.message}`); });
+    return () => { active = false; };
+  }, []);
+
+  /* Project IDs and Customer Invoices stay PostgreSQL-backed; neither source
+   * is copied into browser business storage. One failed lookup does not hide
+   * the other, and does not block normal Export Invoice entry. */
+  useEffect(() => {
+    let active = true;
+    Promise.allSettled([listSalesOrders(), listCustomerInvoices()]).then(([orders, invoices]) => {
+      if (!active) return;
+      setProjectOptions(orders.status === 'fulfilled' ? buildExportProjectOptions(orders.value) : []);
+      setCustomerInvoices(invoices.status === 'fulfilled' ? invoices.value : []);
+      const failures = [];
+      if (orders.status === 'rejected') failures.push(`Sales Orders: ${orders.reason?.message || orders.reason}`);
+      if (invoices.status === 'rejected') failures.push(`Customer Invoices: ${invoices.reason?.message || invoices.reason}`);
+      if (failures.length) setSourceLoadError(`Could not load lookup data from PostgreSQL (${failures.join('; ')}).`);
+    });
     return () => { active = false; };
   }, []);
   useEffect(() => {
@@ -167,12 +222,20 @@ const ExportInvoicePage = () => {
       });
       setEditingRef(null);
       setSelected(null);
+      setProjectId(so.soDetails?.projectId || '');
+      setInvoiceChoices([]);
+      setInvoiceRef('');
+      setConversionErrors([]);
+      setSourceMessage(so.soDetails?.projectId
+        ? 'Select a Customer Invoice for this Project ID to reuse its invoice number and converted amounts.'
+        : '');
       setMode('create');
     }
   }, [location.state]);
 
   const totals = useMemo(() => computeExportTotals(form.items), [form.items]);
-  const amountWords = useMemo(() => usdAmountInWords(totals.amountUSD), [totals.amountUSD]);
+  const displayedTotal = form.customerInvoiceSource?.totals?.converted?.grandTotal ?? totals.amountUSD;
+  const amountWords = useMemo(() => usdAmountInWords(displayedTotal), [displayedTotal]);
 
   const setField = (field, value) => setForm((prev) => ({ ...prev, [field]: value }));
   const setNested = (field, key, value) =>
@@ -185,11 +248,111 @@ const ExportInvoicePage = () => {
       return { ...prev, items };
     });
 
+  /* ------------------------------------------------------------------
+   * Customer Invoice integration. Every lookup comes from the PostgreSQL
+   * APIs loaded above; conversion always restarts from the INR snapshot so
+   * editing or refreshing never applies the rate a second time.
+   * ------------------------------------------------------------------ */
+  const applyCustomerInvoice = (result, record) => {
+    setConversionErrors(result.errors);
+    if (!result.form) { setSourceMessage(''); return; }
+    const label = record?.reference || record?.invoiceId || result.form.invoiceNumber;
+    let message = result.errors.length
+      ? `Loaded Customer Invoice ${label}. Conversion was not applied because the rate is invalid.`
+      : `Loaded Customer Invoice ${label}; the invoice number and non-monetary details were reused.`;
+    if (result.missingFields?.length) {
+      message += ` Missing source values: ${result.missingFields.join(', ')}. Enter them manually if needed.`;
+    }
+    setSourceMessage(message);
+    setForm((prev) => ({
+      ...result.form,
+      exporterRef: result.form.exporterRef || prev.exporterRef,
+      countryOfOrigin: prev.countryOfOrigin,
+      countryOfDestination: prev.countryOfDestination,
+      termsOfDelivery: prev.termsOfDelivery,
+      paymentTerms: prev.paymentTerms,
+      netWeight: prev.netWeight,
+      grossWeight: prev.grossWeight,
+      declaration: prev.declaration,
+      swiftCode: prev.swiftCode,
+      status: prev.status || 'Draft'
+    }));
+  };
+
+  const convertInvoice = (record) => {
+    const option = findExportProjectOption(projectOptions, projectId);
+    applyCustomerInvoice(buildExportFormFromCustomerInvoice({
+      customerInvoice: record,
+      projectOption: option,
+      currency: form.currency || 'USD',
+      exchangeRate: form.exchangeRate,
+      rateDate: form.conversionDate || new Date().toISOString().slice(0, 10),
+      exportInvoices: list,
+      baseForm: { ...blankForm(), ...form }
+    }), record);
+  };
+
+  const handleProjectChange = (pid) => {
+    setProjectId(pid);
+    setInvoiceRef('');
+    setConversionErrors([]);
+    setSourceMessage('');
+    if (!pid) { setInvoiceChoices([]); return; }
+    const option = findExportProjectOption(projectOptions, pid);
+    const matches = findCustomerInvoicesForProject({
+      customerInvoices,
+      projectId: pid,
+      salesOrderNumbers: option?.soNumbers || []
+    });
+    const choices = buildCustomerInvoiceChoices(matches);
+    setInvoiceChoices(choices);
+    if (!matches.length) {
+      setSourceMessage(`No Customer Invoice found for Project ID ${pid}.`);
+      return;
+    }
+    if (matches.length > 1) {
+      setSourceMessage(`${matches.length} Customer Invoices found for ${pid}. Select the required invoice.`);
+      return;
+    }
+    setInvoiceRef(matches[0].reference);
+    convertInvoice(matches[0]);
+  };
+
+  const handleInvoiceChange = (reference) => {
+    setInvoiceRef(reference);
+    setConversionErrors([]);
+    const record = customerInvoices.find((entry) => entry.reference === reference);
+    if (!record) { setSourceMessage('Customer Invoice not found in PostgreSQL.'); return; }
+    convertInvoice(record);
+  };
+
+  const handleApplyConversion = () => {
+    if (!form.customerInvoiceSource) {
+      setConversionErrors(['Select a Project ID and Customer Invoice first.']);
+      return;
+    }
+    const option = findExportProjectOption(projectOptions, projectId || form.source?.projectId);
+    applyCustomerInvoice(reapplyCustomerInvoiceConversion({
+      snapshot: form.customerInvoiceSource,
+      projectOption: option,
+      currency: form.currency || 'USD',
+      exchangeRate: form.exchangeRate,
+      rateDate: form.conversionDate,
+      exportInvoices: list.filter((row) => row.reference !== editingRef),
+      baseForm: { ...blankForm(), ...form }
+    }), { reference: form.customerInvoiceSource.invoiceId });
+  };
+
   const openCreate = () => {
     setProfile(getExportProfile());
     setForm(blankForm());
     setEditingRef(null);
     setSelected(null);
+    setProjectId('');
+    setInvoiceChoices([]);
+    setInvoiceRef('');
+    setSourceMessage('');
+    setConversionErrors([]);
     setMode('create');
   };
 
@@ -210,7 +373,44 @@ const ExportInvoicePage = () => {
     e.preventDefault();
     try {
       saveExportProfile(profile);
-      const data = { ...form, swiftCode: profile.swiftCode };
+      const source = form.customerInvoiceSource;
+      const converted = source?.totals?.converted || null;
+      const currency = getCurrency(form.currency || 'USD').code;
+      if (source) {
+        const sourceCurrency = String(source.targetCurrency || currency).toUpperCase();
+        const appliedRate = Number(source.exchangeRate);
+        if (!converted || (isForeignCurrency(sourceCurrency) && !(appliedRate > 0))) {
+          throw new Error('Enter a valid exchange rate and re-apply the Customer Invoice conversion before saving.');
+        }
+        if (sourceCurrency !== currency || (isForeignCurrency(currency) && Number(form.exchangeRate) !== appliedRate)) {
+          throw new Error('Currency or exchange rate changed. Re-apply the Customer Invoice conversion before saving.');
+        }
+      }
+      const derived = computeExportTotals(form.items);
+      const grandTotal = converted?.grandTotal ?? derived.amountUSD;
+      const data = {
+        ...form,
+        items: derived.rows,
+        currency,
+        swiftCode: profile.swiftCode,
+        totals: {
+          currency,
+          exchangeRate: isForeignCurrency(currency) ? Number(form.exchangeRate) || null : 1,
+          conversionDate: form.conversionDate || null,
+          subtotal: converted?.subtotal ?? derived.amountUSD,
+          discount: converted?.discount ?? 0,
+          taxableAmount: converted?.taxableAmount ?? derived.amountUSD,
+          cgst: converted?.cgst ?? 0,
+          sgst: converted?.sgst ?? 0,
+          igst: converted?.igst ?? 0,
+          totalGST: converted?.totalGST ?? 0,
+          otherCharges: converted?.otherCharges ?? 0,
+          grandTotal,
+          grandTotalConverted: converted?.grandTotal ?? null,
+          amountUSD: grandTotal
+        },
+        amountInWords: usdAmountInWords(grandTotal)
+      };
       const result = editingRef
         ? await updateExportInvoiceApi(editingRef, data, versions[editingRef])
         : await createExportInvoiceApi(data, globalThis.crypto?.randomUUID?.() || `export-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -235,21 +435,27 @@ const ExportInvoicePage = () => {
     } catch (error) { setLoadError(`Cancellation was not confirmed: ${error.message}`); alert(error.message); }
   };
 
-  const previewLegacy = async () => {
-    setMigrationBusy(true);
-    try { setMigrationPreview(await getExportInvoiceMigrationPreview()); setMigrationSelection(new Set()); setLoadError(''); }
-    catch (error) { setLoadError(`Could not preview legacy Export Invoices: ${error.message}`); }
-    finally { setMigrationBusy(false); }
-  };
-  const importSelected = async () => {
-    setMigrationBusy(true);
-    try {
-      const records=migrationPreview.eligible.filter((row)=>migrationSelection.has(row.number));
-      const result=await importMissingExportInvoices(records.map((row)=>row.payload));
-      const refreshed=await listExportInvoicesApi();setList(refreshed);setVersions(Object.fromEntries(refreshed.map((row)=>[row.reference,row.version])));setMigrationPreview(null);
-      setLoadError(result.conflicts.length?`${result.imported.length} imported; ${result.conflicts.length} conflicts remain unchanged.`:`${result.imported.length} legacy invoices imported.`);
-    } catch(error) { setLoadError(`Import was not confirmed: ${error.message}`); }
-    finally { setMigrationBusy(false); }
+  const handleDownloadExcel = () => {
+    downloadBackupWorkbook('Export-Invoices.xlsx', 'Export Invoices', [{
+      name: 'Export Invoices',
+      columns: [
+        { key: 'invoiceNumber', label: 'Invoice No.' },
+        { key: 'invoiceDate', label: 'Invoice Date' },
+        { key: 'buyer', label: 'Buyer' },
+        { key: 'currency', label: 'Currency' },
+        { key: 'exchangeRate', label: 'Exchange Rate (1 currency to INR)' },
+        { key: 'conversionDate', label: 'Conversion Date' },
+        { key: 'sourceCustomerInvoice', label: 'Source Customer Invoice' },
+        { key: 'subtotal', label: 'Subtotal' },
+        { key: 'discount', label: 'Discount' },
+        { key: 'tax', label: 'Tax' },
+        { key: 'otherCharges', label: 'Other Charges' },
+        { key: 'grandTotal', label: 'Grand Total' }
+      ],
+      rows: buildExportInvoiceWorkbookRows(list),
+      dateKeys: ['invoiceDate', 'conversionDate'],
+      numberKeys: ['exchangeRate', 'subtotal', 'discount', 'tax', 'otherCharges', 'grandTotal']
+    }]);
   };
 
   const handleDownloadPDF = async () => {
@@ -361,7 +567,9 @@ const ExportInvoicePage = () => {
             </button>
           ) : (
             <div style={{display:'flex',gap:8}}>
-            {isAdmin()&&<button type="button" className="button-secondary" onClick={previewLegacy} disabled={migrationBusy}>Review Legacy Data</button>}
+            <button className="button-secondary" onClick={handleDownloadExcel}>
+              Download Excel
+            </button>
             <button className="button-primary" onClick={openCreate}>
               + New Export Invoice
             </button></div>
@@ -369,13 +577,6 @@ const ExportInvoicePage = () => {
         </div>
       </div>
       {loadError&&<div role="alert" className="alert alert-error">{loadError}</div>}
-      {migrationPreview&&isAdmin()&&mode==='list'&&<section className="form-section" aria-label="Legacy Export Invoice migration preview">
-        <h2>Legacy Export Invoice Migration Preview</h2>
-        <p>Eligible: {migrationPreview.counts.eligible}; existing: {migrationPreview.counts.existing}; conflicts: {migrationPreview.counts.conflicts}; deleted IDs blocked: {migrationPreview.counts.deleted}.</p>
-        {migrationPreview.eligible.map((row)=><label key={row.number} style={{display:'block',padding:4}}><input type="checkbox" checked={migrationSelection.has(row.number)} onChange={(event)=>setMigrationSelection((current)=>{const next=new Set(current);if(event.target.checked)next.add(row.number);else next.delete(row.number);return next;})}/> {row.number} · {row.payload?.buyer?.name||'Buyer not named'}</label>)}
-        {[...migrationPreview.conflicts,...migrationPreview.deleted].map((row,index)=><p key={`${row.number}-${index}`}>{row.number}: {row.reason||'Previously deleted; import blocked.'}</p>)}
-        <button type="button" className="button-primary" disabled={migrationBusy||!migrationSelection.size} onClick={importSelected}>Import Selected</button>{' '}<button type="button" className="button-secondary" onClick={()=>setMigrationPreview(null)}>Close Preview</button>
-      </section>}
 
       {/* ---------------------------------- list ---------------------------------- */}
       {mode === 'list' && (
@@ -386,7 +587,7 @@ const ExportInvoicePage = () => {
                 <th>Invoice No.</th>
                 <th>Date</th>
                 <th>Buyer (Bill To)</th>
-                <th className="text-right">Amount (USD)</th>
+                <th className="text-right">Amount</th>
                 <th>Status</th>
                 <th className="action-column">Actions</th>
               </tr>
@@ -404,7 +605,7 @@ const ExportInvoicePage = () => {
                   <td style={{ fontWeight: 600 }}>{entry.reference}</td>
                   <td>{entry.date || '-'}</td>
                   <td>{entry.buyer || entry.payload?.buyer?.name || '-'}</td>
-                  <td className="text-right">USD {money(entry.payload?.totals?.amountUSD)}</td>
+                  <td className="text-right">{entry.payload?.currency || 'USD'} {money(entry.payload?.totals?.grandTotal ?? entry.payload?.totals?.amountUSD)}</td>
                   <td>{entry.status || 'Draft'}</td>
                   <td className="action-column">
                     <button
@@ -442,8 +643,10 @@ const ExportInvoicePage = () => {
                 <input
                   type="text"
                   value={form.invoiceNumber}
+                  readOnly={Boolean(form.source?.customerInvoiceId)}
                   onChange={(e) => setField('invoiceNumber', e.target.value)}
                 />
+                {form.source?.customerInvoiceId && <small>Reused from Customer Invoice {form.source.customerInvoiceNumber}.</small>}
               </div>
               <div className="field-group">
                 <label>Invoice Date</label>
@@ -494,6 +697,111 @@ const ExportInvoicePage = () => {
                 </div>
               )}
             </div>
+          </div>
+
+          <div className="form-section">
+            <div className="section-heading">
+              <h3>Customer Invoice Integration</h3>
+            </div>
+            <div className="section-grid">
+              <div className="field-group">
+                <label>Project ID</label>
+                <select value={projectId} onChange={(event) => handleProjectChange(event.target.value)}>
+                  <option value="">— Select Project ID —</option>
+                  {projectOptions.map((option) => (
+                    <option key={option.projectId} value={option.projectId}>
+                      {option.projectId}{option.customerName ? ` — ${option.customerName}` : ''}
+                    </option>
+                  ))}
+                </select>
+                {!projectOptions.length && <small>No Sales Order Project IDs available.</small>}
+              </div>
+              {invoiceChoices.length > 1 && (
+                <div className="field-group">
+                  <label>Customer Invoice</label>
+                  <select value={invoiceRef} onChange={(event) => handleInvoiceChange(event.target.value)}>
+                    <option value="">— Select Customer Invoice —</option>
+                    {invoiceChoices.map((choice) => (
+                      <option key={choice.reference} value={choice.reference}>
+                        {choice.reference} — {choice.date || '-'} — {choice.company || '-'}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              <div className="field-group">
+                <label>Currency</label>
+                <select value={form.currency || 'USD'} onChange={(event) => setField('currency', event.target.value)}>
+                  {CURRENCIES.map((currency) => (
+                    <option key={currency.code} value={currency.code}>{currency.label}</option>
+                  ))}
+                </select>
+              </div>
+              {isForeignCurrency(form.currency || 'USD') && (
+                <>
+                  <div className="field-group">
+                    <label>Exchange Rate (1 {form.currency || 'USD'} to INR) *</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.0001"
+                      value={form.exchangeRate}
+                      onChange={(event) => setField('exchangeRate', event.target.value)}
+                      placeholder="e.g. 83.4500"
+                    />
+                  </div>
+                  <div className="field-group">
+                    <label>Conversion Date</label>
+                    <input
+                      type="date"
+                      value={form.conversionDate}
+                      onChange={(event) => setField('conversionDate', event.target.value)}
+                    />
+                  </div>
+                </>
+              )}
+              <div className="field-group">
+                <label>&nbsp;</label>
+                <button
+                  type="button"
+                  className="button-secondary"
+                  onClick={handleApplyConversion}
+                  disabled={!form.customerInvoiceSource}
+                >
+                  Apply / Re-apply Conversion
+                </button>
+              </div>
+            </div>
+            {sourceLoadError && <p style={{ color: '#b91c1c' }}>{sourceLoadError}</p>}
+            {sourceMessage && <p style={{ color: '#475569' }}>{sourceMessage}</p>}
+            {conversionErrors.length > 0 && (
+              <div role="alert" style={{ color: '#b91c1c', fontWeight: 600 }}>
+                {conversionErrors.map((message) => <div key={message}>{message}</div>)}
+              </div>
+            )}
+            {form.customerInvoiceSource && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', marginTop: '8px', fontSize: '13px' }}>
+                <strong>Source Customer Invoice {form.customerInvoiceSource.invoiceNumber}</strong>
+                <span>Currency: {form.customerInvoiceSource.targetCurrency}</span>
+                <span>
+                  Exchange rate: {isForeignCurrency(form.customerInvoiceSource.targetCurrency)
+                    ? `1 ${form.customerInvoiceSource.targetCurrency} = ${form.customerInvoiceSource.exchangeRate} INR`
+                    : '1 INR = 1 INR'}
+                </span>
+                <span>Conversion date: {form.customerInvoiceSource.conversionDate}</span>
+                {form.customerInvoiceSource.gstNumber && <span>GSTIN: {form.customerInvoiceSource.gstNumber}</span>}
+                {form.customerInvoiceSource.totals?.inr?.totalGST != null && (
+                  <span>
+                    Source tax: INR {money(form.customerInvoiceSource.totals.inr.totalGST)} →{' '}
+                    {form.customerInvoiceSource.targetCurrency} {money(form.customerInvoiceSource.totals.converted?.totalGST)}
+                  </span>
+                )}
+                <span style={{ fontWeight: 700 }}>
+                  Converted grand total: {form.customerInvoiceSource.targetCurrency}{' '}
+                  {money(form.customerInvoiceSource.totals?.converted?.grandTotal)}
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="form-section">
@@ -712,7 +1020,7 @@ const ExportInvoicePage = () => {
 
           <div className="form-section">
             <div className="section-heading">
-              <h3>Items (USD)</h3>
+              <h3>Items ({form.currency || 'USD'})</h3>
             </div>
             <div className="item-table-wrapper">
               <table className="item-table">
@@ -723,8 +1031,8 @@ const ExportInvoicePage = () => {
                     <th>Description of Goods</th>
                     <th style={{ width: '110px' }}>Quantity</th>
                     <th style={{ width: '100px' }}>Unit</th>
-                    <th style={{ width: '120px' }}>Rate (USD)</th>
-                    <th style={{ width: '140px' }}>Amount (USD)</th>
+                    <th style={{ width: '120px' }}>Rate ({form.currency || 'USD'})</th>
+                    <th style={{ width: '140px' }}>Amount ({form.currency || 'USD'})</th>
                     <th className="action-column">Action</th>
                   </tr>
                 </thead>
@@ -766,7 +1074,7 @@ const ExportInvoicePage = () => {
               </div>
               <div className="tax-summary-row total">
                 <span>Total Invoice Value</span>
-                <strong>USD {money(totals.amountUSD)}</strong>
+                <strong>{form.currency || 'USD'} {money(form.customerInvoiceSource?.totals?.converted?.grandTotal ?? totals.amountUSD)}</strong>
               </div>
               <div className="amount-in-words">
                 <span>Amount Chargeable in words</span>
@@ -828,6 +1136,23 @@ const ExportInvoicePage = () => {
               <div className="field-group">
                 <label>Status</label>
                 <div>{selected.payload?.status || 'Draft'}</div>
+              </div>
+              <div className="field-group">
+                <label>Currency</label>
+                <div>{selected.payload?.currency || 'USD'}</div>
+              </div>
+              <div className="field-group">
+                <label>Exchange Rate &amp; Date</label>
+                <div>
+                  {isForeignCurrency(selected.payload?.currency || 'USD')
+                    ? `1 ${selected.payload?.currency || 'USD'} = ${selected.payload?.exchangeRate ?? '-'} INR`
+                    : '1 INR = 1 INR'}
+                  {selected.payload?.conversionDate ? ` — ${selected.payload.conversionDate}` : ''}
+                </div>
+              </div>
+              <div className="field-group">
+                <label>Source Customer Invoice</label>
+                <div>{selected.payload?.source?.customerInvoiceNumber || '-'}</div>
               </div>
               <div className="field-group">
                 <label>Source Sales Order</label>
@@ -893,8 +1218,8 @@ const ExportInvoicePage = () => {
                   <th>Packages</th>
                   <th>Description of Goods</th>
                   <th className="text-right">Quantity</th>
-                  <th className="text-right">Rate (USD)</th>
-                  <th className="text-right">Amount (USD)</th>
+                  <th className="text-right">Rate ({selected.payload?.currency || 'USD'})</th>
+                  <th className="text-right">Amount ({selected.payload?.currency || 'USD'})</th>
                 </tr>
               </thead>
               <tbody>
@@ -917,7 +1242,7 @@ const ExportInvoicePage = () => {
             <div className="tax-summary">
               <div className="tax-summary-row total">
                 <span>Total Invoice Value</span>
-                <strong>USD {money(selected.payload?.totals?.amountUSD)}</strong>
+                <strong>{selected.payload?.currency || 'USD'} {money(selected.payload?.totals?.grandTotal ?? selected.payload?.totals?.amountUSD)}</strong>
               </div>
               <div className="amount-in-words">
                 <span>Amount Chargeable in words</span>

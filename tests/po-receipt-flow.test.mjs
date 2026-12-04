@@ -23,7 +23,15 @@ globalThis.localStorage = {
     return mem.size;
   }
 };
+globalThis.window = {
+  location: { port: '5173', hostname: 'localhost' },
+  setTimeout: globalThis.setTimeout.bind(globalThis),
+  clearTimeout: globalThis.clearTimeout.bind(globalThis),
+  dispatchEvent: () => true
+};
 await import('./helpers/availability-api-stub.mjs');
+const { installWorkflowStockPostingStub } = await import('./helpers/workflow-stock-posting-stub.mjs');
+installWorkflowStockPostingStub();
 
 const W = await import('../src/utils/workflowService.js');
 const S = await import('../src/utils/storeService.js');
@@ -87,6 +95,7 @@ localStorage.setItem(
   'inventoryItems',
   JSON.stringify([{ itemCode: 'RAW-001', itemName: 'MS Plate 10mm', unit: 'Nos', currentQty: 100 }])
 );
+await S.hydrateInventoryItemAuthority();
 localStorage.setItem(
   'salesOrderHistory',
   JSON.stringify([
@@ -235,8 +244,13 @@ check(
 section('3. Quality inspects the shared receipt');
 expectThrows(
   () => W.saveQualityCheck({ receiptNumber, items: [] }),
-  /Permission denied|Production/,
-  'Store cannot perform the Quality Check itself'
+  /inspection results/,
+  'Store receipt inspection still requires inspection lines'
+);
+expectThrows(
+  () => W.saveQualityCheck({ indentNumber: 'IND-QC-STORE-DENIED', items: [{ materialCode: 'MAT-001', receivedQty: 1, acceptedQty: 1 }] }),
+  /Permission denied/,
+  'Store cannot perform Purchase Indent Quality Checks'
 );
 loginAs('Production Department', 'production_employee', 'Kiran Production');
 clearNotifications();
@@ -282,7 +296,10 @@ check(
 section('4. Lot Number reaches the stock ledger and the batch register');
 loginAs('Store Department', 'store_manager', 'Suresh Store');
 try {
-  W.postApprovedMaterialToInventory(qc.qcNumber);
+  await W.postApprovedMaterialToInventory(qc.qcNumber);
+  await S.hydrateInventoryItemAuthority();
+  await S.hydrateInventoryBatchAuthority();
+
 } catch (e) {
   failed += 1;
   failures.push(`inventory posting failed: ${e.message}`);

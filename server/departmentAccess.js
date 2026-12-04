@@ -1,3 +1,5 @@
+import { STORE_MANAGER_PERMISSION_MATRIX, withStoreManagerPermissions } from '../shared/storeRolePermissions.js';
+
 const DEPARTMENT_ROLE_KEYS = Object.freeze({
   'Sales Department': new Set(['sales_manager', 'sales_employee', 'sales_executive']),
   'Purchase Department': new Set(['purchase_manager', 'purchase_employee']),
@@ -45,8 +47,13 @@ export const normalizeEmployeeAssignments = (employee = {}) => {
   for (const entry of raw) {
     const department = normalizeDepartment(entry?.department);
     if (!department) continue;
-    const roleKey = String(entry?.roleKey || ROLE_KEYS_BY_LABEL[String(entry?.role || '').toLowerCase()] || '').toLowerCase();
-    const safeRoleKey = DEPARTMENT_ROLE_KEYS[department]?.has(roleKey) ? roleKey : (roleKey || DEFAULT_ROLE[department] || 'employee');
+    const suppliedRoleKey = String(entry?.roleKey || '').trim().toLowerCase();
+    const roleLabelKey = ROLE_KEYS_BY_LABEL[String(entry?.role || entry?.roleKey || '').trim().toLowerCase()];
+    const safeRoleKey = DEPARTMENT_ROLE_KEYS[department]?.has(suppliedRoleKey)
+      ? suppliedRoleKey
+      : (DEPARTMENT_ROLE_KEYS[department]?.has(roleLabelKey)
+        ? roleLabelKey
+        : (suppliedRoleKey || roleLabelKey || DEFAULT_ROLE[department] || 'employee'));
     assignments.set(department, { department, roleKey: safeRoleKey, role: LABELS[safeRoleKey] || String(entry?.role || safeRoleKey) });
   }
   return [...assignments.values()];
@@ -112,20 +119,21 @@ export const departmentForStorageKey = (key) => {
 };
 
 const ROLE_PERMISSIONS = Object.freeze({
-  sales_executive: ['sales.enquiry','sales.quotation','sales.customer_order','sales_order.view','invoice.view','delivery.view','delivery.create','project.view','tally.export'],
-  sales_manager: ['sales.enquiry','sales.quotation','sales.customer_order','sales_order.view','invoice.view','delivery.view','delivery.create','project.view','tally.export'],
-  sales_employee: ['sales.enquiry','sales.quotation','sales.customer_order','sales_order.view','invoice.view','delivery.view','delivery.create','project.view','tally.export'],
-  purchase_manager: ['purchase.reports.view','purchase.order','purchase.order.short_close','purchase.supplier_invoice','purchase_request.view','purchase_request.approve','quotation.approve','inventory.view','project.view','ht_outsource.view','ht_outsource.purchase_action','indent.view','indent.review','indent.convert','receipt.view','rejection.view','debitnote.view','debitnote.create','debitnote.record','backup.view'],
-  purchase_employee: ['purchase.reports.view','purchase.order','purchase.supplier_invoice','purchase_request.view','inventory.view','project.view','ht_outsource.view','ht_outsource.purchase_action','indent.view','indent.review','indent.convert','receipt.view','rejection.view','debitnote.view','debitnote.create'],
-  production_manager: ['production.view','production.requirement.manage','job_card.view','job_card.create','job_card.approve','job_card.assign','job_card.dispatch_request','job_card.update_progress','material_request.view','material_request.create','material_request.submit','material_request.approve','material_request.cancel','production.entry.create','production.qc.view','production.qc.manage','material_issue.view','employee.view','project.view','ht_outsource.view','ht_outsource.create','indent.view','indent.additional','rejection.view','ballooning.view','ballooning.manage','ballooning.approve'],
-  production_employee: ['production.view','job_card.view','job_card.update_progress','job_card.dispatch_request','production.entry.create','production.qc.view','production.qc.manage','material_request.view','material_request.create','material_request.submit','material_request.cancel','material_issue.view','project.view','ht_outsource.view','ht_outsource.create','indent.view','indent.additional','rejection.view','ballooning.view','ballooning.manage'],
-  store_manager: ['store.module','material_request.view','material_request.edit','material_issue.view','material_issue.create','material_issue.confirm','material_return.view','material_return.create','inventory.view','inventory.adjust','inventory.transaction.view','purchase_request.create','purchase_request.view','store.audit.view','employee.view','project.view','ht_outsource.view','ht_outsource.store_action','indent.view','indent.create','indent.edit','indent.submit','receipt.view','receipt.create','arrival.create','rejection.view','rejection.forward','debitnote.view','debitnote.create'],
-  store_incharge: ['store.module','material_request.view','material_request.edit','material_issue.view','material_issue.create','material_issue.confirm','material_return.view','material_return.create','inventory.view','inventory.adjust','inventory.transaction.view','purchase_request.create','purchase_request.view','store.audit.view','employee.view','project.view','ht_outsource.view','ht_outsource.store_action','indent.view','indent.create','indent.edit','indent.submit','receipt.view','receipt.create','arrival.create','rejection.view','rejection.forward','debitnote.view','debitnote.create'],
-  store_employee: ['store.module','material_request.view','material_request.edit','material_issue.view','material_issue.create','material_issue.confirm','material_return.view','material_return.create','inventory.view','inventory.transaction.view','purchase_request.create','purchase_request.view','store.audit.view','employee.view','project.view','ht_outsource.view','ht_outsource.store_action','indent.view','indent.create','indent.edit','indent.submit','receipt.view','receipt.create','arrival.create','rejection.view','rejection.forward','debitnote.view','debitnote.create']
+  sales_executive: ['sales.enquiry','sales.quotation','sales.customer_order','sales_order.view','invoice.view','delivery.view','delivery.create','project.view','tally.export','inventory.item.lookup'],
+  sales_manager: ['sales.enquiry','sales.quotation','sales.customer_order','sales_order.view','invoice.view','delivery.view','delivery.create','project.view','tally.export','inventory.item.lookup'],
+  sales_employee: ['sales.enquiry','sales.quotation','sales.customer_order','sales_order.view','invoice.view','delivery.view','delivery.create','project.view','tally.export','inventory.item.lookup'],
+  purchase_manager: ['purchase.reports.view','purchase.order','purchase.order.short_close','purchase.supplier_invoice','purchase_request.view','purchase_request.approve','vendor_enquiry.create','quotation.approve','inventory.view','project.view','ht_outsource.view','ht_outsource.purchase_action','indent.view','indent.review','indent.convert','receipt.view','rejection.view','debitnote.view','debitnote.create','debitnote.record','backup.view','vendor_quotation.revision','procurement.document.view','procurement.document.upload'],
+  purchase_employee: ['purchase.reports.view','purchase.order','purchase.supplier_invoice','purchase_request.view','vendor_enquiry.create','inventory.view','project.view','ht_outsource.view','ht_outsource.purchase_action','indent.view','indent.review','indent.convert','receipt.view','rejection.view','debitnote.view','debitnote.create','vendor_quotation.revision','procurement.document.view','procurement.document.upload'],
+  production_manager: ['production.view','production.requirement.manage','job_card.view','job_card.create','job_card.approve','job_card.assign','job_card.dispatch_request','job_card.update_progress','material_request.view','material_request.create','material_request.submit','material_request.approve','material_request.cancel','production.entry.create','production.qc.view','production.qc.manage','material_issue.view','employee.view','project.view','ht_outsource.view','ht_outsource.create','indent.view','indent.additional','receipt.view','rejection.view','ballooning.view','ballooning.manage','ballooning.approve','inventory.item.lookup'],
+  production_employee: ['production.view','job_card.view','job_card.update_progress','job_card.dispatch_request','production.entry.create','production.qc.view','production.qc.manage','material_request.view','material_request.create','material_request.submit','material_request.cancel','material_issue.view','project.view','ht_outsource.view','ht_outsource.create','indent.view','indent.additional','receipt.view','rejection.view','ballooning.view','ballooning.manage','inventory.item.lookup'],
+  store_manager: STORE_MANAGER_PERMISSION_MATRIX,
+  store_incharge: ['store.module','material_request.view','material_request.edit','material_issue.view','material_issue.create','material_issue.confirm','material_return.view','material_return.create','inventory.view','inventory.adjust','inventory.transaction.view','purchase_request.create','purchase_request.view','store.audit.view','employee.view','project.view','ht_outsource.view','ht_outsource.store_action','indent.view','indent.create','indent.edit','indent.submit','purchase.order.receipt.view','receipt.view','receipt.create','arrival.create','rejection.view','rejection.forward','debitnote.view','debitnote.create'],
+  store_employee: ['store.module','material_request.view','material_request.edit','material_issue.view','material_issue.create','material_issue.confirm','material_return.view','material_return.create','inventory.view','inventory.transaction.view','purchase_request.create','purchase_request.view','store.audit.view','employee.view','project.view','ht_outsource.view','ht_outsource.store_action','indent.view','indent.create','indent.edit','indent.submit','purchase.order.receipt.view','receipt.view','receipt.create','arrival.create','rejection.view','rejection.forward','debitnote.view','debitnote.create']
 });
 
 export const ALLOWED_PERMISSION_KEYS = Object.freeze([...new Set(Object.values(ROLE_PERMISSIONS).flat())].sort());
-export const permissionsForRole = (roleKey, overrides) => Array.isArray(overrides) ? overrides : (ROLE_PERMISSIONS[roleKey] || []);
+export const permissionsForRole = (roleKey, overrides) =>
+  withStoreManagerPermissions(roleKey, Array.isArray(overrides) ? overrides : (ROLE_PERMISSIONS[roleKey] || []));
 export const hasPermissionForRole = (roleKey, required, overrides) => {
   const available = new Set(permissionsForRole(roleKey, overrides));
   const list = Array.isArray(required) ? required : [required];

@@ -1,5 +1,4 @@
 import express from 'express';
-import { createHash } from 'node:crypto';
 import { getPool } from './database.js';
 import { requireAdmin, safeAuditValues } from './auth.js';
 import { hasPermissionForRole } from './departmentAccess.js';
@@ -85,13 +84,7 @@ const nextNumber = async (client) => {
   await client.query("SELECT pg_advisory_xact_lock(hashtext('procurement-sequence:storePurchaseRequest'))");
   const sequence = await client.query("SELECT last_number FROM procurement_sequences WHERE sequence_key='storePurchaseRequest' FOR UPDATE");
   const maximum = await client.query("SELECT COALESCE(max((regexp_match(pr_number,'([0-9]+)$'))[1]::bigint),0) AS n FROM purchase_requests");
-  const legacy = await client.query("SELECT data FROM erp_state WHERE storage_key='storePurchaseRequests'");
-  let max = Math.max(Number(sequence.rows[0]?.last_number || 0), Number(maximum.rows[0]?.n || 0));
-  for (const row of Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : []) {
-    const suffix = String(row?.prNumber || '').match(/(\d+)$/);
-    if (suffix) max = Math.max(max, Number(suffix[1]));
-  }
-  const value = max + 1;
+  const value = Math.max(Number(sequence.rows[0]?.last_number || 0), Number(maximum.rows[0]?.n || 0)) + 1;
   await client.query(
     `INSERT INTO procurement_sequences(sequence_key,last_number,updated_at) VALUES('storePurchaseRequest',$1,now())
      ON CONFLICT(sequence_key) DO UPDATE SET last_number=EXCLUDED.last_number,updated_at=now()`,
@@ -211,67 +204,6 @@ router.delete('/:prNumber', requireAdmin, async (req, res) => {
     await audit(client, req, row.pr_number, 'DELETE', row.payload, payload, reason);
     await client.query('COMMIT');
     res.json({ record: await rowView(client, deleted.rows[0]) });
-  } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
-});
-
-router.get('/migration-preview', requireAdmin, async (req, res) => {
-  const [legacy, current] = await Promise.all([
-    getPool().query("SELECT data,updated_at FROM erp_state WHERE storage_key='storePurchaseRequests'"),
-    getPool().query('SELECT pr_number,payload,deleted_at FROM purchase_requests')
-  ]);
-  const source = Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : [];
-  const byId = new Map(current.rows.map((row) => [row.pr_number, row]));
-  const eligible = []; const existing = []; const conflicts = []; const deleted = []; const seen = new Set();
-  for (const record of source) {
-    const id = text(record?.prNumber);
-    if (!id || seen.has(id)) { conflicts.push({ id, reason: !id ? 'Missing Purchase Request number.' : 'Duplicate legacy identifier.' }); continue; }
-    seen.add(id);
-    const row = byId.get(id);
-    if (row?.deleted_at) { deleted.push({ id, reason: 'Database record is soft-deleted.' }); continue; }
-    if (row) {
-      (canonical(row.payload) === canonical(record) ? existing : conflicts).push({ id, reason: canonical(row.payload) === canonical(record) ? 'Already present.' : 'PostgreSQL record differs.' });
-      continue;
-    }
-    try { validate(record, { requireId: true }); eligible.push(record); }
-    catch (error) { conflicts.push({ id, reason: error.message }); }
-  }
-  res.json({ eligible, existing, conflicts, deleted, counts: { eligible: eligible.length, existing: existing.length, conflicts: conflicts.length, deleted: deleted.length }, legacyUpdatedAt: legacy.rows[0]?.updated_at || null });
-});
-
-router.post('/migration-preview/import-selected', requireAdmin, async (req, res) => {
-  const ids = req.body?.records;
-  if (!Array.isArray(ids) || !ids.length || ids.length > 1000) throw bad('Select between 1 and 1000 Purchase Requests from the Admin migration preview.');
-  const client = await getPool().connect();
-  try {
-    await client.query('BEGIN');
-    const legacy = await client.query("SELECT data FROM erp_state WHERE storage_key='storePurchaseRequests' FOR SHARE");
-    const source = Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : [];
-    const imported = []; const conflicts = [];
-    for (const id of [...new Set(ids.map(text))]) {
-      const matches = source.filter((record) => text(record?.prNumber) === id);
-      if (matches.length !== 1) { conflicts.push({ id, reason: 'Legacy source record is missing or duplicated.' }); continue; }
-      const payload = matches[0];
-      try { validate(payload, { requireId: true }); }
-      catch (error) { conflicts.push({ id, reason: error.message }); continue; }
-      const current = await client.query('SELECT 1 FROM purchase_requests WHERE pr_number=$1 FOR UPDATE', [id]);
-      if (current.rowCount) { conflicts.push({ id, reason: 'PostgreSQL row already exists or is protected by deletion.' }); continue; }
-      const mrNumber = text(payload.mrNumber);
-      if (mrNumber) {
-        const mr = await client.query('SELECT deleted_at FROM material_requests WHERE mr_number=$1', [mrNumber]);
-        if (!mr.rowCount || mr.rows[0].deleted_at) { conflicts.push({ id, reason: `Material Request ${mrNumber} is missing or deleted.` }); continue; }
-      }
-      const token = `legacy-purchase-request:${createHash('sha256').update(id).digest('hex')}`;
-      const saved = await client.query(
-        `INSERT INTO purchase_requests(pr_number,mr_number,status,project_id,payload,create_token,created_by,updated_by)
-         VALUES($1,$2,$3,$4,$5::jsonb,$6,$7,$7) RETURNING *`,
-        [id, mrNumber, text(payload.status) || 'Pending Approval', text(payload.projectId), JSON.stringify(payload), token, req.user?.email || '']
-      );
-      await insertItems(client, id, payload.items);
-      await audit(client, req, id, 'LEGACY_IMPORT', null, payload, 'Selected Admin import from preserved legacy data.');
-      imported.push(await rowView(client, saved.rows[0]));
-    }
-    await client.query('COMMIT');
-    res.json({ imported, conflicts });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
 });
 

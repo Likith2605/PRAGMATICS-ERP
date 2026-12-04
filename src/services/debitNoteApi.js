@@ -48,7 +48,3 @@ export const deleteDebitNote = (number, version, reason = '') =>
   request(`/debit-notes/${encodeURIComponent(number)}`, { method: 'DELETE', body: JSON.stringify({ version, reason }) });
 export const restoreDebitNote = (number, version, reason) =>
   request(`/debit-notes/${encodeURIComponent(number)}/restore`, { method: 'POST', body: JSON.stringify({ version, reason }) });
-
-export const getDebitNoteMigrationPreview = () => request('/debit-notes/migration-preview');
-export const importMissingDebitNotes = (records) =>
-  request('/debit-notes/migration-preview/import-missing', { method: 'POST', body: JSON.stringify({ records }) });

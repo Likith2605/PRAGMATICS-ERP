@@ -67,5 +67,3 @@ export const getSalesOrder = async (number) =>
 export const createSalesOrder = (data, createToken) => request('/sales-orders', { method: 'POST', body: JSON.stringify({ data, createToken }) });
 export const updateSalesOrder = (number, data, version) => request(`/sales-orders/${encodeURIComponent(number)}`, { method: 'PUT', body: JSON.stringify({ data, version }) });
 export const deleteSalesOrder = (number, version, reason = '') => request(`/sales-orders/${encodeURIComponent(number)}`, { method: 'DELETE', body: JSON.stringify({ version, reason }) });
-export const getSalesOrderMigrationPreview = () => request('/sales-orders/migration-preview');
-export const importMissingSalesOrders = (records) => request('/sales-orders/migration-preview/import-missing', { method: 'POST', body: JSON.stringify({ records }) });

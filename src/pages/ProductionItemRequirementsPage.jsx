@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import NotificationsPanel from '../components/NotificationsPanel.jsx';
 import { hasPermission, isAdmin } from '../utils/permissions.js';
+import { hydrateInventoryItemAuthority } from '../utils/storeService.js';
 import MaterialNameSelector from '../components/MaterialNameSelector.jsx';
 import { computeRequirementLines, getRequirementIndents } from '../utils/productionRequirementService.js';
 import {
@@ -12,9 +13,8 @@ import {
   deleteRequirement as deleteRequirementApi,
   requirementAction
 } from '../services/productionApi.js';
-import { getSalesOrder, listSalesOrders, normalizeSalesOrderItemLines } from '../services/salesOrderApi.js';
-import { getFullProjectData } from '../utils/projectTracker.js';
-import { listInventoryItems } from '../services/inventoryApi.js';
+import { normalizeSalesOrderItemLines } from '../services/salesOrderApi.js';
+import { getProductionSalesOrderReference, listProductionInventoryItems, listProductionSalesOrderReferences } from '../services/productionApi.js';
 import { saveWorkflowDocument, deleteWorkflowDocument, openWorkflowDocument } from '../utils/workflowFiles.js';
 import { getDrawingInfo, openDrawing, attachDrawing, hasEnquiryDrawing } from '../utils/drawingLookup.js';
 
@@ -42,6 +42,9 @@ const isRequirementEditable = (rec) =>
   !!rec && (rec.status === REQUIREMENT_STATUS.DRAFT || rec.status === REQUIREMENT_STATUS.CANCELLED);
 
 const qty = (v) => Number(v) || 0;
+const requirementInventoryCodes = (rows) => (rows || []).flatMap((record) =>
+  (record.items || []).flatMap((item) => [item.itemCode, item.itemId, item.itemName])
+);
 
 const sameText = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
 
@@ -90,16 +93,20 @@ const blankForm = () => ({
 });
 
 /** Drawing No + total enquiry quantity for a project (Enquiry / Sales Order line items). */
-const enquiryDrawingInfo = (pid) => {
-  const items = (pid ? getFullProjectData(pid) : null)?.items || [];
+const projectSalesOrderItems = (pid, orders) => (orders || [])
+  .filter((order) => String(order.payload?.soDetails?.projectId || '') === String(pid || ''))
+  .flatMap((order) => normalizeSalesOrderItemLines(order));
+
+const enquiryDrawingInfo = (pid, orders) => {
+  const items = projectSalesOrderItems(pid, orders);
   const drawingNo = items.map((it) => String(it.drawingNo || '').trim()).find(Boolean) || '';
   const totalQty = items.reduce((sum, it) => sum + (Number(it.quantity) || 0), 0);
   return { drawingNo, qty: totalQty > 0 ? String(totalQty) : '' };
 };
 
 /** Every drawing number of a project, in enquiry order (no duplicates). */
-const enquiryDrawingNumbers = (pid) => {
-  const items = (pid ? getFullProjectData(pid) : null)?.items || [];
+const enquiryDrawingNumbers = (pid, orders) => {
+  const items = projectSalesOrderItems(pid, orders);
   return [...new Set(items.map((it) => String(it.drawingNo || '').trim()).filter(Boolean))];
 };
 
@@ -118,6 +125,8 @@ const ProductionItemRequirementsPage = () => {
   const [tick, setTick] = useState(0);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
+  const [inventoryLoading, setInventoryLoading] = useState(true);
+  const [inventoryError, setInventoryError] = useState('');
   const [inventoryRecords, setInventoryRecords] = useState([]);
   const [salesOrders, setSalesOrders] = useState([]);
   const [salesOrdersLoading, setSalesOrdersLoading] = useState(true);
@@ -134,7 +143,7 @@ const ProductionItemRequirementsPage = () => {
     let active = true;
     setSalesOrdersLoading(true);
     setSalesOrderError('');
-    listSalesOrders()
+    listProductionSalesOrderReferences()
       .then((records) => { if (active) setSalesOrders(records); })
       .catch((error) => {
         if (!active) return;
@@ -147,7 +156,7 @@ const ProductionItemRequirementsPage = () => {
 
   useEffect(() => {
     let active = true;
-    listInventoryItems()
+    listProductionInventoryItems()
       .then((rows) => { if (active) setInventoryRecords(rows); })
       .catch((err) => { if (active) setLoadError(err.message || 'Could not load Inventory for the requirement form.'); });
     return () => { active = false; };
@@ -156,13 +165,20 @@ const ProductionItemRequirementsPage = () => {
   const refresh = async () => {
     setLoading(true);
     setLoadError('');
+    setInventoryLoading(true);
+    setInventoryError('');
     try {
-      setRequirements(await listRequirements());
+      const rows = await listRequirements();
+      setRequirements(rows);
+      await hydrateInventoryItemAuthority(requirementInventoryCodes(rows)).catch((error) => {
+        setInventoryError(error.message || 'Inventory could not be loaded.');
+      });
       setTick((t) => t + 1);
     } catch (err) {
       setLoadError(err.message || 'Could not load item requirements from PostgreSQL.');
     } finally {
       setLoading(false);
+      setInventoryLoading(false);
     }
   };
 
@@ -174,11 +190,11 @@ const ProductionItemRequirementsPage = () => {
 
   /* Drawings of the selected project: several → user picks one, one → read-only. */
   const drawingOptions = useMemo(() => {
-    const list = enquiryDrawingNumbers(form.projectId);
+    const list = enquiryDrawingNumbers(form.projectId, salesOrders);
     const current = String(form.drawingNo || '').trim();
     if (current && !list.includes(current)) list.push(current);
     return list;
-  }, [form.projectId, form.drawingNo]);
+  }, [form.projectId, form.drawingNo, salesOrders]);
 
   /** Item Master record for a line that was chosen via the Material Name selector. */
   const masterOf = (it) => {
@@ -215,7 +231,7 @@ const ProductionItemRequirementsPage = () => {
           const rec = await fetchRequirement(wantedEdit);
           if (rec) {
             await refresh();
-            await handleEditClick(wantedEdit);
+            await handleEditClick(wantedEdit, rec);
             setSearchParams({}, { replace: true });
           }
         } catch { /* ignore invalid deep links */ }
@@ -361,7 +377,7 @@ const ProductionItemRequirementsPage = () => {
       return;
     }
     try {
-      const so = await getSalesOrder(ref);
+      const so = await getProductionSalesOrderReference(ref);
       if (!so?.payload) {
         throw new Error(`Sales Order ${ref} could not be retrieved from PostgreSQL.`);
       }
@@ -417,7 +433,7 @@ const ProductionItemRequirementsPage = () => {
 
   /** Project ID typed → pull Drawing No & Qty from the enquiry automatically. */
   const handleProjectIdChange = (value) => {
-    const info = enquiryDrawingInfo(value);
+    const info = enquiryDrawingInfo(value, salesOrders);
     setForm((f) => ({ ...f, projectId: value, ...info }));
     syncDrawingPdf(value, info.drawingNo);
   };
@@ -512,9 +528,9 @@ const ProductionItemRequirementsPage = () => {
     setMessage(null);
   };
 
-  const openEdit = (no) => {
+  const openEdit = (no, record = findRequirement(no)) => {
     if (!canManage) return denyManage();
-    const rec = findRequirement(no);
+    const rec = record;
     if (!rec) return;
     setForm({
       projectId: rec.projectId || '',
@@ -629,12 +645,12 @@ const ProductionItemRequirementsPage = () => {
     }
   };
 
-  const handleEditClick = async (no) => {
+  const handleEditClick = async (no, sourceRecord = null) => {
     if (!canManage) return denyManage();
-    const rec = findRequirement(no);
+    const rec = sourceRecord || findRequirement(no);
     if (!rec) return;
     if (isRequirementEditable(rec)) {
-      openEdit(no);
+      openEdit(no, rec);
       return;
     }
     if (rec.status === REQUIREMENT_STATUS.COMPLETED) {
@@ -646,9 +662,9 @@ const ProductionItemRequirementsPage = () => {
     );
     if (!ok) return;
     try {
-      await requirementAction(no, 'cancel', Number(rec.version) || 1, { reason: 'Editing started - re-opened for revision' });
+      const cancelled = await requirementAction(no, 'cancel', Number(rec.version) || 1, { reason: 'Editing started - re-opened for revision' });
       await refresh();
-      openEdit(no);
+      openEdit(no, cancelled.record || rec);
     } catch (e) {
       flash('err', e.message || 'Could not re-open the item requirement.');
     }
@@ -699,6 +715,7 @@ const ProductionItemRequirementsPage = () => {
     <>
       {loading && <div className="form-error" style={{ marginBottom: '12px' }}>Loading item requirements from PostgreSQL…</div>}
       {loadError && <div className="form-error" style={{ marginBottom: '12px' }}>{loadError}</div>}
+      {inventoryError && <div className="form-error" role="alert" style={{ marginBottom: '12px' }}>Inventory not loaded. {inventoryError}</div>}
     </>
   );
 
@@ -980,7 +997,8 @@ const ProductionItemRequirementsPage = () => {
       setMode('list');
       return null;
     }
-    const lines = computeRequirementLines(requirement);
+    const inventoryReady = !inventoryLoading && !inventoryError;
+    const lines = inventoryReady ? computeRequirementLines(requirement) : [];
     const indents = getRequirementIndents(requirement.requirementNumber);
     const isDraft = requirement.status === REQUIREMENT_STATUS.DRAFT;
     const shortage = lines.filter((l) => l.shortageQty > 0).length;
@@ -1019,7 +1037,6 @@ const ProductionItemRequirementsPage = () => {
 
         {messageBox}
         {statusBanner}
-
         <div className="content-block">
           <div className="block-header">
             <h3 className="block-title">Requirement Details</h3>
@@ -1088,11 +1105,11 @@ const ProductionItemRequirementsPage = () => {
             <h3 className="block-title">
               Required Items ({lines.length}{shortage > 0 ? ` · ${shortage} with shortage` : ''})
             </h3>
-            <span className={badgeClass(shortage > 0 ? 'Shortage' : 'Available')}>
-              {shortage > 0 ? `${shortage} item(s) in shortage` : 'Availability to be checked'}
+            <span className={badgeClass(inventoryReady ? (shortage > 0 ? 'Shortage' : 'Available') : 'Pending')}>
+              {inventoryLoading ? 'Loading inventory…' : inventoryError ? 'Inventory not loaded' : shortage > 0 ? `${shortage} item(s) in shortage` : 'Availability to be checked'}
             </span>
           </div>
-          <div className="history-table-wrapper">
+          {inventoryLoading ? <p className="muted-text">Loading inventory…</p> : inventoryError ? null : <div className="history-table-wrapper">
             <table className="history-table">
               <thead>
                 <tr>
@@ -1113,7 +1130,10 @@ const ProductionItemRequirementsPage = () => {
                 {lines.map((l) => (
                   <tr key={l.lineId}>
                     <td>{l.lineNo}</td>
-                    <td><strong>{l.itemName}</strong></td>
+                    <td>
+                      <strong>{l.itemName}</strong>
+                      {!l.inventoryMatched && <span className={badgeClass('Not In Stock')}>Not in inventory</span>}
+                    </td>
                     <td>{l.specification || '—'}</td>
                     <td>{l.size || '—'}</td>
                     <td>{l.purpose || '—'}</td>
@@ -1129,7 +1149,7 @@ const ProductionItemRequirementsPage = () => {
                 ))}
               </tbody>
             </table>
-          </div>
+          </div>}
         </div>
 
         <div className="content-block">

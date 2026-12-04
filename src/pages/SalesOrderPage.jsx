@@ -19,6 +19,11 @@ import { createSalesOrder, deleteSalesOrder, getSalesOrder, listSalesOrders, upd
 import { listQuotations } from '../services/quotationApi.js';
 import { getCustomerPurchaseOrders } from '../services/customerPurchaseOrderApi.js';
 import { isAdmin } from '../utils/auth.js';
+import { normalizeCustomerDetails } from '../utils/customerDetails.js';
+import {
+  findEligibleCustomerPurchaseOrders,
+  resolveCustomerPOSelection
+} from '../utils/salesOrderCustomerPOs.js';
 
 const parseINR = (v) => Number(String(v || '').replace(/[^0-9.-]/g, '')) || 0;
 
@@ -65,11 +70,15 @@ const SalesOrderPage = () => {
   const [history, setHistory] = useState([]);
   const [historySearch, setHistorySearch] = useState('');
   const [quotationList, setQuotationList] = useState([]);
-  const [customerPOList, setCustomerPOList] = useState([]);
+  const [projectCustomerPOs, setProjectCustomerPOs] = useState([]);
+  const [customerPOLookupMessage, setCustomerPOLookupMessage] = useState('');
+  const [customerPOLookupError, setCustomerPOLookupError] = useState(false);
+  const [customerPOLookupLoading, setCustomerPOLookupLoading] = useState(false);
   const [selectedOrder, setSelectedOrder] = useState(null);
   const [selectedOrderVersion, setSelectedOrderVersion] = useState(null);
   const [editingOrderVersion, setEditingOrderVersion] = useState(null);
   const createToken = useRef(globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`);
+  const projectLookupRequest = useRef(0);
   const [loadError, setLoadError] = useState('');
   const [historyLoading, setHistoryLoading] = useState(true);
   const [reportTab, setReportTab] = useState('orders'); // 'orders' | 'open'
@@ -135,22 +144,27 @@ const SalesOrderPage = () => {
       notes: q.notes || '',
       termsAndConditions: q.termsAndConditions || quotation?.termsAndConditions || ''
     }));
-    if (quotation?.customerDetails) setCustomerDetails(quotation.customerDetails);
+    if (quotation?.customerDetails) setCustomerDetails(normalizeCustomerDetails(quotation.customerDetails));
     if (quotation?.companyDetails) setCompanyDetails(quotation.companyDetails);
     if (quotation?.items?.length) setItems(quotation.items);
     setMode('create');
   };
 
-  const applyCustomerPOSource = (customerPO, soNumber) => {
+  const applyCustomerPOSource = (customerPO, soNumber, linkedQuotationReference) => {
     const po = customerPO?.poDetails || {};
+    const quotationReference = (linkedQuotationReference === undefined
+      ? [po.quotationRef, customerPO?.quotationRef]
+      .map((reference) => String(reference || '').trim())
+      .find((reference) => reference && reference !== '-') || ''
+      : linkedQuotationReference);
     setSoDetails((previous) => ({
       ...previous,
       soNumber: soNumber || previous.soNumber,
       deliveryDate: po.deliveryDueDate || previous.deliveryDate,
-      quotationRef: po.quotationRef || '',
-      customerPoNumber: po.customerPoNumber || '',
-      customerPoDate: po.customerPoDate || '',
-      projectId: po.projectId || '',
+      quotationRef: quotationReference || '',
+      customerPoNumber: po.customerPoNumber || customerPO?.reference || '',
+      customerPoDate: po.customerPoDate || customerPO?.date || '',
+      projectId: po.projectId || customerPO?.projectId || '',
       placeOfSupply: po.placeOfSupply || '',
       discount: po.discount || '',
       currency: po.currency || 'INR',
@@ -161,7 +175,7 @@ const SalesOrderPage = () => {
       notes: `Customer PO No: ${po.customerPoNumber || ''}${po.customerPoDate ? ` dated ${po.customerPoDate}` : ''}.${po.notes ? ` ${po.notes}` : ''}`,
       termsAndConditions: po.termsAndConditions || ''
     }));
-    if (customerPO?.customerDetails) setCustomerDetails(customerPO.customerDetails);
+    if (customerPO?.customerDetails) setCustomerDetails(normalizeCustomerDetails(customerPO.customerDetails));
     if (customerPO?.companyDetails) setCompanyDetails(customerPO.companyDetails);
     if (customerPO?.items?.length) setItems(customerPO.items);
     setMode('create');
@@ -174,9 +188,20 @@ const SalesOrderPage = () => {
   };
 
   const handleCustomerPOSourceChange = (reference) => {
-    setSoDetails((previous) => ({ ...previous, customerPoNumber: reference }));
-    const match = customerPOList.find((entry) => String(entry.reference).trim().toLowerCase() === reference.trim().toLowerCase());
-    if (match?.payload) applyCustomerPOSource(match.payload);
+    const match = projectCustomerPOs.find((entry) => String(entry.reference).trim().toLowerCase() === reference.trim().toLowerCase());
+    setSoDetails((previous) => ({
+      ...previous,
+      customerPoNumber: match?.reference || reference,
+      ...(match ? {} : { customerPoDate: '', quotationRef: '' })
+    }));
+    if (match?.payload) {
+      const selection = resolveCustomerPOSelection({
+        customerPO: match,
+        projectId: soDetails.projectId,
+        quotations: quotationList
+      });
+      if (selection) applyCustomerPOSource(selection.customerPO, soDetails.soNumber, selection.quotationRef);
+    }
   };
 
   useEffect(() => {
@@ -197,10 +222,9 @@ const SalesOrderPage = () => {
 
   useEffect(() => {
     let active = true;
-    Promise.all([listQuotations(), getCustomerPurchaseOrders()]).then(([quotes, pos]) => {
+    listQuotations().then((quotes) => {
       if (!active) return;
       setQuotationList(quotes);
-      setCustomerPOList(pos);
     }).catch((error) => { if (active) setLoadError(`Could not load source documents from PostgreSQL: ${error.message}`); });
     return () => { active = false; };
   }, []);
@@ -212,36 +236,58 @@ const SalesOrderPage = () => {
     setProjectSummaryList(getAllProjectsSummary());
   }, []);
 
-  const handleProjectLookup = (pid, directData) => {
-    setSoDetails((prev) => ({ ...prev, projectId: pid }));
+  const handleProjectIdChange = (pid) => {
+    const nextProjectId = String(pid || '');
+    if (nextProjectId.trim().toLowerCase() !== String(soDetails.projectId || '').trim().toLowerCase()) {
+      projectLookupRequest.current += 1;
+      setProjectCustomerPOs([]);
+      setCustomerPOLookupMessage('');
+      setCustomerPOLookupError(false);
+      setCustomerPOLookupLoading(false);
+      setProjectAutoLinkMsg('');
+      setSoDetails((previous) => ({
+        ...previous,
+        projectId: nextProjectId,
+        customerPoNumber: '',
+        customerPoDate: '',
+        quotationRef: ''
+      }));
+    } else {
+      setSoDetails((previous) => ({ ...previous, projectId: nextProjectId }));
+    }
+  };
+
+  const handleProjectLookup = async (pid, directData, selectedProject) => {
+    handleProjectIdChange(pid);
+    const lookupId = ++projectLookupRequest.current;
     if (!pid || !pid.trim()) {
       setProjectAutoLinkMsg('');
+      setProjectCustomerPOs([]);
+      setCustomerPOLookupMessage('');
+      setCustomerPOLookupError(false);
+      setCustomerPOLookupLoading(false);
       return;
     }
 
     const data = directData || getFullProjectData(pid);
-    if (data?.isLegacy) {
-      setProjectAutoLinkMsg('Historical archive record (Pre-ERP). Historical data is view-only and cannot be converted to a Sales Order.');
-      return;
-    }
-    if (data && (data.customerDetails?.customerName || data.customerDetails?.companyName || (data.items && data.items.length > 0))) {
+    const isHistoricalProject = Boolean(data?.isLegacy);
+    setCustomerPOLookupLoading(true);
+    setCustomerPOLookupError(false);
+    setCustomerPOLookupMessage('Loading Customer POs from PostgreSQL...');
+
+    if (!isHistoricalProject && data && (data.customerDetails?.customerName || data.customerDetails?.companyName || (data.items && data.items.length > 0))) {
       if (data.customerDetails) {
+        const sourceCustomerDetails = normalizeCustomerDetails(data.customerDetails);
         setCustomerDetails((prev) => ({
           ...prev,
-          customerName: data.customerDetails.customerName || prev.customerName,
-          companyName: data.customerDetails.companyName || prev.companyName,
-          address: data.customerDetails.address || prev.address,
-          contactNumber: data.customerDetails.contactNumber || prev.contactNumber,
-          email: data.customerDetails.email || prev.email,
-          gstNumber: data.customerDetails.gstNumber || prev.gstNumber
+          customerName: sourceCustomerDetails.customerName || prev.customerName,
+          companyName: sourceCustomerDetails.companyName || prev.companyName,
+          address: sourceCustomerDetails.address || prev.address,
+          contactNumber: sourceCustomerDetails.contactNumber || prev.contactNumber,
+          email: sourceCustomerDetails.email || prev.email,
+          gstNumber: sourceCustomerDetails.gstNumber || prev.gstNumber,
+          state: sourceCustomerDetails.state || prev.state
         }));
-      }
-
-      if (data.quotationRef && !soDetails.quotationRef) {
-        setSoDetails((prev) => ({ ...prev, quotationRef: data.quotationRef }));
-      }
-      if (data.customerPoNumber && !soDetails.customerPoNumber) {
-        setSoDetails((prev) => ({ ...prev, customerPoNumber: data.customerPoNumber }));
       }
 
       if (data.items && data.items.length > 0) {
@@ -254,6 +300,67 @@ const SalesOrderPage = () => {
       setProjectAutoLinkMsg(`✓ Linked to Project: ${pid} (${data.customerDetails?.companyName || data.customerDetails?.customerName || 'Matched'})`);
     } else {
       setProjectAutoLinkMsg('');
+    }
+
+    try {
+      const [salesOrders, customerPurchaseOrders, quotations] = await Promise.all([
+        listSalesOrders(),
+        getCustomerPurchaseOrders(),
+        listQuotations()
+      ]);
+      if (lookupId !== projectLookupRequest.current) return;
+
+      const directoryCustomerDetails = {
+        customerName: selectedProject?.customerName || data?.customerDetails?.customerName || '',
+        companyName: selectedProject?.companyName || data?.customerDetails?.companyName || '',
+        gstNumber: selectedProject?.gstin || data?.customerDetails?.gstNumber || data?.customerDetails?.gstin || '',
+        customerCode: selectedProject?.customerCode || data?.customerDetails?.customerCode || ''
+      };
+      const hasDirectoryCustomer = directoryCustomerDetails.customerName || directoryCustomerDetails.companyName;
+      const currentCustomerDetails = isHistoricalProject
+        ? {}
+        : hasDirectoryCustomer
+          ? directoryCustomerDetails
+          : { ...customerDetails, ...(data?.customerDetails || {}) };
+      const matchingPOs = findEligibleCustomerPurchaseOrders({
+        projectId: pid,
+        currentCustomerDetails: normalizeCustomerDetails(currentCustomerDetails),
+        salesOrders,
+        customerPurchaseOrders
+      });
+      setQuotationList(quotations);
+      setProjectCustomerPOs(matchingPOs);
+
+      if (matchingPOs.length === 1) {
+        const [customerPO] = matchingPOs;
+        const selection = resolveCustomerPOSelection({
+          customerPO,
+          projectId: pid,
+          quotations
+        });
+        if (selection) {
+          applyCustomerPOSource(selection.customerPO, soDetails.soNumber, selection.quotationRef);
+          setCustomerPOLookupMessage(`Customer PO ${selection.customerPoNumber} linked${selection.linkedQuotation ? ` with Quotation ${selection.linkedQuotation.reference}` : ''}.`);
+        } else {
+          setCustomerPOLookupMessage('The linked Customer PO record is missing its PO number.');
+          setCustomerPOLookupError(true);
+        }
+      } else if (matchingPOs.length > 1) {
+        setCustomerPOLookupMessage('Multiple matching Customer POs found. Select the applicable PO.');
+      } else if (isHistoricalProject) {
+        setProjectAutoLinkMsg('Historical archive record (Pre-ERP). Historical data is view-only and cannot be converted to a Sales Order.');
+        setCustomerPOLookupMessage('Historical projects cannot be linked to an active Customer PO.');
+        setCustomerPOLookupError(true);
+      } else {
+        setCustomerPOLookupMessage('No eligible Customer PO found for this Project ID and customer. You can continue without a Customer PO.');
+      }
+    } catch (error) {
+      if (lookupId !== projectLookupRequest.current) return;
+      setProjectCustomerPOs([]);
+      setCustomerPOLookupMessage(`Customer PO lookup failed: ${error.message}`);
+      setCustomerPOLookupError(true);
+    } finally {
+      if (lookupId === projectLookupRequest.current) setCustomerPOLookupLoading(false);
     }
   };
 
@@ -353,8 +460,8 @@ const SalesOrderPage = () => {
       if (isNew) {
         // Linked Quotation / Customer PO status and audit updates are committed
         // by the Sales Order API in the same PostgreSQL transaction.
-        Promise.all([listQuotations(), getCustomerPurchaseOrders()])
-          .then(([quotes, pos]) => { setQuotationList(quotes); setCustomerPOList(pos); })
+        listQuotations()
+          .then((quotes) => setQuotationList(quotes))
           .catch((error) => setLoadError(`Sales Order saved, but source refresh failed: ${error.message}`));
         appendAuditLog({
           action: 'SALES ORDER CREATED',
@@ -501,6 +608,12 @@ const SalesOrderPage = () => {
                   notes: '',
                   termsAndConditions: ''
                 });
+                projectLookupRequest.current += 1;
+                setProjectCustomerPOs([]);
+                setCustomerPOLookupMessage('');
+                setCustomerPOLookupError(false);
+                setCustomerPOLookupLoading(false);
+                setProjectAutoLinkMsg('');
                 setItems([{ ...emptyItem }]);
                 setEditingOrderVersion(null);
                 createToken.current = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
@@ -603,7 +716,7 @@ const SalesOrderPage = () => {
                                 if (act === 'edit') {
                                   const p = so.payload;
                                   setSoDetails(p.soDetails);
-                                  setCustomerDetails(p.customerDetails);
+                                  setCustomerDetails(normalizeCustomerDetails(p.customerDetails));
                                   setCompanyDetails(p.companyDetails);
                                   setItems(p.items);
                                   setEditingOrderVersion(so.version);
@@ -679,12 +792,48 @@ const SalesOrderPage = () => {
               </div>
               <div className="section-grid">
                 <div className="field-group">
+                  <label>Project ID (Master Auto-link)</label>
+                  <ProjectIdAutocomplete
+                    value={soDetails.projectId}
+                    onChange={handleProjectIdChange}
+                    onSelectProject={(pid, fullData, project) => handleProjectLookup(pid, fullData, project)}
+                    placeholder="Search or select Project ID (e.g. PE-2627-0001)..."
+                    autoLinkMsg={projectAutoLinkMsg}
+                  />
+                </div>
+                <div className="field-group">
                   <label>Sales Order No.</label>
                   <input
                     type="text"
                     value={soDetails.soNumber}
                     onChange={(e) => setSoDetails({ ...soDetails, soNumber: e.target.value })}
                   />
+                </div>
+                <div className="field-group">
+                  <label>Customer PO No.</label>
+                  <input
+                    type="text"
+                    value={soDetails.customerPoNumber}
+                    placeholder="Select or enter Customer PO No."
+                    list="sales-order-customer-po-options"
+                    onChange={(e) => handleCustomerPOSourceChange(e.target.value)}
+                  />
+                  <datalist id="sales-order-customer-po-options">
+                    {projectCustomerPOs.map((customerPO) => <option key={customerPO.reference} value={customerPO.reference}>{customerPO.company || ''}</option>)}
+                  </datalist>
+                  {customerPOLookupMessage && (
+                    <div
+                      role={customerPOLookupError ? 'alert' : 'status'}
+                      aria-live="polite"
+                      style={{
+                        marginTop: '4px',
+                        color: customerPOLookupError ? '#b91c1c' : '#475569',
+                        fontSize: '12px'
+                      }}
+                    >
+                      {customerPOLookupLoading ? 'Loading Customer POs from PostgreSQL...' : customerPOLookupMessage}
+                    </div>
+                  )}
                 </div>
                 <div className="field-group">
                   <label>Quotation Ref</label>
@@ -697,19 +846,6 @@ const SalesOrderPage = () => {
                   />
                   <datalist id="sales-order-quotation-options">
                     {quotationList.map((quotation) => <option key={quotation.reference} value={quotation.reference}>{quotation.company || ''}</option>)}
-                  </datalist>
-                </div>
-                <div className="field-group">
-                  <label>Customer PO No.</label>
-                  <input
-                    type="text"
-                    value={soDetails.customerPoNumber}
-                    placeholder="Select or enter Customer PO No."
-                    list="sales-order-customer-po-options"
-                    onChange={(e) => handleCustomerPOSourceChange(e.target.value)}
-                  />
-                  <datalist id="sales-order-customer-po-options">
-                    {customerPOList.map((customerPO) => <option key={customerPO.reference} value={customerPO.reference}>{customerPO.company || ''}</option>)}
                   </datalist>
                 </div>
                 <div className="field-group">
@@ -734,16 +870,6 @@ const SalesOrderPage = () => {
                     type="date"
                     value={soDetails.deliveryDate}
                     onChange={(e) => setSoDetails({ ...soDetails, deliveryDate: e.target.value })}
-                  />
-                </div>
-                <div className="field-group">
-                  <label>Project ID (Master Auto-link)</label>
-                  <ProjectIdAutocomplete
-                    value={soDetails.projectId}
-                    onChange={(val) => setSoDetails((prev) => ({ ...prev, projectId: val }))}
-                    onSelectProject={(pid, fullData) => handleProjectLookup(pid, fullData)}
-                    placeholder="Search or select Project ID (e.g. PE-2627-0001)..."
-                    autoLinkMsg={projectAutoLinkMsg}
                   />
                 </div>
                 <div className="field-group">
@@ -1054,7 +1180,7 @@ const SalesOrderPage = () => {
                 className="button-secondary"
                 onClick={() => {
                   setSoDetails(selectedOrder.soDetails);
-                  setCustomerDetails(selectedOrder.customerDetails);
+                  setCustomerDetails(normalizeCustomerDetails(selectedOrder.customerDetails));
                   setCompanyDetails(selectedOrder.companyDetails);
                   setItems(selectedOrder.items);
                   setEditingOrderVersion(selectedOrderVersion);

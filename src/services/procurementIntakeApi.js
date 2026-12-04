@@ -44,11 +44,42 @@ export const listProcurementRecords = async (kind) => {
   cacheConfirmedProcurementRecords(kind, records);
   return records;
 };
+export const searchVendorEnquiryVendors = async (query) => {
+  const body = await request(`/vendor-enquiries/vendors?search=${encodeURIComponent(String(query || ''))}`);
+  if (!Array.isArray(body.records)) throw new Error('Vendor Enquiry vendor search response did not contain a record list.');
+  return body.records;
+};
 export const getProcurementRecord = async (kind, id) => (await request(`/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`)).record;
 export const reserveProcurementNumber = async (kind) => (await request(`/sequences/${encodeURIComponent(kind)}/next`)).number;
 export const createProcurementRecord = async (kind, data, createToken) => {
   const result = await request(`/${encodeURIComponent(kind)}`, { method: 'POST', body: JSON.stringify({ data, createToken }) });
   cacheConfirmedProcurementRecord(kind, result.record);
+  return result;
+};
+export const createVendorEnquiriesFromIndent = async (data, createToken) => {
+  const result = await request('/vendor-enquiries/from-indent', {
+    method: 'POST',
+    body: JSON.stringify({ data, createToken })
+  });
+  (result.records || []).forEach((record) => cacheConfirmedProcurementRecord('vendorEnquiry', record));
+  return result;
+};
+export const getVendorQuotationRevisionHistory = async (quotationNumber) =>
+  request(`/vendor-quotations/${encodeURIComponent(quotationNumber)}/revisions`);
+export const requestVendorQuotationRevision = async (quotationNumber, reason) =>
+  request(`/vendor-quotations/${encodeURIComponent(quotationNumber)}/revision-requests`, {
+    method: 'POST', body: JSON.stringify({ reason })
+  });
+export const submitVendorQuotationRevision = async (quotationNumber, data, version, submissionToken) =>
+  request(`/vendor-quotations/${encodeURIComponent(quotationNumber)}/revisions`, {
+    method: 'POST', body: JSON.stringify({ data, version, submissionToken })
+  });
+export const createVendorEnquiryFollowup = async (parentEnquiryNumber, sourceQuotationNumber, reason, vendorId, allocations, createToken) => {
+  const result = await request(`/vendor-enquiries/${encodeURIComponent(parentEnquiryNumber)}/follow-ups`, {
+    method: 'POST',
+    body: JSON.stringify({ sourceQuotationNumber, reason, vendorId, allocations, createToken })
+  });
+  if (result.record) cacheConfirmedProcurementRecord('vendorEnquiry', result.record);
   return result;
 };
 export const updateProcurementRecord = async (kind, id, data, version) => {
@@ -65,11 +96,6 @@ export const deleteProcurementRecord = async (kind, id, version, reason) => {
   }
   return result;
 };
-export const getProcurementMigrationPreview = (kind) => request(`/${encodeURIComponent(kind)}/migration-preview`);
-export const importMissingProcurementRecords = (kind, records) => request(`/${encodeURIComponent(kind)}/migration-preview/import-missing`, {
-  method: 'POST', body: JSON.stringify({ records })
-});
-
 const cacheConfirmedPurchaseOrders = (records) => {
   if (typeof localStorage === 'undefined') return;
   try { localStorage.setItem('supplierPOHistory', JSON.stringify(records)); } catch { /* PostgreSQL already confirmed the write */ }
@@ -125,26 +151,18 @@ export const shortClosePurchaseOrderApi = async (id, version, reason, remarks) =
   return result;
 };
 export const savePurchaseIndentQualityCheck = async (record, indentVersion) => {
-  const result = await request('/purchase-indent-quality-checks', { method: 'POST', body: JSON.stringify({ data: record, indentVersion, qcVersion: Number(record.version || record.recordVersion || 0) }) });
-  if (typeof localStorage !== 'undefined') {
-    try {
-      const rows = JSON.parse(localStorage.getItem('qualityChecks') || '[]');
-      const current = Array.isArray(rows) ? rows : [];
-      localStorage.setItem('qualityChecks', JSON.stringify([result.record, ...current.filter((item) => String(item?.qcNumber) !== String(result.record.qcNumber))]));
-    } catch { /* cache refresh is best-effort after the authoritative response */ }
-  }
-  cacheConfirmedProcurementRecord('purchaseIndent', result.indent);
-  return result;
+  return request('/purchase-indent-quality-checks', { method: 'POST', body: JSON.stringify({ data: record, indentVersion, qcVersion: Number(record.version || record.recordVersion || 0) }) });
 };
 export const listPurchaseIndentQualityChecks = async () => {
-  const records = (await request('/purchase-indent-quality-checks')).records || [];
-  if (typeof localStorage !== 'undefined') {
-    try {
-      const current = JSON.parse(localStorage.getItem('qualityChecks') || '[]');
-      localStorage.setItem('qualityChecks', JSON.stringify([...(Array.isArray(current) ? current.filter((item) => !item?.indentNumber) : []), ...records]));
-    } catch { /* server remains authoritative if the display cache cannot be written */ }
-  }
-  return records;
+  return (await request('/purchase-indent-quality-checks')).records || [];
+};
+/** Posts an indent-linked inspection through PostgreSQL. The response is the
+ *  only evidence used to update local display caches; a failure leaves the
+ *  browser copy unchanged and surfaces the server error to the caller. */
+export const postPurchaseIndentQualityCheckStockApi = async (qcNumber) => {
+  return request(`/purchase-indent-quality-checks/${encodeURIComponent(qcNumber)}/post-stock`, {
+    method: 'POST', body: '{}'
+  });
 };
 
 const cacheSupplierInvoices = (records) => {
@@ -182,10 +200,4 @@ export const deleteSupplierInvoiceApi = async (id, version, reason) => {
   const current = typeof localStorage === 'undefined' ? [] : (() => { try { return JSON.parse(localStorage.getItem('supplierInvoiceHistory') || '[]'); } catch { return []; } })();
   cacheSupplierInvoices(current.filter((item) => String(item?.reference) !== String(id)));
   return result;
-};
-export const getSupplierInvoiceMigrationPreviewApi = () => request('/supplier-invoices/migration-preview');
-export const importSupplierInvoicesApi = async (records) => {
-  const result = await request('/supplier-invoices/migration-preview/import-missing', { method: 'POST', body: JSON.stringify({ records }) });
-  const rows = await listSupplierInvoicesApi();
-  return { ...result, records: rows };
 };

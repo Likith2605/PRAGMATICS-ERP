@@ -30,9 +30,12 @@ globalThis.window = {
   fetch: async () => ({ ok: true, json: async () => ({ success: true }) }),
   dispatchEvent: () => true
 };
-await import('./helpers/availability-api-stub.mjs');
+const { storeAuditEntries } = await import('./helpers/availability-api-stub.mjs');
+const { installWorkflowStockPostingStub } = await import('./helpers/workflow-stock-posting-stub.mjs');
+installWorkflowStockPostingStub();
 
 const W = await import('../src/utils/workflowService.js');
+const { hydrateInventoryItemAuthority } = await import('../src/utils/storeService.js');
 const V = await import('../src/utils/vendorMaster.js');
 const { hasPermission } = await import('../src/utils/permissions.js');
 
@@ -90,7 +93,6 @@ const loginAs = (department, roleKey, name) => {
 
 const ls = (key, fallback) => JSON.parse(localStorage.getItem(key) ?? JSON.stringify(fallback));
 const notifications = () => ls('notifications', []);
-const auditLog = () => ls('storeAuditLog', []);
 
 const seed = () => {
   localStorage.setItem(
@@ -178,6 +180,8 @@ const invQty = (code) => {
 /* =================================== scenario =================================== */
 section('Setup');
 seed();
+await hydrateInventoryItemAuthority();
+await W.hydrateSalesOrderAuthority();
 check(W.getSalesOrders().length === 3, 'seeded 3 sales orders');
 check(W.getPurchaseOrders().length === 3, 'seeded 3 purchase orders');
 
@@ -380,7 +384,8 @@ check(
 
 section('7. Quality Check (Production only) + auto rejection report');
 loginAs('Store Department', 'store_manager', 'Suresh Store');
-expectThrows(() => W.saveQualityCheck({ receiptNumber: rec1.receipt.receiptNumber, items: [] }), /Permission denied/, 'store cannot perform QC');
+expectThrows(() => W.saveQualityCheck({ receiptNumber: rec1.receipt.receiptNumber, items: [] }), /inspection results for at least one material/, 'Store receipt inspection passes Store authorization but still enforces required inspection lines');
+expectThrows(() => W.saveQualityCheck({ indentNumber: 'IND-QC-STORE-DENIED', items: [] }), /Permission denied/, 'Store cannot perform Purchase Indent Quality checks');
 
 loginAs('Production Department', 'production_employee', 'Kiran Production');
 expectThrows(
@@ -418,14 +423,15 @@ check(
 
 section('8. Approved material → inventory (Store) with idempotence');
 loginAs('Store Department', 'store_manager', 'Suresh Store');
-const posted = W.postApprovedMaterialToInventory(qc1.qcNumber);
-check(posted.posted === 2, 'two accepted lines posted');
+const posted = await W.postApprovedMaterialToInventory(qc1.qcNumber);
+check(posted.movements.length === 2, 'two accepted lines posted');
 check(invQty('RAW-002') === 18, `RAW-002 stock now ${invQty('RAW-002')}`);
 check(invQty('RAW-003') === 13, `RAW-003 stock now ${invQty('RAW-003')} (10 + 3)`);
 const txs = ls('stockTransactions', []);
 check(txs.filter((t) => t.qcNumber === qc1.qcNumber && t.type === 'IN').length === 2, 'two IN stock transactions recorded');
 check(txs[0].poReference === 'PO-001', 'stock transaction carries PO reference');
-expectThrows(() => W.postApprovedMaterialToInventory(qc1.qcNumber), /already been posted/, 'double posting blocked');
+const retryPost = await W.postApprovedMaterialToInventory(qc1.qcNumber);
+check(retryPost.duplicate === true && retryPost.movements.length === 2, 'double posting is idempotent on the server');
 
 section('9. Rejection forwarding Store → Purchase → Vendor');
 loginAs('Sales Department', 'sales_employee', 'Ravi Sales');
@@ -487,7 +493,7 @@ const qc2 = W.saveQualityCheck({
 check(qc2.status === W.QC_STATUS.APPROVED, 'second QC approved');
 check(W.getRejectionReports().length === 1, 'no new rejection report for a clean QC');
 loginAs('Store Department', 'store_manager', 'Suresh Store');
-W.postApprovedMaterialToInventory(qc2.qcNumber);
+await W.postApprovedMaterialToInventory(qc2.qcNumber);
 check(invQty('RAW-003') === 15, `RAW-003 fully replenished to ${invQty('RAW-003')}`);
 
 section('11. Sales Order material procurement status');
@@ -547,7 +553,7 @@ check(qc3.status === W.QC_STATUS.APPROVED, 'QC approved for SO-003 material');
 check(W.getPOProgress('PO-003').status === W.PO_STATUS.FULL, 'normal fully accepted receipt is Fully Received');
 check(!W.getPOProgress('PO-003').closureReady, 'physical fulfillment stays separate from inventory/invoice closure');
 loginAs('Store Department', 'store_manager', 'Suresh Store');
-W.postApprovedMaterialToInventory(qc3.qcNumber);
+await W.postApprovedMaterialToInventory(qc3.qcNumber);
 check(invQty('RAW-004') === 10, 'new material created in inventory');
 check(W.getPOProgress('PO-003').status === W.PO_STATUS.FULL, 'inventory posting preserves canonical Fully Received status');
 const so3 = W.getSalesOrderMaterialStatus('SO-003');
@@ -577,7 +583,8 @@ check(chain.qualityChecks.length === 2, 'chain: 2 quality checks');
 check(chain.rejections.length === 1, 'chain: 1 rejection report');
 check(chain.materialStatus.overallStatus === 'MATERIALS PENDING', 'chain carries material status');
 
-const audit = auditLog();
+await new Promise((resolve) => setTimeout(resolve, 0));
+const audit = storeAuditEntries;
 [
   'MATERIAL AVAILABILITY CHECK',
   'PURCHASE INDENT CREATED',
@@ -592,7 +599,7 @@ const audit = auditLog();
 ].forEach((action) => check(audit.some((a) => a.action === action), `audit log: ${action}`));
 
 check(notifications().length > 10, `${notifications().length} notifications generated`);
-check(audit.every((a) => a.user && a.timestamp), 'audit entries carry user + timestamp');
+check(audit.every((a) => a.action && a.reference), 'audit entries are persisted through the Store audit API');
 
 section('15. Idempotent seeding');
 W.ensureWorkflowSeeded();
@@ -708,7 +715,7 @@ check(
 
 // Store posts only the passed quantity to inventory.
 loginAs('Store Department', 'store_manager', 'Suresh Store');
-W.postApprovedMaterialToInventory(qc4.qcNumber);
+await W.postApprovedMaterialToInventory(qc4.qcNumber);
 check(invQty('RAW-009') === 6, `only the passed quantity (6) reached inventory (got ${invQty('RAW-009')})`);
 check(W.getQualityCheck(qc4.qcNumber).postedToInventory === true, 'QC marked as posted to inventory');
 const prog4 = W.getPOProgress('PO-004');
@@ -1195,7 +1202,8 @@ const replQC = W.saveQualityCheck({
   ]
 });
 loginAs('Store Department', 'store_manager', 'Suresh Store');
-W.postApprovedMaterialToInventory(replQC.qcNumber);
+await W.postApprovedMaterialToInventory(replQC.qcNumber);
+await hydrateInventoryItemAuthority();
 const finalP4 = W.getPOProgress('PO-004');
 check(finalP4.openRejected === 0, 'approved replacement clears the original rejection balance');
 check(
@@ -1639,7 +1647,7 @@ const qQC = W.saveQualityCheck({
   }))
 });
 loginAs('Store Department', 'store_manager', 'Suresh Store');
-W.postApprovedMaterialToInventory(qQC.qcNumber);
+await W.postApprovedMaterialToInventory(qQC.qcNumber);
 const plate = S.getInventoryItems().find((i) => i.itemCode === 'MAT-001');
 check(
   Number(plate?.currentQty) > 0,

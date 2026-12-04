@@ -14,9 +14,8 @@
  *   - ordered quantity can never be raised by a receipt, inspection or invoice;
  *   - a rejected quantity keeps the PO open until replacement material has
  *     itself been received and accepted against the same PO;
- *   - a Purchase Order that does not exist in PostgreSQL (preserved legacy
- *     snapshot only) is never written to — legacy records stay untouched until
- *     an Administrator explicitly imports them.
+ *   - a Purchase Order that does not exist in PostgreSQL is never written to,
+ *     so reconciliation cannot create or infer a business record.
  */
 import { safeAuditValues } from './auth.js';
 
@@ -221,8 +220,8 @@ export const measurePurchaseOrder = async (client, po) => {
 
 /**
  * Recomputes and persists PO progress/status. Must be called inside the
- * transaction that changed the source record. Returns null when the PO only
- * exists in the preserved legacy snapshot (never silently modified).
+ * transaction that changed the source record. Returns null when the PO does
+ * not exist in PostgreSQL (never silently created).
  */
 export const reconcilePurchaseOrderProgress = async (client, req, poNumber, reason = 'Material receipt reconciliation') => {
   const reference = String(poNumber || '').trim();

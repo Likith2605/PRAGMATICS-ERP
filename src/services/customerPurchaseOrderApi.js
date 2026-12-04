@@ -18,7 +18,6 @@ const request = async (path, options = {}) => {
 };
 
 export const getCustomerPurchaseOrders = async () => (await request('')).records || [];
-export const reserveNextCustomerPONumber = async () => (await request('/next-number', { method: 'POST', body: '{}' })).poNumber;
 export const getCustomerPurchaseOrder = async (poNumber) => (await request(`/${encodeURIComponent(poNumber)}`)).record;
 export const importCustomerPurchaseOrders = async (records) => request('/import', {
   method: 'POST', body: JSON.stringify({ records })

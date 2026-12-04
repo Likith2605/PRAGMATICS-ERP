@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { NEUTRAL_LOGO_DATA_URI as defaultLogoUrl } from '../utils/companyBranding.js';
 import { useCompanyBranding } from '../utils/companyBranding.js';
 import { generateQuotationPDF } from '../services/pdfGenerator.js';
 import { generateRFQExcel } from '../services/excelGenerator.js';
 import { dateOnly } from '../utils/storeService.js';
 import { hasPendingEnquiryVendor } from '../utils/vendorQuotationVendor.js';
+import { hasPermission } from '../utils/permissions.js';
 import { getProcurementRecord, listProcurementRecords, updateProcurementRecord } from '../services/procurementIntakeApi.js';
 
 const PdfDownloadIcon = () => (
@@ -48,28 +49,13 @@ const EmailIcon = () => (
   </svg>
 );
 
-const defaultRfqTerms = [
-  '1) Please quote your best rate, delivery days and payment terms.',
-  '2) Rates should state clearly whether GST & freight are included or extra.',
-  '3) Quotation is valid only until the validity date mentioned above.',
-  '4) Send your quotation to the Purchase Department by email / WhatsApp before the validity date.'
-];
-
-const getRfqTerms = (enq) => {
-  const custom = String(enq?.termsAndConditions || '').trim();
-  const lines = custom
-    ? custom.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
-    : defaultRfqTerms.slice();
-  if (enq?.validUntil && !lines.some((l) => l.includes(enq.validUntil))) {
-    lines.push(`${lines.length + 1}) Quotation valid until ${enq.validUntil}.`);
-  }
-  return lines.length > 0 ? lines : defaultRfqTerms;
-};
+const getVendorTermsAndConditions = (enq) => String(enq?.termsAndConditions ?? '');
 
 const VendorEnquiryPreviewPage = () => {
   const { logoUrl, companyName: brandName, company: brandCompany } = useCompanyBranding(defaultLogoUrl);
   const location = useLocation();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const [enquiry, setEnquiry] = useState(null);
   const [quotations, setQuotations] = useState([]);
   const [shareOpen, setShareOpen] = useState(false);
@@ -78,7 +64,7 @@ const VendorEnquiryPreviewPage = () => {
 
   useEffect(() => {
     let active = true;
-    let id = location.state?.enquiry?.enquiryNumber;
+    let id = searchParams.get('enquiryNumber') || location.state?.enquiry?.enquiryNumber;
     if (!id) {
       try { id = JSON.parse(localStorage.getItem('currentVendorEnquiry') || '{}')?.enquiryNumber; } catch { /* cache may be malformed; no attachment/data fallback */ }
     }
@@ -93,14 +79,20 @@ const VendorEnquiryPreviewPage = () => {
     });
     listProcurementRecords('vendorQuotation').then((rows) => { if (active) setQuotations(rows); }).catch((error) => { if (active) setMessage(`Vendor Quotations could not be loaded from PostgreSQL: ${error.message}`); });
     return () => { active = false; };
-  }, [location.state]);
+  }, [location.state, searchParams]);
 
   const vendors = enquiry?.vendors || [];
   const activeVendor = vendors[shareVendorIdx] || vendors[0] || null;
+  const canEditEnquiry = hasPermission('vendor_enquiry.create');
 
   const rfqDocPayload = () => ({
     documentTitle: `RFQ-${(enquiry && enquiry.enquiryNumber) || 'Enquiry'}`
   });
+
+  const handleEditEnquiry = () => {
+    if (!enquiry) return;
+    navigate('/vendor-enquiry', { state: { editVendorEnquiryNumber: enquiry.enquiryNumber } });
+  };
 
   const buildRfqMessage = (enq, vendor) => {
     const lines = (enq.items || []).map(
@@ -295,20 +287,6 @@ const VendorEnquiryPreviewPage = () => {
           <button className="button-secondary" onClick={() => navigate('/vendor-enquiry')}>
             &larr; Back to Enquiries
           </button>
-          <button className="button-primary" onClick={handleDownloadPDF}>
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-              <PdfDownloadIcon /> Download RFQ PDF
-            </span>
-          </button>
-          <button
-            className="button-primary"
-            onClick={handleDownloadExcel}
-            style={{ background: '#166534', borderColor: '#15803d' }}
-          >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-              <ExcelIcon /> Download RFQ Excel
-            </span>
-          </button>
         </div>
       </div>
 
@@ -436,12 +414,8 @@ const VendorEnquiryPreviewPage = () => {
             <div className="doc-bottom-split">
               <div className="doc-terms-box" style={{ borderTop: '1px solid #000000' }}>
                 <div className="doc-box-title">Terms &amp; Conditions</div>
-                <div className="doc-terms-list">
-                  {getRfqTerms(enquiry).map((line, idx) => (
-                    <div key={idx} className="doc-term-item">
-                      {line}
-                    </div>
-                  ))}
+                <div className="doc-terms-list" style={{ display: 'block', whiteSpace: 'pre-wrap', lineHeight: 1.35 }}>
+                  {getVendorTermsAndConditions(enquiry)}
                 </div>
               </div>
 
@@ -478,20 +452,10 @@ const VendorEnquiryPreviewPage = () => {
           <PrintIcon /> Print
         </button>
 
-        {vendors.length > 0 && (
-          <select
-            className="action-select"
-            value={shareVendorIdx}
-            onChange={(e) => setShareVendorIdx(Number(e.target.value))}
-            title="Share with vendor"
-            style={{ width: 'auto', maxWidth: '260px' }}
-          >
-            {vendors.map((v, idx) => (
-              <option key={idx} value={idx}>
-                {v.name || `Vendor ${idx + 1}`}
-              </option>
-            ))}
-          </select>
+        {canEditEnquiry && (
+          <button className="button-secondary" onClick={handleEditEnquiry}>
+            Edit Enquiry
+          </button>
         )}
 
         <div style={{ position: 'relative' }}>

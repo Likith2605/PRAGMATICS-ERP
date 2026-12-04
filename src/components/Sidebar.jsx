@@ -85,7 +85,7 @@ const GROUPS = [
     { label: 'Ballooning Dashboard', path: '/ballooning', perm: 'ballooning.view', end: true },
     { label: 'New Inspection Project', path: '/ballooning/new', perm: 'ballooning.manage' },
     PRODUCTION_DASHBOARD_LINK,
-    { label: 'Item Requirements', path: '/production/item-requirements', perm: 'production.requirement.manage' },
+    { label: 'Item Requirements', path: '/production/item-requirements', perm: ['production.requirement.manage', 'production.view'] },
     { label: 'Quality Checks', path: '/quality-checks', perm: 'production.qc.view' },
     { label: 'Material Requests', path: '/production/material-requests', perm: 'material_request.create' },
     { label: 'HT Outsource Requests', path: '/ht-outsource', perm: 'ht_outsource.view' }
@@ -110,7 +110,6 @@ const GROUPS = [
     { label: 'Customers', path: '/customers', perm: 'sales_order.view' },
     { label: 'Employees', path: '/employees', perm: 'employee.view' },
     { label: 'Machine Master', path: '/machines', perm: 'settings.view' },
-    { label: 'Material & UOM Master', path: '/master-data', perm: ['inventory.view', 'settings.view'] },
     { label: 'Company Settings', path: '/settings', perm: 'settings.view' },
     { label: 'Backup & Export', path: '/backup-export', perm: 'backup.view' },
     { label: 'Recycle Bin', path: '/recycle-bin', perm: ['settings.view', 'store.module', 'purchase.order', 'purchase_request.view', 'production.view', 'sales_order.view', 'invoice.view'] }

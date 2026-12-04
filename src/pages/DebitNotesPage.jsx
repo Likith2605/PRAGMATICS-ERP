@@ -21,6 +21,7 @@ import {
 import { saveWorkflowDocument, openWorkflowDocument } from '../utils/workflowFiles.js';
 import { generateDebitNotePDF } from '../services/pdfGenerator.js';
 import { numberToWords } from '../utils/numberToWords.js';
+import { setDebitNoteAuthorityCache } from '../utils/workflowService.js';
 
 /** Mirrors workflowService.DEBIT_NOTE_STATUS so the UI keeps the same vocabulary. */
 export const DEBIT_NOTE_STATUS = Object.freeze({
@@ -146,8 +147,8 @@ const DebitNoteForm = ({ context, existing, onDone, onError }) => {
           <h3>Debit Note Header</h3>
         </div>
         <p style={{ margin: '0 0 14px', fontSize: '12.5px', color: '#475569' }}>
-          Every linked document below is fetched automatically from the Purchase Order, Material Receipt, Quality
-          Check and Rejection Report. Only the date, quantities and remarks are entered here.
+          Purchase Order, Material Receipt, Quality Inspection and Rejection Report details below are read-only source
+          records. Creating a Debit Note does not change inspection results; only the date, quantities and remarks are entered here.
         </p>
         <div className="section-grid">
           <div className="field-group">
@@ -837,7 +838,13 @@ const DebitNotesPage = () => {
     setLoading(true);
     setLoadError('');
     try {
-      const [nextNotes, nextCandidates] = await Promise.all([listDebitNotes(), getDebitNoteCandidates()]);
+      const [nextNotes, nextCandidates] = await Promise.all([
+        listDebitNotes().then((nextNotes) => {
+          setDebitNoteAuthorityCache(nextNotes);
+          return nextNotes;
+        }),
+        getDebitNoteCandidates()
+      ]);
       setNotes(nextNotes);
       setCandidates(nextCandidates);
     } catch (err) {
@@ -987,7 +994,7 @@ const DebitNotesPage = () => {
                 New Debit Note — Rejection Report {context.rejection.rejectionNumber}
               </h2>
               <p className="page-description">
-                Rejected {context.totalRejectedQty} · Already debited {context.totalDebitedQty} · Available{' '}
+                Rejected {context.totalRejectedQty} · Already claimed {context.totalClaimedQty} · Available{' '}
                 {context.totalRemainingQty}
               </p>
             </div>
@@ -1002,7 +1009,7 @@ const DebitNotesPage = () => {
             context={context}
             existing={null}
             onError={(err) => flash('err', err.message)}
-            onDone={(saved) => {
+            onDone={async (saved) => {
               if (!saved) {
                 setCreatingFor('');
                 return;
@@ -1011,7 +1018,7 @@ const DebitNotesPage = () => {
               setOpenNo(saved.debitNoteNumber);
               setNote(saved);
               setPendingReplacement(0);
-              reloadLists();
+              await reloadLists();
               flash('ok', `Debit Note ${saved.debitNoteNumber} saved as draft for ${saved.vendor || 'vendor'}.`);
             }}
           />
@@ -1038,7 +1045,7 @@ const DebitNotesPage = () => {
                       <th>Receipt</th>
                       <th>Vendor</th>
                       <th>Rejected Qty</th>
-                      <th>Debited</th>
+                      <th>Claimed</th>
                       <th>Available</th>
                       <th>Action</th>
                     </tr>
@@ -1061,6 +1068,15 @@ const DebitNotesPage = () => {
                           <strong>{num(c.totalRemainingQty)}</strong>
                         </td>
                         <td>
+                          {c.draftNoteNumbers?.length > 0 && (
+                            <button
+                              className="button-small button-secondary"
+                              style={{ marginRight: '6px' }}
+                              onClick={() => setOpenNo(c.draftNoteNumbers[0])}
+                            >
+                              Draft {c.draftNoteNumbers.join(', ')}
+                            </button>
+                          )}
                           <button className="button-small button-primary" onClick={() => setCreatingFor(c.rejection.rejectionNumber)}>
                             Create Debit Note
                           </button>

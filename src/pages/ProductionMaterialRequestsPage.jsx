@@ -20,11 +20,9 @@ import {
   closeMaterialRequest as closeServerMaterialRequest,
   getStoreIssues as getServerStoreIssues
 } from '../services/storeApi.js';
-import { listJobCards, listRequirements } from '../services/productionApi.js';
-import { listSalesOrders } from '../services/salesOrderApi.js';
+import { listJobCards, listProductionInventoryItems, listProductionSalesOrderReferences, listRequirements } from '../services/productionApi.js';
 import { listProcurementRecords } from '../services/procurementIntakeApi.js';
 import { listBoms } from '../services/bomApi.js';
-import { listInventoryItems } from '../services/inventoryApi.js';
 import {
   ACK_STATUS,
   computeAckLines,
@@ -165,10 +163,10 @@ const ProductionMaterialRequestsPage = () => {
         getServerMaterialRequests(),
         listJobCards(),
         listBoms(),
-        listInventoryItems(),
+        listProductionInventoryItems(),
         getServerStoreIssues(),
         listRequirements(),
-        listSalesOrders()
+        listProductionSalesOrderReferences()
       ]);
       setServerMRS(requests);
       setJobCards(cards);

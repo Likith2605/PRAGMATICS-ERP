@@ -26,10 +26,6 @@ const request = async (path, options = {}) => {
 
 export const listEnquiries = async () => (await request('/enquiries')).records || [];
 export const getEnquiry = async (id) => (await request(`/enquiries/${encodeURIComponent(id)}`)).record;
-export const getEnquiryMigrationPreview = () => request('/enquiries/migration-preview');
-export const importMissingEnquiries = (records) => request('/enquiries/migration-preview/import-missing', {
-  method: 'POST', body: JSON.stringify({ records })
-});
 export const createEnquiry = (data, { createToken, sequenceHint = 0 } = {}) => request('/enquiries', {
   method: 'POST', body: JSON.stringify({ data, createToken, sequenceHint })
 });

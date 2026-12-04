@@ -11,6 +11,7 @@ import {
   createStockVerification as createStockVerificationApi,
   getStockTransfer as getStockTransferApi,
   getStockVerification as getStockVerificationApi,
+  listInventoryAvailability as listInventoryAvailabilityApi,
   listInventoryItems as listInventoryItemsApi,
   listStockTransfers as listStockTransfersApi,
   listStockVerifications as listStockVerificationsApi,
@@ -40,31 +41,67 @@ let inventoryBatchAuthorityCache = [];
 let inventoryBatchesLoadPromise = null;
 let inventoryItemAuthorityCache = [];
 let inventoryItemsLoadPromise = null;
+let inventoryItemsLoadKey = '';
+let inventoryItemAuthorityLoaded = false;
+let inventoryItemAuthorityGeneration = 0;
 
-export const hydrateInventoryItemAuthority = async () => {
-  if (inventoryItemsLoadPromise) return inventoryItemsLoadPromise;
-  inventoryItemsLoadPromise = listInventoryItemsApi()
+const normalizeInventoryRows = (rows) => (Array.isArray(rows) ? rows : []).map((row) => ({
+  ...(row.payload || {}),
+  id: row.payload?.id || row.item_code || row.itemCode || row.payload?.itemCode || '',
+  itemCode: row.item_code || row.itemCode || row.payload?.itemCode || '',
+  itemName: row.material_name || row.itemName || row.payload?.itemName || '',
+  description: row.payload?.description || row.payload?.itemDescription || '',
+  category: row.category || row.payload?.category || 'Standard Part',
+  unit: row.unit || row.payload?.unit || 'Nos',
+  specification: row.payload?.specification || row.payload?.spec || '',
+  spec: row.payload?.spec || row.payload?.specification || '',
+  hsnSac: row.hsn_code || row.payload?.hsnSac || '',
+  currentQty: Number(row.current_qty ?? row.currentQty) || 0,
+  reservedQty: Number(row.reservedQty ?? row.payload?.reservedQty) || 0,
+  recordVersion: Number(row.version) || 1
+}));
+
+export const hydrateInventoryItemAuthority = async (codes = []) => {
+  const canReadFullInventory = hasPermission('inventory.view');
+  const requestedCodes = [...new Set((Array.isArray(codes) ? codes : [])
+    .map((code) => String(code || '').trim())
+    .filter(Boolean))].sort();
+  const loadKey = canReadFullInventory ? 'all' : `availability:${requestedCodes.join('\0')}`;
+  if (inventoryItemsLoadPromise) {
+    if (inventoryItemsLoadKey === loadKey) return inventoryItemsLoadPromise;
+    await inventoryItemsLoadPromise;
+    return hydrateInventoryItemAuthority(codes);
+  }
+  const generation = inventoryItemAuthorityGeneration;
+  inventoryItemsLoadKey = loadKey;
+  const load = (canReadFullInventory
+    ? listInventoryItemsApi()
+    : listInventoryAvailabilityApi(requestedCodes))
     .then((rows) => {
-      inventoryItemAuthorityCache = (Array.isArray(rows) ? rows : []).map((row) => ({
-        ...(row.payload || {}),
-        id: row.payload?.id || row.item_code || row.payload?.itemCode || '',
-        itemCode: row.item_code || row.payload?.itemCode || '',
-        itemName: row.material_name || row.payload?.itemName || '',
-        description: row.payload?.description || row.payload?.itemDescription || '',
-        category: row.category || row.payload?.category || 'Standard Part',
-        unit: row.unit || row.payload?.unit || 'Nos',
-        specification: row.payload?.specification || row.payload?.spec || '',
-        spec: row.payload?.spec || row.payload?.specification || '',
-        hsnSac: row.hsn_code || row.payload?.hsnSac || '',
-        currentQty: Number(row.current_qty) || 0,
-        reservedQty: Number(row.payload?.reservedQty) || 0,
-        recordVersion: Number(row.version) || 1
-      }));
+      if (generation !== inventoryItemAuthorityGeneration) return inventoryItemAuthorityCache;
+      inventoryItemAuthorityCache = normalizeInventoryRows(rows);
+      inventoryItemAuthorityLoaded = true;
       return inventoryItemAuthorityCache;
     })
-    .finally(() => { inventoryItemsLoadPromise = null; });
-  return inventoryItemsLoadPromise;
+    .finally(() => {
+      if (inventoryItemsLoadPromise === load) {
+        inventoryItemsLoadPromise = null;
+        inventoryItemsLoadKey = '';
+      }
+    });
+  inventoryItemsLoadPromise = load;
+  return load;
 };
+
+export const clearInventoryAuthorityCache = () => {
+  inventoryItemAuthorityGeneration += 1;
+  inventoryItemAuthorityCache = [];
+  inventoryItemAuthorityLoaded = false;
+  inventoryItemsLoadPromise = null;
+  inventoryItemsLoadKey = '';
+};
+
+export const isInventoryItemAuthorityLoaded = () => inventoryItemAuthorityLoaded;
 
 export const hydrateInventoryBatchAuthority = async () => {
   if (inventoryBatchesLoadPromise) return inventoryBatchesLoadPromise;
@@ -329,7 +366,7 @@ export const ensureSeededData = () => {
     'customerInvoiceHistory',
     'deliveryChallanHistory',
     'supplierInvoiceHistory',
-    'exportInvoiceHistory',
+    // exportInvoiceHistory is owned by /api/export-invoices and is no longer seeded here.
     'boms',
     'projectRequests',
     'vendorEnquiries',
@@ -471,6 +508,7 @@ export const machineLabel = (m) => {
 export const getInventoryItems = () => inventoryItemAuthorityCache;
 export const saveInventoryItems = (items) => {
   inventoryItemAuthorityCache = Array.isArray(items) ? items : [];
+  inventoryItemAuthorityLoaded = true;
   writeLS(LS.inventoryItems, inventoryItemAuthorityCache);
   return inventoryItemAuthorityCache;
 };
@@ -2546,6 +2584,7 @@ export const QUOTATION_PO_CREATED_STATUSES = [QUOTATION_STATUS.PO_CREATED, 'Orde
 /** Statuses a Purchase Order may be generated from. */
 export const QUOTATION_ACCEPTED_STATUSES = [
   QUOTATION_STATUS.ACCEPTED,
+  'Approved',
   QUOTATION_STATUS.PO_CREATED,
   'Ordered'
 ];

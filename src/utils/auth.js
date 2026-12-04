@@ -6,9 +6,11 @@ export const authHeaders = () => {
   const auth = getStoredAuth();
   if (!auth?.token) return {};
   const department = auth.activeDepartment || auth.department;
+  const resetEpoch = localStorage.getItem('erp_data_reset_epoch');
   return {
     Authorization: `Bearer ${auth.token}`,
-    ...(department ? { 'X-ERP-Department': department } : {})
+    ...(department ? { 'X-ERP-Department': department } : {}),
+    ...(resetEpoch ? { 'X-ERP-Reset-Epoch': resetEpoch } : {})
   };
 };
 

@@ -1,9 +1,11 @@
 import express from 'express';
 import { getPool } from './database.js';
-import { requireAdmin, safeAuditValues } from './auth.js';
+import { safeAuditValues } from './auth.js';
 import { hasPermissionForRole } from './departmentAccess.js';
+import { requireCurrentResetEpoch } from './dataResetEpoch.js';
 
 const router = express.Router();
+router.use(requireCurrentResetEpoch);
 const bad = (message) => Object.assign(new Error(message), { status: 400 });
 const conflict = (message, current = null) => Object.assign(new Error(message), { status: 409, current });
 const isAdmin = (req) => req.user?.roleKey === 'admin' || req.user?.roleKey === 'administrator' || req.user?.role === 'Administrator';
@@ -78,13 +80,6 @@ const readSource = async (client, soNumber) => {
   if (!lines.length) throw conflict('Sales Order has no material lines.');
   return { payload, lines };
 };
-const legacyRecordError = (record) => {
-  if (!record || typeof record !== 'object' || Array.isArray(record)) return 'Record must be an object.';
-  if (!String(record.soNumber || '').trim()) return 'Sales Order number is missing.';
-  if (!Array.isArray(record.lines) || !record.lines.length) return 'Material check lines are missing.';
-  return null;
-};
-
 router.get('/', async (req, res) => {
   if (!canRead(req)) throw forbidden();
   const result = await getPool().query(
@@ -179,66 +174,6 @@ router.post('/:soNumber/production-notified', async (req, res) => {
     await audit(client, req, soNumber, 'PRODUCTION_NOTIFIED', current.data, after);
     await client.query('COMMIT');
     res.json({ record: checkView(updated.rows[0]), duplicate: false });
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
-  } finally { client.release(); }
-});
-
-router.get('/migration-preview', requireAdmin, async (_req, res) => {
-  const pool = getPool();
-  const [legacy, current, salesOrders] = await Promise.all([
-    pool.query("SELECT data FROM erp_state WHERE storage_key='soMaterialAvailabilityChecks'"),
-    pool.query("SELECT record_id,data FROM module_records WHERE storage_key='soMaterialAvailabilityChecks'"),
-    pool.query('SELECT so_number FROM sales_orders WHERE deleted_at IS NULL')
-  ]);
-  const rows = Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : [];
-  const byId = new Map(current.rows.map((row) => [row.record_id, row.data]));
-  const validOrders = new Set(salesOrders.rows.map((row) => row.so_number));
-  const result = { eligible: [], existing: [], conflicts: [] };
-  const seen = new Set();
-  for (const record of rows) {
-    const soNumber = String(record?.soNumber || '').trim();
-    const invalid = legacyRecordError(record);
-    if (invalid) { result.conflicts.push({ soNumber, reason: invalid }); continue; }
-    if (seen.has(soNumber)) { result.conflicts.push({ soNumber, reason: 'Duplicate Sales Order check in the legacy snapshot.' }); continue; }
-    seen.add(soNumber);
-    if (!validOrders.has(soNumber)) { result.conflicts.push({ soNumber, reason: 'The referenced Sales Order is not present in PostgreSQL.' }); continue; }
-    if (!byId.has(soNumber)) result.eligible.push({ soNumber, record });
-    else if (JSON.stringify(byId.get(soNumber)) === JSON.stringify(record)) result.existing.push({ soNumber });
-    else result.conflicts.push({ soNumber, reason: 'A different PostgreSQL availability check already exists.' });
-  }
-  res.json({ ...result, counts: Object.fromEntries(Object.entries(result).map(([key, values]) => [key, values.length])) });
-});
-
-router.post('/migration-preview/import', requireAdmin, async (req, res) => {
-  const requested = req.body?.soNumbers;
-  if (!Array.isArray(requested) || !requested.length || requested.length > 1000) throw bad('Select between 1 and 1000 availability checks to import.');
-  const client = await getPool().connect();
-  try {
-    await client.query('BEGIN');
-    const legacy = await client.query("SELECT data FROM erp_state WHERE storage_key='soMaterialAvailabilityChecks' FOR SHARE");
-    const source = Array.isArray(legacy.rows[0]?.data) ? legacy.rows[0].data : [];
-    const byId = new Map(source.map((record) => [String(record?.soNumber || ''), record]));
-    const imported = [];
-    const conflicts = [];
-    for (const soNumber of [...new Set(requested.map(String))]) {
-      const record = byId.get(soNumber);
-      if (!record || legacyRecordError(record)) { conflicts.push({ soNumber, reason: 'The selected legacy check is no longer valid or present.' }); continue; }
-      const salesOrder = await client.query('SELECT 1 FROM sales_orders WHERE so_number=$1 AND deleted_at IS NULL FOR SHARE', [soNumber]);
-      if (!salesOrder.rowCount) { conflicts.push({ soNumber, reason: 'The referenced Sales Order is not present in PostgreSQL.' }); continue; }
-      const existing = await client.query("SELECT 1 FROM module_records WHERE storage_key='soMaterialAvailabilityChecks' AND record_id=$1 FOR UPDATE", [soNumber]);
-      if (existing.rowCount) { conflicts.push({ soNumber, reason: 'A PostgreSQL availability check already exists.' }); continue; }
-      await client.query(
-        `INSERT INTO module_records(storage_key,record_id,data,version,updated_at,updated_by)
-         VALUES('soMaterialAvailabilityChecks',$1,$2::jsonb,1,now(),$3)`,
-        [soNumber, JSON.stringify(record), req.user.email]
-      );
-      await audit(client, req, soNumber, 'LEGACY_IMPORT', null, record, 'Explicit Admin import from migration preview');
-      imported.push(soNumber);
-    }
-    await client.query('COMMIT');
-    res.json({ imported, conflicts });
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;

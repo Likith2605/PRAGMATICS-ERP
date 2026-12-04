@@ -1,6 +1,6 @@
 import express from 'express';
 import { getPool } from './database.js';
-import { requireAdmin, safeAuditValues } from './auth.js';
+import { safeAuditValues } from './auth.js';
 import { postStockMovement } from './stockLedger.js';
 import { hasPermissionForRole } from './departmentAccess.js';
 
@@ -10,15 +10,34 @@ const conflict = (message, current = null) => Object.assign(new Error(message), 
 const notFound = (message) => Object.assign(new Error(message), { status: 404 });
 const num = (value) => Number.isFinite(Number(value)) ? Number(value) : 0;
 const text = (value, fallback = '') => String(value ?? fallback).trim();
+const normalizeAvailabilityText = (value) => text(value)
+  .replace(/\u00a0/g, ' ')
+  .toLowerCase()
+  .replace(/\s+/g, ' ')
+  .replace(/(\d)\s+(mm|cm|km|kg|mg|ml|m|g|l)\b/g, '$1$2');
 const dateText = (value) => value instanceof Date ? value.toISOString().slice(0, 10) : String(value || '').slice(0, 10);
 const isAdmin = (req) => req.user?.roleKey === 'admin' || req.user?.role === 'Administrator';
 const allowRead = (req, res, next) => {
-  if (isAdmin(req) || hasPermissionForRole(req.user?.roleKey, ['store.module', 'inventory.view', 'inventory.transaction.view', 'inventory.adjust'], req.user?.rolePermissions || [])) return next();
+  if (isAdmin(req) || hasPermissionForRole(req.user?.roleKey, ['store.module', 'inventory.view', 'inventory.transaction.view', 'inventory.adjust'], req.user?.rolePermissions)) return next();
   return res.status(403).json({ error: 'Your department role does not allow Inventory reads.' });
 };
+const allowItemLookup = (req, res, next) => {
+  if (isAdmin(req) || hasPermissionForRole(req.user?.roleKey, ['store.module', 'inventory.view', 'inventory.item.lookup'], req.user?.rolePermissions)) return next();
+  return res.status(403).json({ error: 'Your department role does not allow Inventory Item Master lookups.' });
+};
+const allowAvailabilityRead = (req, res, next) => {
+  if (isAdmin(req) || hasPermissionForRole(req.user?.roleKey, [
+    'inventory.view', 'store.module', 'material_request.view', 'indent.view', 'production.requirement.manage'
+  ], req.user?.rolePermissions)) return next();
+  return res.status(403).json({ error: 'Your department role does not allow inventory availability checks.' });
+};
 const requireInventoryAdjustment = (req, res, next) => {
-  if (isAdmin(req) || hasPermissionForRole(req.user?.roleKey, ['inventory.adjust'], req.user?.rolePermissions || [])) return next();
+  if (isAdmin(req) || hasPermissionForRole(req.user?.roleKey, ['inventory.adjust'], req.user?.rolePermissions)) return next();
   return res.status(403).json({ error: 'Inventory adjustment requires explicit authorization.' });
+};
+const requireInventoryManagement = (req, res, next) => {
+  if (isAdmin(req) || hasPermissionForRole(req.user?.roleKey, ['inventory.manage'], req.user?.rolePermissions)) return next();
+  return res.status(403).json({ error: 'Inventory item deletion requires explicit Store Manager or Admin authorization.' });
 };
 const auditDocument = (client, req, module, recordId, action, before, after, reason = '') => client.query(
   `INSERT INTO erp_audit_log(user_id,email,role,module,record_id,record_label,action,reason,before_values,after_values)
@@ -114,7 +133,7 @@ const verificationView = async (client, row) => {
 
 const allowWrite = (req, res, next) => {
   if (req.user?.roleKey === 'admin' || req.user?.role === 'Administrator') return next();
-  const permissions = req.user?.rolePermissions || [];
+  const permissions = req.user?.rolePermissions;
   if (hasPermissionForRole(req.user?.roleKey, ['store.module', 'inventory.manage', 'inventory.adjust'], permissions)) return next();
   return res.status(403).json({ error: 'Your department role does not allow Inventory changes.' });
 };
@@ -127,7 +146,7 @@ const audit = (client, req, itemCode, action, before, after, reason = '') => cli
     before ? JSON.stringify(safeAuditValues(before)) : null, after ? JSON.stringify(safeAuditValues(after)) : null]
 );
 
-router.get('/items', async (req, res) => {
+router.get('/items', allowRead, async (req, res) => {
   const search = `%${text(req.query.search || '').toLowerCase()}%`;
   const result = await getPool().query(
     `SELECT * FROM inventory_items
@@ -139,7 +158,73 @@ router.get('/items', async (req, res) => {
   res.json({ records: result.rows });
 });
 
-router.get('/items/:itemCode', async (req, res) => {
+router.get('/availability', allowAvailabilityRead, async (req, res) => {
+  const rawCodes = req.query.codes;
+  const codes = rawCodes === undefined ? [] : Array.isArray(rawCodes) ? rawCodes : [rawCodes];
+  if (codes.length > 500) throw bad('At most 500 inventory codes can be checked at once.');
+  const requested = [...new Set(codes.map((code) => text(code)))].filter(Boolean);
+  if (requested.some((code) => code.length > 100)) throw bad('Inventory codes must be 100 characters or fewer.');
+  if (!requested.length) return res.json({ records: [] });
+  const lowered = requested.map((code) => code.toLowerCase());
+  const normalized = requested.map(normalizeAvailabilityText);
+  const result = await getPool().query(
+    `SELECT item_code,material_name,unit,current_qty,
+            CASE
+              WHEN COALESCE(NULLIF(payload->>'reservedQty',''),NULLIF(payload->>'reserved_qty',''),'') ~ '^-?[0-9]+([.][0-9]+)?$'
+              THEN GREATEST(COALESCE(NULLIF(payload->>'reservedQty',''),NULLIF(payload->>'reserved_qty',''))::numeric, 0)
+              ELSE 0
+            END AS reserved_qty
+       FROM inventory_items
+      WHERE deleted_at IS NULL
+         AND (lower(item_code)=ANY($1::text[]) OR
+           lower(btrim(regexp_replace(
+             regexp_replace(replace(material_name, chr(160), ' '), '\\s+', ' ', 'g'),
+             '([0-9])\\s+(mm|cm|km|kg|mg|ml|m|g|l)\\y', '\\1\\2', 'g'
+           )))=ANY($2::text[]))
+      ORDER BY material_name,item_code`,
+    [lowered, normalized]
+  );
+  res.json({
+    records: result.rows.map((row) => ({
+      itemCode: row.item_code,
+      itemName: row.material_name,
+      unit: row.unit,
+      currentQty: num(row.current_qty),
+      reservedQty: num(row.reserved_qty)
+    }))
+  });
+});
+
+router.get('/item-lookup', allowItemLookup, async (req, res) => {
+  const search = text(req.query.search || '').toLowerCase();
+  const pattern = `%${search}%`;
+  const result = await getPool().query(
+    `SELECT item_code,material_name,category,unit,hsn_code,
+            COALESCE(payload->>'description',payload->>'itemDescription','') AS description,
+            COALESCE(payload->>'specification',payload->>'spec','') AS specification
+       FROM inventory_items
+      WHERE deleted_at IS NULL
+        AND ($1='%%' OR lower(item_code) LIKE $1 OR lower(material_name) LIKE $1
+          OR lower(COALESCE(payload->>'description',payload->>'itemDescription','')) LIKE $1)
+      ORDER BY lower(material_name),item_code`,
+    [pattern]
+  );
+  res.json({
+    records: result.rows.map((row) => ({
+      id: row.item_code,
+      itemId: row.item_code,
+      itemCode: row.item_code,
+      itemName: row.material_name,
+      category: row.category,
+      unit: row.unit,
+      hsnSac: row.hsn_code,
+      description: row.description,
+      specification: row.specification
+    }))
+  });
+});
+
+router.get('/items/:itemCode', allowRead, async (req, res) => {
   const result = await getPool().query(
     'SELECT * FROM inventory_items WHERE item_code=$1 AND deleted_at IS NULL',
     [req.params.itemCode]
@@ -214,7 +299,7 @@ router.post('/items', allowWrite, async (req, res) => {
 });
 
 /** Authoritative soft delete. The row is retained for stock-ledger history. */
-router.delete('/items/:itemCode', requireAdmin, async (req, res) => {
+router.delete('/items/:itemCode', requireInventoryManagement, async (req, res) => {
   const itemCode = req.params.itemCode;
   const version = Number(req.body?.version);
   const reason = text(req.body?.reason);
@@ -883,7 +968,7 @@ router.get('/ledger', allowRead, async (req, res) => {
   res.json({ records: (await getPool().query(sql, pageValues)).rows, total, limit, offset });
 });
 
-router.get('/valuation', async (_req, res) => {
+router.get('/valuation', allowRead, async (_req, res) => {
   const result = await getPool().query(
     `SELECT item_code,material_name,category,unit,current_qty,unit_price,
         (current_qty*unit_price) AS valuation
@@ -892,7 +977,7 @@ router.get('/valuation', async (_req, res) => {
   res.json({ records: result.rows, total: result.rows.reduce((sum, row) => sum + num(row.valuation), 0) });
 });
 
-router.get('/lots', async (req, res) => {
+router.get('/lots', allowRead, async (req, res) => {
   const clauses = ['1=1'];
   const values = [];
   if (text(req.query.itemCode)) { values.push(req.query.itemCode); clauses.push(`item_code=$${values.length}`); }
@@ -902,57 +987,6 @@ router.get('/lots', async (req, res) => {
     values
   );
   res.json({ records: result.rows });
-});
-
-router.get('/migration-preview', requireAdmin, async (_req, res) => {
-  const [current, legacy] = await Promise.all([
-    getPool().query('SELECT item_code FROM inventory_items'),
-    getPool().query("SELECT record_id,data,version FROM module_records WHERE storage_key='inventoryItems'")
-  ]);
-  const active = new Set(current.rows.map((row) => row.item_code));
-  const eligible = [];
-  const identical = [];
-  const conflicting = [];
-  for (const row of legacy.rows) {
-    const code = text(row.data?.itemCode || row.record_id);
-    const payload = { ...(row.data || {}), itemCode: code };
-    if (!active.has(code)) eligible.push(payload);
-    else identical.push(payload);
-  }
-  res.json({ eligible, identical, conflicting, invalid: [], totalLegacy: legacy.rows.length });
-});
-
-router.post('/migration-preview/import-missing', requireAdmin, async (req, res) => {
-  const records = Array.isArray(req.body?.records) ? req.body.records : [];
-  if (!records.length) throw bad('Select at least one inventory record to import.');
-  const client = await getPool().connect();
-  try {
-    await client.query('BEGIN');
-    const imported = [];
-    for (const data of records) {
-      const code = text(data.itemCode || data.id);
-      if (!code) continue;
-      const exists = await client.query('SELECT 1 FROM inventory_items WHERE item_code=$1 FOR UPDATE', [code]);
-      if (exists.rowCount) continue;
-      await client.query(
-        `INSERT INTO inventory_items (item_code,material_name,category,unit,current_qty,reorder_level,min_order_qty,
-          unit_price,shelf_life_managed,shelf_life_days,location,hsn_code,version,payload)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,1,$13::jsonb)`,
-        [code, text(data.materialName || data.itemName || code), text(data.category, 'Raw Material'),
-          text(data.unit, 'Nos'), num(data.currentQty), num(data.reorderLevel ?? data.minReorderLevel),
-          num(data.minOrderQty), num(data.unitPrice), Boolean(data.shelfLifeManaged), Number(data.shelfLifeDays) || 0,
-          text(data.location), text(data.hsnCode), JSON.stringify({ ...data, importedBy: req.user?.email || 'Migration' })]
-      );
-      await client.query(
-        `INSERT INTO inventory_location_balances(item_code,location,quantity)
-         VALUES($1,$2,$3) ON CONFLICT(item_code,location) DO NOTHING`,
-        [code, text(data.location) || 'Unassigned', num(data.currentQty)]
-      );
-      imported.push(code);
-    }
-    await client.query('COMMIT');
-    res.json({ imported, count: imported.length });
-  } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
 });
 
 export default router;

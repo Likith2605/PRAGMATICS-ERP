@@ -6,23 +6,25 @@ import pg from 'pg';
 
 const databaseUrl = process.env.ERP_TEST_DATABASE_URL;
 if (!databaseUrl) throw new Error('ERP_TEST_DATABASE_URL is required; refusing DATABASE_URL.');
-if (decodeURIComponent(new URL(databaseUrl).pathname.replace(/^\//, '')) !== 'vyavastha_test') {
-    throw new Error('Refusing workflow-ledger tests outside vyavastha_test.');
+const expectedDatabase = process.env.ERP_TEST_DATABASE_NAME || 'vyavastha_test';
+if (decodeURIComponent(new URL(databaseUrl).pathname.replace(/^\//, '')) !== expectedDatabase) {
+    throw new Error(`Refusing workflow-ledger tests outside ${expectedDatabase}.`);
 }
 if (!process.env.ERP_ADMIN_EMAIL || !process.env.ERP_ADMIN_PASSWORD) {
     throw new Error('ERP Admin test credentials are required.');
 }
 const pool = new pg.Pool({ connectionString: databaseUrl });
 const identity = await pool.query('SELECT current_database() AS name');
-if (identity.rows[0]?.name !== 'vyavastha_test') {
+if (identity.rows[0]?.name !== expectedDatabase) {
     await pool.end();
-    throw new Error('Refusing DB writes: current_database() is not exactly vyavastha_test.');
+    throw new Error(`Refusing DB writes: current_database() is not exactly ${expectedDatabase}.`);
 }
 
 const port = Number(process.env.ERP_WORKFLOW_RECORDS_TEST_PORT || 3394);
 const base = `http://127.0.0.1:${port}`;
 const prefix = `WFTEST-${randomUUID().slice(0, 8)}`;
 const fixtureIds = {
+    stockTransactions: `${prefix}-TX`,
     materialArrivals: `${prefix}-ARR`,
     qualityChecks: `${prefix}-QC`,
     rejectionReports: `${prefix}-RR`
@@ -54,7 +56,7 @@ const start = async () => {
     for (let n = 0; n < 100; n += 1) {
         try {
             const health = await (await fetch(`${base}/api/health`)).json();
-            if (health.ready && health.database?.migrations?.some((m) => m.version === '005_module_records')) return;
+            if (health.ready && health.database?.migrations?.some((m) => m.version === '058_incoming_quality_relational')) return;
         } catch { /* server is still starting */ }
         await new Promise((resolve) => setTimeout(resolve, 200));
     }
@@ -78,8 +80,16 @@ const fixtureData = (key, id) => ({
     testFixture: prefix,
     items: [],
     ...(key === 'materialArrivals' ? { arrivalNumber: id, arrivalDate: '2026-11-26' } : {}),
-    ...(key === 'qualityChecks' ? { qcNumber: id, inspectionType: 'Arrival Inspection' } : {}),
-    ...(key === 'rejectionReports' ? { rejectionNumber: id, rejectedQty: 0 } : {})
+    ...(key === 'qualityChecks' ? {
+        qcNumber: id,
+        inspectionType: 'Arrival Inspection',
+        items: [{ materialCode: 'MAT-TEST', materialName: 'Test material', unit: 'kg', receivedQty: 4, acceptedQty: 3, rejectedQty: 1, batchNumber: 'B-TEST', parameters: 'visual' }]
+    } : {}),
+    ...(key === 'rejectionReports' ? {
+        rejectionNumber: id,
+        qcNumber: fixtureIds.qualityChecks,
+        items: [{ materialCode: 'MAT-TEST', materialName: 'Test material', unit: 'kg', rejectedQty: 1, reason: 'test rejection' }]
+    } : {})
 });
 
 try {
@@ -97,6 +107,35 @@ try {
             updatedBy: 'workflow-ledger-records.test'
         }));
         assert(created.status === 200 && (created.body.saved || []).some((row) => row.id === id), `${key} is created in PostgreSQL per-record storage`);
+
+        if (key === 'qualityChecks') {
+            const projection = await pool.query(
+                `SELECT q.status,q.module_record_id,i.material_name,i.received_qty,i.rejected_qty
+                   FROM incoming_quality_checks q
+                   JOIN incoming_quality_check_items i USING(qc_number)
+                  WHERE q.qc_number=$1`,
+                [id]
+            );
+            assert(projection.rowCount === 1 && projection.rows[0].status === 'Pending'
+                && projection.rows[0].module_record_id === id
+                && projection.rows[0].material_name === 'Test material'
+                && Number(projection.rows[0].received_qty) === 4
+                && Number(projection.rows[0].rejected_qty) === 1,
+            'qualityChecks writes a normalized QC and item projection in the same PostgreSQL transaction');
+        }
+        if (key === 'rejectionReports') {
+            const projection = await pool.query(
+                `SELECT r.qc_number,r.status,i.material_code,i.rejected_qty
+                   FROM incoming_rejection_reports r
+                   JOIN incoming_rejection_report_items i USING(rejection_number)
+                  WHERE r.rejection_number=$1`,
+                [id]
+            );
+            assert(projection.rowCount === 1 && projection.rows[0].qc_number === fixtureIds.qualityChecks
+                && projection.rows[0].material_code === 'MAT-TEST'
+                && Number(projection.rows[0].rejected_qty) === 1,
+            'rejectionReports writes a normalized report with a QC foreign-key link and item projection');
+        }
 
         const listed = await api(`/api/records/${key}`);
         assert((listed.body.records || []).some((row) => row.id === id && row.version >= 1), `${key} is read from authoritative per-record storage`);
@@ -117,6 +156,11 @@ try {
             updatedBy: 'workflow-ledger-records.test'
         }));
         assert((updated.body.saved || []).some((row) => row.id === id && row.version === 2), `${key} accepts a current-version update`);
+        if (key === 'qualityChecks') {
+            const projection = await pool.query('SELECT payload->>\'remarks\' AS remarks,module_version FROM incoming_quality_checks WHERE qc_number=$1', [id]);
+            assert(projection.rows[0]?.remarks === 'confirmed' && Number(projection.rows[0]?.module_version) === 2,
+                'qualityChecks updates refresh the relational projection and module version');
+        }
 
         const mirror = await api(`/api/state/${key}`, json('PUT', { data: [] }));
         assert(mirror.status >= 400, `${key} is rejected by the generic whole-key erp_state API`);
@@ -128,11 +172,16 @@ try {
             updatedBy: 'workflow-ledger-records.test'
         }));
         assert(deleted.status === 409, `${key} permanent deletion is blocked by its controlled workflow`);
+        assert(deleted.body.code === 'PROTECTED_DELETE', `${key} protected-delete rejection exposes a stable code`);
     }
 
     console.log(`Workflow ledger per-record PostgreSQL integration: ${assertions} passed, 0 failed.`);
 } finally {
     await pool.query('DELETE FROM erp_audit_log WHERE module = ANY($1::text[]) AND record_id LIKE $2', [Object.keys(fixtureIds), `${prefix}%`]);
+    await pool.query('DELETE FROM incoming_rejection_report_items WHERE rejection_number LIKE $1', [`${prefix}%`]);
+    await pool.query('DELETE FROM incoming_rejection_reports WHERE rejection_number LIKE $1', [`${prefix}%`]);
+    await pool.query('DELETE FROM incoming_quality_check_items WHERE qc_number LIKE $1', [`${prefix}%`]);
+    await pool.query('DELETE FROM incoming_quality_checks WHERE qc_number LIKE $1', [`${prefix}%`]);
     await pool.query('DELETE FROM module_records WHERE storage_key = ANY($1::text[]) AND record_id LIKE $2', [Object.keys(fixtureIds), `${prefix}%`]);
     await stop();
     await pool.end();

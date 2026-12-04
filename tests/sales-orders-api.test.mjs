@@ -3,6 +3,10 @@ import 'dotenv/config';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
+import {
+  findQuotationLinkedToCustomerPO,
+  findEligibleCustomerPurchaseOrders,
+} from '../src/utils/salesOrderCustomerPOs.js';
 
 const databaseUrl = process.env.ERP_TEST_DATABASE_URL;
 if (!databaseUrl) throw new Error('ERP_TEST_DATABASE_URL is required; refusing to use DATABASE_URL.');
@@ -53,11 +57,31 @@ try {
   token = await login();
   secondToken = await login();
   assert(token && secondToken && token !== secondToken, 'two independent authenticated client sessions are available');
+  const enquiryData = {
+    customerName: 'Sales Test Customer',
+    companyName: 'Isolated Sales Test',
+    requestedDate: new Date().toISOString().slice(0, 10),
+    address: 'Isolated test address',
+    items: [{ itemName: 'Linked test part', drawingNo: 'SO-TEST-DRAWING', quantity: 1, unit: 'Nos' }]
+  };
+  const enquiryCreated = await request('/api/enquiries', {
+    method: 'POST',
+    body: JSON.stringify({ data: enquiryData, createToken: randomUUID(), sequenceHint: 0 })
+  });
+  assert(enquiryCreated.status === 201 && /^PE-\d{4}-\d{4,}$/.test(enquiryCreated.body.record?.projectId || ''),
+    'Customer Enquiry creates and persists the shared Project ID');
+  const projectId = enquiryCreated.body.record.projectId;
+  const persistedEnquiry = await pool.query(
+    "SELECT data FROM module_records WHERE storage_key='projectRequests' AND record_id=$1",
+    [projectId]
+  );
+  assert(persistedEnquiry.rowCount === 1 && persistedEnquiry.rows[0].data.companyName === enquiryData.companyName,
+    'generated Project ID belongs to the PostgreSQL Customer Enquiry');
   const quoteNo = (await request('/api/quotations/next-number', { method: 'POST', body: '{}' })).body.quotationNumber;
   const quotePayload = {
     companyDetails: { companyName: 'Isolated Sales Test' },
     customerDetails: { customerName: 'Sales Test Customer', companyName: 'Isolated Sales Test' },
-    quotationDetails: { quotationNumber: quoteNo, quotationDate: new Date().toISOString().slice(0, 10), currency: 'INR', projectId: 'SOTEST' },
+    quotationDetails: { quotationNumber: quoteNo, quotationDate: new Date().toISOString().slice(0, 10), currency: 'INR', projectId },
     items: [{ itemName: 'Linked test part', quantity: 1, unitPrice: 50, amount: 50 }], totals: { grandTotal: 50 }
   };
   const quoteCreated = await request('/api/quotations', { method: 'POST', body: JSON.stringify({ data: quotePayload, createToken: randomUUID() }) });
@@ -65,24 +89,98 @@ try {
 
   const poNo = (await request('/api/customer-purchase-orders/next-number', { method: 'POST', body: '{}' })).body.poNumber;
   const poPayload = {
-    poDetails: { customerPoNumber: poNo, customerPoDate: new Date().toISOString().slice(0, 10), quotationRef: quoteNo, poStatus: 'Received' },
+    poDetails: { customerPoNumber: poNo, customerPoDate: new Date().toISOString().slice(0, 10), projectId, quotationRef: quoteNo, poStatus: 'Received' },
     customerDetails: { customerName: 'Sales Test Customer', companyName: 'Isolated Sales Test' },
     companyDetails: {}, items: [{ itemName: 'Linked test part', quantity: 1, deliveredQty: 0, balanceQty: 1, unitPrice: 50, amount: 50, gst: '18', unit: 'Nos' }],
     totals: { grandTotal: 59 }, currency: 'INR', amountInWords: 'fifty nine'
   };
   const poCreated = await request('/api/customer-purchase-orders', { method: 'POST', body: JSON.stringify({ createToken: randomUUID(), record: { reference: poNo, date: poPayload.poDetails.customerPoDate, company: 'Isolated Sales Test', payload: poPayload } }) });
   assert(poCreated.status === 201, 'source Customer PO is committed to isolated PostgreSQL');
+  const [salesOrderList, customerPOList, quotationList] = await Promise.all([
+    request('/api/sales-orders'),
+    request('/api/customer-purchase-orders'),
+    request('/api/quotations')
+  ]);
+  const storedSource = await pool.query(
+    `SELECT header_data->'poDetails'->>'projectId' AS project_id,
+            header_data->'poDetails'->>'quotationRef' AS quotation_ref,
+            header_data->'customerDetails'->>'customerName' AS customer_name
+     FROM customer_purchase_orders WHERE po_number=$1 AND deleted_at IS NULL`,
+    [poNo]
+  );
+  assert(storedSource.rowCount === 1
+    && storedSource.rows[0].project_id === projectId
+    && storedSource.rows[0].quotation_ref === quoteNo
+    && storedSource.rows[0].customer_name === 'Sales Test Customer',
+  'Customer PO PostgreSQL header preserves Project ID, quotation, and customer relationships');
+  const eligiblePOs = findEligibleCustomerPurchaseOrders({
+    projectId,
+    currentCustomerDetails: quotePayload.customerDetails,
+    salesOrders: salesOrderList.body.records || [],
+    customerPurchaseOrders: customerPOList.body.records || [],
+    quotations: quotationList.body.records || []
+  });
+  assert(eligiblePOs.length === 1
+    && eligiblePOs[0].reference === poNo
+    && eligiblePOs[0].date === poPayload.poDetails.customerPoDate
+    && eligiblePOs[0].payload.items[0].unitPrice === 50
+    && eligiblePOs[0].payload.items[0].amount === 50
+    && eligiblePOs[0].payload.poDetails.quotationRef === quoteNo,
+  'PostgreSQL Customer PO list response resolves to the exact project/customer with saved date, items, and quotation');
+  const selectedQuotation = findQuotationLinkedToCustomerPO({
+    projectId,
+    customerPO: eligiblePOs[0],
+    quotations: quotationList.body.records || []
+  });
+  assert(selectedQuotation?.reference === quoteNo,
+    'Project lookup resolves the PostgreSQL quotation linked to the eligible Customer PO');
 
   const soNumber = `SO-${new Date().getFullYear().toString().slice(-2)}${String(new Date().getMonth() + 1).padStart(2, '0')}${String(new Date().getDate()).padStart(2, '0')}-${randomUUID().slice(0, 8).toUpperCase()}`;
   const soPayload = {
-    soDetails: { soNumber, soDate: new Date().toISOString().slice(0, 10), quotationRef: quoteNo, customerPoNumber: poNo, orderStatus: 'Confirmed', currency: 'INR', exchangeRate: 1, projectId: 'SOTEST' },
-    customerDetails: quotePayload.customerDetails, companyDetails: quotePayload.companyDetails,
+    soDetails: { soNumber, soDate: new Date().toISOString().slice(0, 10), quotationRef: quoteNo, customerPoNumber: poNo, customerPoDate: poPayload.poDetails.customerPoDate, orderStatus: 'Confirmed', currency: 'INR', exchangeRate: 1, projectId },
+    customerDetails: { ...quotePayload.customerDetails, customerName: 'Sales Order Contact' }, companyDetails: quotePayload.companyDetails,
     items: [{ itemName: 'Linked test part', quantity: 1, unitPrice: 50, amount: 50, gstAmount: 9, unit: 'Nos' }],
     totals: { grandTotal: 59 }, amountInWords: 'fifty nine', amountINR: 59, currency: 'INR'
   };
+  const wrongProjectPayload = {
+    ...soPayload,
+    soDetails: { ...soPayload.soDetails, soNumber: `${soNumber}-WRONG-PROJECT`, projectId: `${projectId}-OTHER`, quotationRef: '' }
+  };
+  const wrongProject = await request('/api/sales-orders', {
+    method: 'POST', body: JSON.stringify({ data: wrongProjectPayload, createToken: randomUUID() })
+  });
+  assert(wrongProject.status === 409 && /selected Project ID/.test(wrongProject.body.error),
+    'Customer PO from another Project ID is rejected before conversion');
+  const wrongCustomerPayload = {
+    ...soPayload,
+    soDetails: { ...soPayload.soDetails, soNumber: `${soNumber}-WRONG-CUSTOMER`, quotationRef: '' },
+    customerDetails: { customerName: 'Different Customer', companyName: 'Different Company' }
+  };
+  const wrongCustomer = await request('/api/sales-orders', {
+    method: 'POST', body: JSON.stringify({ data: wrongCustomerPayload, createToken: randomUUID() })
+  });
+  assert(wrongCustomer.status === 409 && /selected customer/.test(wrongCustomer.body.error),
+    'Customer PO for another customer is rejected before conversion');
+  const wrongQuotePayload = {
+    ...soPayload,
+    soDetails: { ...soPayload.soDetails, soNumber: `${soNumber}-WRONG-QUOTE`, projectId: `${projectId}-OTHER`, customerPoNumber: '' }
+  };
+  const wrongQuote = await request('/api/sales-orders', {
+    method: 'POST', body: JSON.stringify({ data: wrongQuotePayload, createToken: randomUUID() })
+  });
+  assert(wrongQuote.status === 409 && /selected Project ID/.test(wrongQuote.body.error),
+    'Quotation from another Project ID is rejected before conversion');
+  const untouchedSources = await pool.query(
+    'SELECT (SELECT status FROM customer_purchase_orders WHERE po_number=$1) AS po_status,(SELECT balance_status FROM quotations WHERE quotation_number=$2) AS quote_status',
+    [poNo, quoteNo]
+  );
+  assert(untouchedSources.rows[0]?.po_status === 'Received' && untouchedSources.rows[0]?.quote_status === 'Pending',
+    'rejected document links do not change source statuses');
+
   const createToken = randomUUID();
   const created = await request('/api/sales-orders', { method: 'POST', body: JSON.stringify({ data: soPayload, createToken }) });
-  assert(created.status === 201 && created.body.record.version === 1, 'Sales Order create returns PostgreSQL-confirmed record and version');
+  assert(created.status === 201 && created.body.record.version === 1,
+    'Sales Order validates and persists linked PO and quotation for the same company despite differing contact names');
   const retry = await request('/api/sales-orders', { method: 'POST', body: JSON.stringify({ data: soPayload, createToken }) });
   assert(retry.status === 200 && retry.body.duplicate, 'idempotency retry returns the same Sales Order');
   const persisted = await pool.query('SELECT version,quotation_ref,customer_po_number FROM sales_orders WHERE so_number=$1', [soNumber]);
@@ -91,7 +189,12 @@ try {
   const poStatus = await pool.query('SELECT status,version FROM customer_purchase_orders WHERE po_number=$1', [poNo]);
   assert(quoteStatus.rows[0].balance_status === `Converted (${soNumber})` && poStatus.rows[0].status === `Converted (${soNumber})`, 'source document statuses update in the same PostgreSQL conversion transaction');
   const secondRead = await request(`/api/sales-orders/${encodeURIComponent(soNumber)}`, {}, secondToken);
-  assert(secondRead.status === 200 && secondRead.body.record.payload.items[0].itemName === 'Linked test part', 'second client reads persisted Sales Order and line items');
+  assert(secondRead.status === 200
+    && secondRead.body.record.payload.items[0].itemName === 'Linked test part'
+    && secondRead.body.record.payload.soDetails.customerPoNumber === poNo
+    && secondRead.body.record.payload.soDetails.customerPoDate === poPayload.poDetails.customerPoDate
+    && secondRead.body.record.payload.soDetails.quotationRef === quoteNo,
+  'reopened Sales Order returns the persisted Customer PO, PO date, and quotation references');
   assert((await request('/api/state/salesOrderHistory', { method: 'PUT', body: JSON.stringify({ data: [] }) })).status === 400, 'generic ERP state API rejects the converted Sales Order history key');
 
   normalizedOnlySoNumber = `SO-NORM-${randomUUID().slice(0, 8).toUpperCase()}`;
@@ -128,8 +231,9 @@ try {
     'normalized Sales Order customer remains available for Item Requirements');
   const normalizedList = await request('/api/sales-orders');
   assert(normalizedList.body.records.some((record) => record.reference === normalizedOnlySoNumber
-    && record.payload.items.length === 2),
-  'Sales Order list refresh exposes normalized item lines');
+    && record.payload.items.length === 2
+    && record.payload.soDetails.projectId === 'SOTEST-NORM'),
+  'PostgreSQL Sales Order list exposes normalized item lines and the linked Project ID');
 
   await pool.query(
     `INSERT INTO sales_orders
@@ -165,6 +269,8 @@ try {
   const deletedRow = await pool.query('SELECT deleted_at,deleted_by,delete_reason FROM sales_orders WHERE so_number=$1', [soNumber]);
   assert(deletedRow.rows[0].deleted_at && deletedRow.rows[0].deleted_by && deletedRow.rows[0].delete_reason, 'deletion metadata is preserved in PostgreSQL');
   assert((await request(`/api/sales-orders/${encodeURIComponent(soNumber)}`)).status === 404, 'deleted Sales Order is excluded from active reads');
+  const activeSalesOrders = await request('/api/sales-orders');
+  assert(!activeSalesOrders.body.records.some((record) => record.reference === soNumber), 'Sales Order list excludes soft-deleted PostgreSQL rows');
   const audits = await pool.query("SELECT action FROM erp_audit_log WHERE module='salesOrders' AND record_id=$1 ORDER BY id", [soNumber]);
   assert(audits.rows.some((row) => row.action === 'CREATE') && audits.rows.some((row) => row.action === 'UPDATE') && audits.rows.some((row) => row.action === 'SOFT_DELETE'), 'create, edit and delete audit history persists');
 
