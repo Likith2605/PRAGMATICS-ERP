@@ -140,14 +140,24 @@ try {
     accountNumber: '1234567890',
     ifscCode: 'ABCD0123456',
     customFields: [{ id: `profile-field-${suffix}`, name: 'Shift Preference', value: 'Day' }],
-    skillAssessments: [{
-      year: new Date().getFullYear(),
-      category: 'Production',
-      isoKnowledge: 'Intermediate',
-      computerSkills: 'Basic',
-      productKnowledge: 'Advanced',
-      qualityActivity: 'Expert'
-    }]
+    skillAssessments: [
+      {
+        year: new Date().getFullYear() - 1,
+        category: 'Production',
+        isoKnowledge: 'A (Excellent)',
+        computerSkills: 'B (Good)',
+        productKnowledge: 'C (Average)',
+        qualityActivity: 'D (Below Average)'
+      },
+      {
+        year: new Date().getFullYear(),
+        category: 'Production',
+        isoKnowledge: 'E (Poor)',
+        computerSkills: 'F (Fail)',
+        productKnowledge: 'N/A',
+        qualityActivity: 'A (Excellent)'
+      }
+    ]
   };
   const saved = await request(`/api/employees/profile/${encodeURIComponent(recordId)}`, {
     token: adminToken,
@@ -161,6 +171,8 @@ try {
   assert.equal(saved.body.profile.personalContact, profileData.personalContact);
   assert.equal(saved.body.profile.customFields[0].value, 'Day');
   assert.equal(saved.body.profile.skillAssessments[0].category, 'Production');
+  assert.equal(saved.body.profile.skillAssessments.length, 2, 'assessment years are saved independently');
+  assert.equal(saved.body.profile.skillAssessments[0].computerSkills, 'B (Good)', 'each assessment field saves independently');
   const profileIndexAfter = await request('/api/employees/profiles', { token: adminToken });
   assert.equal(profileIndexAfter.body.records.find((row) => row.id === recordId)?.hasProfile, true, 'profile index status updates after a profile is saved');
 
@@ -180,7 +192,7 @@ try {
   assert.equal(reloaded.body.profile.aadhaarNumber, profileData.aadhaarNumber, 'encrypted sensitive data decrypts for authorized reads');
   assert.equal(reloaded.body.profile.accountNumber, profileData.accountNumber);
   assert.equal(reloaded.body.profile.customFields[0].value, 'Day', 'custom fields persist after reload');
-  assert.equal(reloaded.body.profile.skillAssessments[0].year, new Date().getFullYear(), 'skill assessments persist after reload');
+  assert.deepEqual(reloaded.body.profile.skillAssessments, profileData.skillAssessments, 'all assessment grades persist independently after reload');
 
   const skillMatrix = await pool.query('SELECT employee_record_id,payload FROM vyavastha_skill_matrices WHERE employee_record_id=$1', [recordId]);
   assert.equal(skillMatrix.rowCount, 1, 'skill matrix is linked to the existing employee row');
@@ -197,8 +209,8 @@ try {
       year: firstYear,
       category: 'General Skills',
       skillsByCategory: {
-        'General Skills': { isoKnowledge: 'Basic', computerSkills: 'Intermediate', productKnowledge: '', qualityActivity: 'Expert' },
-        'Operational Skills': { isoKnowledge: 'Advanced', computerSkills: '', productKnowledge: 'Basic', qualityActivity: '' }
+        'General Skills': { isoKnowledge: 'A (Excellent)', computerSkills: 'B (Good)', productKnowledge: 'C (Average)', qualityActivity: 'D (Below Average)' },
+        'Operational Skills': { isoKnowledge: 'E (Poor)', computerSkills: 'F (Fail)', productKnowledge: 'N/A', qualityActivity: 'A (Excellent)' }
       }
     },
     {
@@ -226,6 +238,18 @@ try {
   });
   assert.equal(matrixSaved.status, 200, matrixSaved.body.error || 'multiple year/category skill assessments save');
   assert.equal(matrixSaved.body.record.skillMatrix.assessments.length, 3);
+  assert.deepEqual(matrixSaved.body.record.skillMatrix.assessments[0].skillsByCategory['General Skills'], {
+    isoKnowledge: 'A (Excellent)',
+    computerSkills: 'B (Good)',
+    productKnowledge: 'C (Average)',
+    qualityActivity: 'D (Below Average)'
+  }, 'the Skill Matrix API stores each new grade independently');
+  assert.deepEqual(matrixSaved.body.record.skillMatrix.assessments[0].skillsByCategory['Operational Skills'], {
+    isoKnowledge: 'E (Poor)',
+    computerSkills: 'F (Fail)',
+    productKnowledge: 'N/A',
+    qualityActivity: 'A (Excellent)'
+  }, 'all seven grades are accepted and persisted');
   assert.equal(matrixSaved.body.record.years.filter((row) => row.year === firstYear).length, 2, 'same year supports separate general and operational categories');
   const matrixProfileView = await request(`/api/employees/profile/${encodeURIComponent(recordId)}`, { token: adminToken });
   assert.equal(matrixProfileView.body.profile.skillAssessments.length, 3, 'existing Employee Profile reads the compatible active assessment values');

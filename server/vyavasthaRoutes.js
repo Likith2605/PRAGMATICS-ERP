@@ -11,6 +11,7 @@ import { hashEmployeePassword } from './employeeCredentials.js';
 import { sendEmail } from './emailTransport.js';
 import { IMPORT_FIELD_DEFINITIONS } from './csvImportCatalog.js';
 import { csvTemplate, isValidEmail, parseCsvText } from './csvImportUtils.js';
+import { LEGACY_SKILL_ASSESSMENT_RATINGS, SKILL_ASSESSMENT_RATINGS } from '../shared/skillAssessmentRatings.js';
 
 const router = express.Router();
 const text = (value, limit = 500) => String(value ?? '').trim().slice(0, limit);
@@ -20,8 +21,11 @@ const notFound = (message) => Object.assign(new Error(message), { status: 404 })
 const conflict = (message) => Object.assign(new Error(message), { status: 409 });
 const skillMatrixCategories = ['General Skills', 'Operational Skills'];
 const skillMatrixFields = ['isoKnowledge', 'computerSkills', 'productKnowledge', 'qualityActivity'];
-const skillMatrixRatings = new Set(['', 'not assessed', 'basic', 'intermediate', 'advanced', 'expert']);
-const normalizeSkillMatrixAssessments = (value) => {
+const skillMatrixRatings = new Set([
+  ...SKILL_ASSESSMENT_RATINGS.map((rating) => rating.toLowerCase()),
+  ...LEGACY_SKILL_ASSESSMENT_RATINGS.map((rating) => rating.toLowerCase())
+]);
+const normalizeSkillMatrixAssessments = (value, existingAssessments = []) => {
   if (!Array.isArray(value) || value.length > 100) throw bad('Skill assessments must be a list of at most 100 assessments.');
   const seenPairs = new Set();
   const seenIds = new Set();
@@ -38,6 +42,10 @@ const normalizeSkillMatrixAssessments = (value) => {
     const id = text(assessment?.id, 120);
     if (id && seenIds.has(id)) throw bad('Each skill assessment must have a unique ID.');
     if (id) seenIds.add(id);
+    const previousAssessment = existingAssessments.find((item) =>
+      Number(item.year) === year &&
+      String(item.category || '').toLowerCase() === category.toLowerCase()
+    );
     const sourceByCategory = assessment?.skillsByCategory && typeof assessment.skillsByCategory === 'object'
       ? assessment.skillsByCategory
       : {};
@@ -48,7 +56,13 @@ const normalizeSkillMatrixAssessments = (value) => {
       const normalized = {};
       for (const field of skillMatrixFields) {
         const rating = text(source[field], 40);
-        if (!skillMatrixRatings.has(rating.toLowerCase())) throw bad(`${field} must use a supported skill rating.`);
+        const previousRating = previousAssessment?.skillsByCategory?.[skillCategory]?.[field]
+          ?? (previousAssessment?.category === skillCategory
+            ? previousAssessment[field] ?? previousAssessment.skills?.[field]
+            : undefined);
+        if (!skillMatrixRatings.has(rating.toLowerCase()) && String(previousRating ?? '') !== rating) {
+          throw bad(`${field} must use a supported skill rating.`);
+        }
         normalized[field] = rating;
       }
       return [skillCategory, normalized];
@@ -2083,9 +2097,10 @@ router.put('/skill-matrices/:employeeId',async(req,res)=>{
     if(existing&&expectedVersion!==null&&(!Number.isInteger(expectedVersion)||expectedVersion!==Number(existing.version))){
       throw conflict('Skill Matrix was updated by another user. Reload it and retry.');
     }
-    const incoming=data.skillMatrix?.assessments ?? data.years;
-    const assessments=normalizeSkillMatrixAssessments(incoming);
     const existingPayload=existing?.payload&&typeof existing.payload==='object'?existing.payload:{};
+    const incoming=data.skillMatrix?.assessments ?? data.years;
+    const existingAssessments=Array.isArray(existingPayload.years)?existingPayload.years:[];
+    const assessments=normalizeSkillMatrixAssessments(incoming,existingAssessments);
     const legacyYears=assessments.map((assessment)=>({
       id:assessment.id,
       year:assessment.year,

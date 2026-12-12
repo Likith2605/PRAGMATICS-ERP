@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { isAdmin, getCurrentUserInfo } from '../utils/permissions.js';
 import { authHeaders } from '../utils/auth.js';
+import { LEGACY_SKILL_ASSESSMENT_RATINGS, SKILL_ASSESSMENT_RATINGS } from '../../shared/skillAssessmentRatings.js';
 import './vyavastha-skill-matrix.css';
 
 const baseApi = () => window.location.port === '5173'
@@ -19,8 +20,11 @@ const SKILL_FIELDS = [
   ['productKnowledge', 'Product Knowledge'],
   ['qualityActivity', 'Quality Activity']
 ];
-const SKILL_RATINGS = ['', 'Not Assessed', 'Basic', 'Intermediate', 'Advanced', 'Expert'];
-const emptySkillRatings = () => Object.fromEntries(SKILL_FIELDS.map(([key]) => [key, '']));
+const emptySkillRatings = () => Object.fromEntries(SKILL_FIELDS.map(([key]) => [key, 'N/A']));
+const skillRatingOptions = (value) => [
+  ...SKILL_ASSESSMENT_RATINGS,
+  ...(value && !SKILL_ASSESSMENT_RATINGS.includes(value) ? [value] : [])
+];
 const newAssessmentId = () => globalThis.crypto?.randomUUID?.() || `skill-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const newSkillAssessment = () => ({
   id: newAssessmentId(),
@@ -40,11 +44,14 @@ const normalizeSkillMatrix = (record = {}) => {
       const sourceByCategory = assessment.skillsByCategory || assessment.categorySkills || {};
       const skillsByCategory = Object.fromEntries(SKILL_CATEGORIES.map((skillCategory) => [
         skillCategory,
-        { ...emptySkillRatings(), ...(sourceByCategory[skillCategory] || {}) }
+        Object.fromEntries(SKILL_FIELDS.map(([field]) => [
+          field,
+          sourceByCategory[skillCategory]?.[field] || 'N/A'
+        ]))
       ]));
       const directRatings = Object.fromEntries(SKILL_FIELDS.map(([key]) => [
         key,
-        assessment[key] ?? assessment.skills?.[key] ?? ''
+        assessment[key] ?? assessment.skills?.[key] ?? 'N/A'
       ]));
       skillsByCategory[category] = { ...skillsByCategory[category], ...directRatings };
       return {
@@ -237,7 +244,8 @@ const VyavasthaModulePage = () => {
       pairs.add(key);
       const ratings = assessment.skillsByCategory?.[assessment.category] || {};
       for (const [field, label] of SKILL_FIELDS) {
-        if (!SKILL_RATINGS.includes(ratings[field] || '')) {
+        if (!SKILL_ASSESSMENT_RATINGS.includes(ratings[field] || '') &&
+            !LEGACY_SKILL_ASSESSMENT_RATINGS.includes(ratings[field] || '')) {
           setSkillMatrixError(`Choose a valid rating for ${label} in ${year}.`);
           return;
         }
@@ -467,12 +475,11 @@ const VyavasthaModulePage = () => {
                         <span>{label}</span>
                         <select
                           className="form-control"
-                          value={assessment.skillsByCategory?.[assessment.category]?.[key] || ''}
+                          value={assessment.skillsByCategory?.[assessment.category]?.[key] || 'N/A'}
                           disabled={!canManageSkillMatrix}
                           onChange={(event) => updateSkillRating(assessment.id, assessment.category, key, event.target.value)}
                         >
-                          <option value="">Select rating</option>
-                          {SKILL_RATINGS.filter(Boolean).map((rating) => <option key={rating}>{rating}</option>)}
+                          {skillRatingOptions(assessment.skillsByCategory?.[assessment.category]?.[key]).map((rating) => <option key={rating || 'legacy-empty'} value={rating}>{rating || 'Unrated (existing)'}</option>)}
                         </select>
                       </label>
                     ))}

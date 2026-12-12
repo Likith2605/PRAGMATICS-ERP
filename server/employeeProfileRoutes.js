@@ -7,6 +7,7 @@ import { DEPARTMENT_ROLE_OPTIONS, normalizeDepartment } from './departmentAccess
 import { readDepartmentRoleCatalogs } from './departmentRoleCatalogStore.js';
 import { stableDepartmentId } from '../shared/roleIdentity.js';
 import { decryptEmployeeSensitiveData, encryptEmployeeSensitiveData } from './employeeProfileSecurity.js';
+import { LEGACY_SKILL_ASSESSMENT_RATINGS, SKILL_ASSESSMENT_RATINGS } from '../shared/skillAssessmentRatings.js';
 
 const router = express.Router();
 const text = (value, max = 500) => String(value ?? '').trim().slice(0, max);
@@ -22,7 +23,10 @@ const qualificationChoices = new Set([
 const employeeTypes = new Set(['permanent', 'contract', 'temporary', 'intern']);
 const employeeStatuses = new Set(['active', 'inactive', 'on_leave']);
 const skillCategories = new Set(['production', 'quality', 'safety', 'computer', 'product', 'technical', 'soft skills', 'other', 'general skills', 'operational skills']);
-const skillLevels = new Set(['', 'not assessed', 'basic', 'intermediate', 'advanced', 'expert']);
+const skillLevels = new Set([
+  ...SKILL_ASSESSMENT_RATINGS.map((rating) => rating.toLowerCase()),
+  ...LEGACY_SKILL_ASSESSMENT_RATINGS.map((rating) => rating.toLowerCase())
+]);
 const documentCategories = new Set([
   'employee_photograph', 'resume', 'identity_proof', 'address_proof',
   'educational_certificate', 'experience_certificate', 'appointment_letter', 'other'
@@ -89,7 +93,7 @@ const normalizeCustomFields = (value) => {
   });
 };
 
-const normalizeSkillAssessments = (value) => {
+const normalizeSkillAssessments = (value, existingAssessments = []) => {
   if (!Array.isArray(value) || value.length > 100) throw bad('Skill assessments must be a list of at most 100 years.');
   const seenYears = new Set();
   return value.map((assessment) => {
@@ -101,7 +105,13 @@ const normalizeSkillAssessments = (value) => {
     if (!skillCategories.has(category.toLowerCase())) throw bad('Select a valid skill category.');
     const normalizeLevel = (key) => {
       const level = text(assessment?.[key], 40);
-      if (!skillLevels.has(level.toLowerCase())) throw bad(`${key} must use a supported assessment level.`);
+      const prior = existingAssessments.find((item) =>
+        Number(item.year ?? item.assessmentYear) === year &&
+        String(item.category ?? item.skillCategory ?? '').toLowerCase() === category.toLowerCase()
+      );
+      if (!skillLevels.has(level.toLowerCase()) && String(prior?.[key] ?? '') !== level) {
+        throw bad(`${key} must use a supported assessment level.`);
+      }
       return level;
     };
     return {
@@ -115,7 +125,7 @@ const normalizeSkillAssessments = (value) => {
   }).sort((a, b) => a.year - b.year);
 };
 
-const validateProfile = async (data, employee, existing, executor) => {
+const validateProfile = async (data, employee, existing, executor, existingSkillAssessments = []) => {
   const name = text(employee.name, 240);
   if (!name) throw bad('Employee name is required.');
   const personalEmail = text(data.personalEmail ?? existing?.personal_email, 320).toLowerCase();
@@ -177,9 +187,10 @@ const validateProfile = async (data, employee, existing, executor) => {
   if (sensitiveData.esiNumber && !/^[A-Z0-9/-]{1,40}$/.test(sensitiveData.esiNumber)) throw bad('Enter a valid ESI Number.');
 
   const customFields = normalizeCustomFields(data.customFields ?? existing?.custom_fields ?? []);
-  const skillAssessments = data.skillAssessments === undefined
-    ? undefined
-    : normalizeSkillAssessments(data.skillAssessments);
+  let skillAssessments;
+  if (data.skillAssessments !== undefined) {
+    skillAssessments = normalizeSkillAssessments(data.skillAssessments, existingSkillAssessments);
+  }
   const names = name.split(/\s+/);
   const firstName = names.shift() || '';
   const lastName = names.length ? names.pop() : firstName;
@@ -377,7 +388,18 @@ router.put('/profile/:employeeId', requireAdmin, async (req, res) => {
     if (current && (!Number.isInteger(expectedVersion) || expectedVersion !== Number(current.version))) {
       throw conflict('Employee profile was updated by another administrator. Reload and retry.');
     }
-    const normalized = await validateProfile(data, employee, current, client);
+    let skillResult = null;
+    let existingSkillAssessments = [];
+    if (data.skillAssessments !== undefined) {
+      skillResult = await client.query(
+        'SELECT payload FROM vyavashta_skill_matrices WHERE employee_record_id=$1 OR lower(employee_id)=lower($2) FOR UPDATE',
+        [employee.id,employee.employee_id]
+      );
+      existingSkillAssessments = Array.isArray(skillResult.rows[0]?.payload?.years)
+        ? skillResult.rows[0].payload.years
+        : [];
+    }
+    const normalized = await validateProfile(data, employee, current, client, existingSkillAssessments);
     const sensitiveDataCiphertext = encryptEmployeeSensitiveData(normalized.sensitiveData);
     const savedProfile = await client.query(
       `INSERT INTO hr_employee_profiles
@@ -409,10 +431,6 @@ router.put('/profile/:employeeId', requireAdmin, async (req, res) => {
     );
     let skillAssessments = [];
     if (normalized.skillAssessments !== undefined) {
-      const skillResult = await client.query(
-        'SELECT payload FROM vyavastha_skill_matrices WHERE employee_record_id=$1 OR lower(employee_id)=lower($2) FOR UPDATE',
-        [employee.id,employee.employee_id]
-      );
       const priorPayload = skillResult.rows[0]?.payload || {};
       skillAssessments = normalized.skillAssessments;
       const skillPayload = { ...priorPayload, employeeId: employee.employee_id, years: skillAssessments };

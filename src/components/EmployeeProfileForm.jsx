@@ -7,6 +7,7 @@ import {
   saveEmployeeProfile,
   uploadEmployeeDocument
 } from '../services/employeeApi.js';
+import { SKILL_ASSESSMENT_RATINGS } from '../../shared/skillAssessmentRatings.js';
 import './employee-profile-form.css';
 
 const TABS = ['Personal Details', 'Professional Details', 'Bank & Salary Details', 'Skill Matrix'];
@@ -18,7 +19,6 @@ const QUALIFICATIONS = ['Secondary', 'Higher Secondary', 'Diploma', "Bachelor's"
 const EMPLOYMENT_TYPES = [['permanent', 'Permanent'], ['contract', 'Contract'], ['temporary', 'Temporary'], ['intern', 'Intern']];
 const EMPLOYMENT_STATUSES = [['active', 'Active'], ['inactive', 'Inactive'], ['on_leave', 'On Leave']];
 const SKILL_CATEGORIES = ['Production', 'Quality', 'Safety', 'Computer', 'Product', 'Technical', 'Soft Skills', 'Other'];
-const SKILL_LEVELS = ['Not Assessed', 'Basic', 'Intermediate', 'Advanced', 'Expert'];
 const DOCUMENT_CATEGORIES = [
   ['employee_photograph', 'Employee Photograph'], ['resume', 'Resume'], ['identity_proof', 'Identity Proof'],
   ['address_proof', 'Address Proof'], ['educational_certificate', 'Educational Certificate'],
@@ -29,11 +29,16 @@ const WORK_LOCATIONS = ['Office', 'Factory', 'Remote', 'Field', 'Other'];
 const emptyAssessment = () => ({
   year: new Date().getFullYear(),
   category: 'Production',
-  isoKnowledge: '',
-  computerSkills: '',
-  productKnowledge: '',
-  qualityActivity: ''
+  isoKnowledge: 'N/A',
+  computerSkills: 'N/A',
+  productKnowledge: 'N/A',
+  qualityActivity: 'N/A'
 });
+
+const skillAssessmentOptions = (value) => [
+  ...SKILL_ASSESSMENT_RATINGS,
+  ...(value && !SKILL_ASSESSMENT_RATINGS.includes(value) ? [value] : [])
+];
 
 const emptyProfile = () => ({
   version: null,
@@ -166,6 +171,10 @@ const EmployeeProfileForm = ({ open, initialEmployee, employees, onClose, onSave
         skillAssessments: Array.isArray(profile.skillAssessments) ? profile.skillAssessments.map((assessment) => ({
           ...emptyAssessment(),
           ...assessment,
+          isoKnowledge: assessment.isoKnowledge || 'N/A',
+          computerSkills: assessment.computerSkills || 'N/A',
+          productKnowledge: assessment.productKnowledge || 'N/A',
+          qualityActivity: assessment.qualityActivity || 'N/A',
           year: Number(assessment.year || assessment.assessmentYear || new Date().getFullYear()),
           category: assessment.category || assessment.skillCategory || 'Production'
         })) : []
@@ -455,7 +464,7 @@ const EmployeeProfileForm = ({ open, initialEmployee, employees, onClose, onSave
                         {[
                           ['isoKnowledge', 'ISO Knowledge'], ['computerSkills', 'Computer Skills'],
                           ['productKnowledge', 'Product Knowledge'], ['qualityActivity', 'Quality Activity']
-                        ].map(([key, label]) => <label className="employee-profile-field" key={key}>{label}<select value={assessment[key]} onChange={(event) => updateAssessment(index, key, event.target.value)}><option value="">Select Level</option>{SKILL_LEVELS.map((value) => <option key={value} value={value === 'Not Assessed' ? '' : value}>{value}</option>)}</select></label>)}
+                        ].map(([key, label]) => <label className="employee-profile-field" key={key}>{label}<select value={assessment[key] || 'N/A'} onChange={(event) => updateAssessment(index, key, event.target.value)}>{skillAssessmentOptions(assessment[key]).map((value) => <option key={value || 'legacy-empty'} value={value}>{value || 'Unrated (existing)'}</option>)}</select></label>)}
                       </div>
                     </section>)}
                   </>}
