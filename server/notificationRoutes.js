@@ -2,6 +2,7 @@ import express from 'express';
 import { getPool } from './database.js';
 import { normalizeDepartment } from './departmentAccess.js';
 import { bad, forbidden, notFound, requirePermissions, isAdmin } from './productionSupport.js';
+import { reconcileDebitNoteNotifications } from './debitNoteNotifications.js';
 
 const router = express.Router();
 const STORE_DEPARTMENT = 'Store Department';
@@ -18,7 +19,7 @@ const notificationAccess = (req) => {
     requirePermissions(req, 'purchase_request.view');
     return { allDepartments: false, department };
   }
-  return { allDepartments: false, department: '' };
+  return department ? { allDepartments: false, department } : { allDepartments: false, department: '' };
 };
 
 const requireNotificationAccess = (req) => {
@@ -69,6 +70,9 @@ const markRead = async (req, ids) => {
 router.get('/', async (req, res) => {
   const access = notificationAccess(req);
   if (!access.allDepartments && !access.department) return res.json({ records: [], unreadCount: 0 });
+  if (access.allDepartments || access.department === STORE_DEPARTMENT) {
+    await reconcileDebitNoteNotifications(getPool());
+  }
 
   const values = [String(req.user?.id || '')];
   const filter = access.allDepartments ? '' : 'WHERE n.target_department = $2';

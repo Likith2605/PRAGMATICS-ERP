@@ -19,12 +19,16 @@ import {
   createProcurementRecord,
   createVendorEnquiryFollowup,
   deleteProcurementRecord,
+  getVendorQuotationRevisionHistory,
   listProcurementRecords,
   reserveProcurementNumber,
   requestVendorQuotationRevision,
+  searchVendorEnquiryVendors,
+  sendVendorEnquiryEmail,
   submitVendorQuotationRevision,
   updateProcurementRecord
 } from '../services/procurementIntakeApi.js';
+import { listProcurementDocuments } from '../services/procurementDocumentApi.js';
 import { listMasters } from '../services/masterApi.js';
 import { approveVendorQuotation, rejectVendorQuotation } from '../services/vendorQuotationApproval.js';
 import VendorMasterAutocomplete from '../components/VendorMasterAutocomplete.jsx';
@@ -54,6 +58,21 @@ const isAcceptedQuotation = (q) => QUOTATION_ACCEPTED_STATUSES.includes(String(q
 const isConvertedQuotation = (q) => QUOTATION_PO_CREATED_STATUSES.includes(String(q?.status)) || quotationAlreadyConverted(q);
 const poNumberOf = (q) => q?.poNumber || q?.purchaseOrderNumber || getPOForQuotation(q?.quotationNumber)?.reference || '';
 const rupees = (n) => `₹ ${Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const revisionActivityLabel = (event) => {
+  if (event.type === 'REJECTED' && event.revisionNumber === 0) return 'Original quotation rejected';
+  return ({
+    REQUESTED: 'Revision request marked as sent',
+    SUBMITTED: 'Revised quotation recorded',
+    REJECTED: 'Revision rejected',
+    APPROVED: 'Revision approved'
+  })[event.type] || event.type.replaceAll('_', ' ');
+};
+const revisionActivityStatus = (event) => ({
+  REQUESTED: 'Revision Requested',
+  SUBMITTED: 'Pending Admin Approval',
+  REJECTED: 'Rejected',
+  APPROVED: 'Approved'
+})[event.type] || event.type;
 
 const StatusBadge = ({ status }) => {
   const c = STATUS_COLORS[status] || STATUS_COLORS.Received;
@@ -70,7 +89,9 @@ const VendorQuotationPage = () => {
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const canCreate = hasPermission('purchase_request.create') || hasPermission('purchase_request.approve');
-  const canFollowup = isAdmin() || hasPermission('vendor_quotation.revision');
+  const canRequestRevision = !isAdmin() && (hasPermission('vendor_quotation.revision.request') || hasPermission('vendor_quotation.revision'));
+  const canSubmitRevision = !isAdmin() && (hasPermission('vendor_quotation.revision.submit') || hasPermission('vendor_quotation.revision'));
+  const canCreateFollowup = isAdmin() || hasPermission('vendor_enquiry.followup.create') || hasPermission('vendor_quotation.revision');
   /* Quotations are recorded by Purchase but approved only by the Admin. */
   const canApprove = isAdmin();
 
@@ -97,12 +118,20 @@ const VendorQuotationPage = () => {
   const [busy, setBusy] = useState(false);
   const [compareList, setCompareList] = useState([]);
   const [viewDetail, setViewDetail] = useState(null);
+  const [revisionHistoryByQuotation, setRevisionHistoryByQuotation] = useState({});
+  const [revisionHistoryErrors, setRevisionHistoryErrors] = useState({});
+  const [revisionRequestBusy, setRevisionRequestBusy] = useState(false);
+  const [revisionFiles, setRevisionFiles] = useState([]);
   const [vendorMasterError, setVendorMasterError] = useState('');
   const [followupQuotation, setFollowupQuotation] = useState(null);
   const [followupVendor, setFollowupVendor] = useState(null);
   const [followupReason, setFollowupReason] = useState('');
   const [followupLines, setFollowupLines] = useState([]);
   const [followupBusy, setFollowupBusy] = useState(false);
+  const [followupEmailDraft, setFollowupEmailDraft] = useState(null);
+  const [followupEmailDocuments, setFollowupEmailDocuments] = useState([]);
+  const [followupEmailDocumentsError, setFollowupEmailDocumentsError] = useState('');
+  const [followupEmailBusy, setFollowupEmailBusy] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -136,6 +165,57 @@ const VendorQuotationPage = () => {
       setSearchParams({}, { replace: true });
     }
   }, [searchParams, quotations, setSearchParams]);
+
+  useEffect(() => {
+    if (!viewDetail || revisionHistoryByQuotation[viewDetail]) return undefined;
+    let active = true;
+    getVendorQuotationRevisionHistory(viewDetail)
+      .then((history) => {
+        if (!active) return;
+        setRevisionHistoryByQuotation((current) => ({ ...current, [viewDetail]: history }));
+        setRevisionHistoryErrors((current) => ({ ...current, [viewDetail]: '' }));
+      })
+      .catch((error) => {
+        if (active) setRevisionHistoryErrors((current) => ({ ...current, [viewDetail]: error.message }));
+      });
+    return () => { active = false; };
+  }, [viewDetail, revisionHistoryByQuotation]);
+
+  useEffect(() => {
+    const pending = quotations.filter((quotation) =>
+      quotation.status === 'Rejected' && !revisionHistoryByQuotation[quotation.quotationNumber]
+    );
+    if (!pending.length) return undefined;
+    let active = true;
+    Promise.allSettled(pending.map((quotation) =>
+      getVendorQuotationRevisionHistory(quotation.quotationNumber)
+        .then((history) => ({ quotationNumber: quotation.quotationNumber, history }))
+    )).then((results) => {
+      if (!active) return;
+      const histories = {};
+      const errors = {};
+      results.forEach((result, index) => {
+        const quotationNumber = pending[index].quotationNumber;
+        if (result.status === 'fulfilled') {
+          histories[result.value.quotationNumber] = result.value.history;
+          errors[result.value.quotationNumber] = '';
+        } else {
+          errors[quotationNumber] = result.reason.message;
+        }
+      });
+      setRevisionHistoryByQuotation((current) => ({ ...current, ...histories }));
+      setRevisionHistoryErrors((current) => ({ ...current, ...errors }));
+    });
+    return () => { active = false; };
+  }, [quotations, revisionHistoryByQuotation]);
+
+  const loadRelatedProcurementDocuments = async (quotationNumber, enquiryNumber) => {
+    const [quotationResult, enquiryResult] = await Promise.all([
+      quotationNumber ? listProcurementDocuments({ quotationNumber }) : Promise.resolve([]),
+      enquiryNumber ? listProcurementDocuments({ enquiryNumber }) : Promise.resolve([])
+    ]);
+    return [...new Map([...quotationResult, ...enquiryResult].map((document) => [document.id, document])).values()];
+  };
 
   const handleSelectEnquiry = (enq) => {
     setEditingQuotation(null);
@@ -208,6 +288,7 @@ const VendorQuotationPage = () => {
     }
     setEditingQuotation(quotation);
     setRevisingQuotation(asRevision);
+    setRevisionFiles([]);
     setSelectedEnquiry(enquiry);
     setEnquiryVendorChoices([]);
     setSelectedVendorKey('');
@@ -248,6 +329,7 @@ const VendorQuotationPage = () => {
     setCreating(false);
     setEditingQuotation(null);
     setRevisingQuotation(false);
+    setRevisionFiles([]);
     setSelectedEnquiry(null);
     setViewDetail(null);
   };
@@ -272,6 +354,10 @@ const VendorQuotationPage = () => {
 
   const handleCreateVQ = async () => {
     if (!selectedEnquiry) return;
+    if (revisingQuotation && !canSubmitRevision) return alert('Your selected department role cannot submit a Vendor Quotation revision.');
+    if (revisingQuotation && !revisionFiles.some((file) => file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf'))) {
+      return alert('Select the revised Vendor Quotation PDF before submitting.');
+    }
     if (!vendorName.trim()) return alert('Enter vendor name.');
     if (!editingQuotation && hasQuotationForEnquiryVendor(selectedEnquiry, { vendorId, name: vendorName }, quotations)) {
       return alert(`A vendor quotation from ${vendorName.trim()} is already recorded for this enquiry.`);
@@ -325,14 +411,18 @@ const VendorQuotationPage = () => {
           remarks: vqRemarks.trim(),
           status: QUOTATION_STATUS.RECEIVED
         };
-        await submitVendorQuotationRevision(
+        const pdf = revisionFiles.find((file) => file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf'));
+        const submission = await submitVendorQuotationRevision(
           editingQuotation.quotationNumber,
           revised,
           editingQuotation.version,
-          `vendor-quotation-revision:${crypto.randomUUID()}`
+          `vendor-quotation-revision:${crypto.randomUUID()}`,
+          pdf
         );
         setBusy(false);
+        setRevisionFiles([]);
         setQuotations(await listProcurementRecords('vendorQuotation'));
+        alert(`Revision ${String(submission.revisionNumber).padStart(2, '0')} was submitted for Admin approval.`);
         handleBackToList();
         return;
       }
@@ -517,19 +607,38 @@ const VendorQuotationPage = () => {
     }
   };
 
-  const handleBeginRevision = async (quotation) => {
-    if (!canFollowup || quotation.status !== 'Rejected') return;
-    const reason = window.prompt(`What should the vendor revise for ${quotation.quotationNumber}?`);
-    if (!reason?.trim()) return;
+  const handleMarkRevisionSent = async (quotation) => {
+    if (revisionRequestBusy || !canRequestRevision || quotation.status !== 'Rejected') return;
+    if (!window.confirm('Have you contacted the vendor and sent the quotation revision request?')) return;
+    const purchaseRemarks = window.prompt('Purchase remarks (optional):', '');
+    if (purchaseRemarks === null) return;
+    setRevisionRequestBusy(true);
     try {
-      await requestVendorQuotationRevision(quotation.quotationNumber, reason);
-      handleEditQuotation(quotation, true);
+      const result = await requestVendorQuotationRevision(quotation.quotationNumber, { purchaseRemarks });
+      if (result?.status !== 'Revision Requested') throw new Error('The server did not confirm the revision request status.');
+      const [historyResult, quotationsResult] = await Promise.allSettled([
+        getVendorQuotationRevisionHistory(quotation.quotationNumber),
+        listProcurementRecords('vendorQuotation')
+      ]);
+      const refreshWarnings = [];
+      if (historyResult.status === 'fulfilled') {
+        setRevisionHistoryByQuotation((current) => ({ ...current, [quotation.quotationNumber]: historyResult.value }));
+        setRevisionHistoryErrors((current) => ({ ...current, [quotation.quotationNumber]: '' }));
+      } else {
+        refreshWarnings.push(`Revision history could not be refreshed: ${historyResult.reason.message}`);
+      }
+      if (quotationsResult.status === 'fulfilled') setQuotations(quotationsResult.value);
+      else refreshWarnings.push(`Quotation list could not be refreshed: ${quotationsResult.reason.message}`);
+      window.alert([`Revision request marked as sent for ${quotation.quotationNumber}.`, ...refreshWarnings].join('\n\n'));
     } catch (error) {
       alert(error.message);
+    } finally {
+      setRevisionRequestBusy(false);
     }
   };
 
   const handleBeginFollowup = (quotation) => {
+    if (!canCreateFollowup || quotation.status !== 'Rejected') return;
     const lines = (quotation.items || []).map((item, index) => ({
       sourceLineNumber: Number(item.sourceLineNumber || item.indentLineNumber || index + 1),
       quantity: Number(item.quotedQty || item.requiredQty || 0),
@@ -550,7 +659,7 @@ const VendorQuotationPage = () => {
     }
     try {
       setFollowupBusy(true);
-      await createVendorEnquiryFollowup(
+      const result = await createVendorEnquiryFollowup(
         followupQuotation.enquiryNumber,
         followupQuotation.quotationNumber,
         followupReason.trim(),
@@ -558,15 +667,54 @@ const VendorQuotationPage = () => {
         selected.map(({ sourceLineNumber, quantity }) => ({ sourceLineNumber, quantity: Number(quantity) })),
         `vendor-enquiry-followup:${crypto.randomUUID()}`
       );
+      const record = result.record;
+      const followupEmailDraft = {
+        record,
+        subject: `Vendor Enquiry ${record.enquiryNumber} – ${record.vendorName}`,
+        body: `Dear ${record.vendorName},\n\nPlease find Vendor Enquiry ${record.enquiryNumber} for the selected materials attached/referenced below.\n\nThis is a follow-up to ${followupQuotation.quotationNumber} and Purchase Indent ${record.indentNumber || followupQuotation.indentNumber || '—'}.\n\nReason for this follow-up: ${followupReason.trim()}\n\nPlease submit your quotation with pricing, taxes, delivery details and payment terms.\n\nRegards,\nPurchase Department`,
+        documentIds: [],
+        idempotencyKey: `followup-email:${crypto.randomUUID()}`
+      };
+      setFollowupEmailDraft(followupEmailDraft);
+      setFollowupEmailDocuments([]);
+      setFollowupEmailDocumentsError('');
       setEnquiries(await listProcurementRecords('vendorEnquiry'));
       setFollowupQuotation(null);
       setFollowupVendor(null);
       setFollowupLines([]);
       setFollowupReason('');
+      try {
+        setFollowupEmailDocuments(await loadRelatedProcurementDocuments(followupQuotation.quotationNumber, followupQuotation.enquiryNumber));
+      } catch (documentError) {
+        setFollowupEmailDocumentsError(`Related procurement documents could not be loaded: ${documentError.message}`);
+      }
     } catch (error) {
       alert(error.message);
     } finally {
       setFollowupBusy(false);
+    }
+  };
+
+  const handleSendFollowupEmail = async () => {
+    if (!followupEmailDraft || followupEmailBusy || !followupEmailDraft.body.trim()) return;
+    setFollowupEmailBusy(true);
+    try {
+      const result = await sendVendorEnquiryEmail(followupEmailDraft.record.enquiryNumber, {
+        subject: followupEmailDraft.subject,
+        body: followupEmailDraft.body,
+        documentIds: followupEmailDraft.documentIds,
+        idempotencyKey: followupEmailDraft.idempotencyKey
+      });
+      if (result?.email?.status !== 'SENT') throw new Error('The server did not confirm vendor email delivery.');
+      alert(`Vendor Enquiry email sent to ${followupEmailDraft.record.vendorName}.`);
+      setFollowupEmailDraft(null);
+    } catch (error) {
+      if (error.status === 502) {
+        setFollowupEmailDraft((draft) => draft ? { ...draft, idempotencyKey: `followup-email:${crypto.randomUUID()}` } : draft);
+      }
+      alert(error.message);
+    } finally {
+      setFollowupEmailBusy(false);
     }
   };
 
@@ -644,6 +792,18 @@ const VendorQuotationPage = () => {
               <h3>Enquiry Reference</h3>
             </div>
             <div className="section-grid">
+              {revisingQuotation && (
+                <>
+                  <div className="field-group">
+                    <label>Original Vendor Quotation Number</label>
+                    <input type="text" className="action-select" value={editingQuotation.quotationNumber} readOnly />
+                  </div>
+                  <div className="field-group">
+                    <label>Revision Number</label>
+                    <input type="text" className="action-select" value={String(Number(editingQuotation.activeRevisionNumber || 0) + 1).padStart(2, '0')} readOnly />
+                  </div>
+                </>
+              )}
               <div className="field-group">
                 <label>Enquiry No</label>
                 <input type="text" className="action-select" value={selectedEnquiry.enquiryNumber} readOnly />
@@ -680,16 +840,20 @@ const VendorQuotationPage = () => {
               )}
               <div className="field-group">
                 <label>Vendor Name *</label>
-                <VendorMasterAutocomplete
-                  className="action-select"
-                  value={vendorName}
-                  onChange={(value) => {
-                    setVendorName(value);
-                    if (value !== vendorName) setVendorId('');
-                  }}
-                  onSelect={handleVendorMasterPick}
-                  placeholder="Vendor name"
-                />
+                {revisingQuotation ? (
+                  <input type="text" className="action-select" value={editingQuotation.vendorName} readOnly />
+                ) : (
+                  <VendorMasterAutocomplete
+                    className="action-select"
+                    value={vendorName}
+                    onChange={(value) => {
+                      setVendorName(value);
+                      if (value !== vendorName) setVendorId('');
+                    }}
+                    onSelect={handleVendorMasterPick}
+                    placeholder="Vendor name"
+                  />
+                )}
               </div>
               <div className="field-group">
                 <label>Contact Person</label>
@@ -792,6 +956,25 @@ const VendorQuotationPage = () => {
             </div>
           </div>
 
+          {revisingQuotation && (
+            <div className="form-section" style={{ marginTop: '20px' }}>
+              <div className="section-heading">
+                <h3>Revised Quotation Documents</h3>
+              </div>
+              <div className="field-group">
+                <label htmlFor="vq-revision-files">Revised quotation PDF *</label>
+                <input
+                  id="vq-revision-files"
+                  className="action-select"
+                  type="file"
+                  accept="application/pdf,.pdf"
+                  onChange={(event) => setRevisionFiles(Array.from(event.target.files || []).slice(0, 1))}
+                />
+                <small>The revised quotation PDF is stored against revision {String(Number(editingQuotation.activeRevisionNumber || 0) + 1).padStart(2, '0')}.</small>
+              </div>
+            </div>
+          )}
+
           <div className="form-section" style={{ marginTop: '20px' }}>
             <div className="section-heading">
               <h3>Remarks</h3>
@@ -891,19 +1074,38 @@ const VendorQuotationPage = () => {
               </tr></thead>
               <tbody>
                 {quotations.filter((quotation) => quotation.status === 'Rejected').map((quotation) => (
-                  <tr key={quotation.quotationNumber}>
-                    <td><strong>{quotation.quotationNumber}</strong><div><StatusBadge status={quotation.status} /></div></td>
-                    <td>{quotation.vendorName}</td>
-                    <td>{quotation.enquiryNumber}<div className="vq-secondary-text">{quotation.indentNumber || '—'}</div></td>
-                    <td>{quotation.rejectionReason || 'No reason recorded'}</td>
-                    <td className="vq-rejected-actions-cell">
-                      <div className="vq-action-stack">
-                        <button type="button" className="button-secondary button-small" onClick={() => setViewDetail(quotation.quotationNumber)}>View</button>
-                        {canFollowup && <button type="button" className="button-primary button-small" onClick={() => handleBeginRevision(quotation)}>Request Revision from Same Vendor</button>}
-                        {canFollowup && <button type="button" className="button-secondary button-small" onClick={() => handleBeginFollowup(quotation)}>Create Follow-up Enquiry with Another Vendor</button>}
-                      </div>
-                    </td>
-                  </tr>
+                  (() => {
+                    const history = revisionHistoryByQuotation[quotation.quotationNumber];
+                    const activeNumber = Number(history?.activeRevisionNumber ?? quotation.activeRevisionNumber ?? 0);
+                    const activeEvents = (history?.activity || []).filter((event) => event.revisionNumber === activeNumber);
+                    const latestEvent = activeEvents[activeEvents.length - 1]?.type || '';
+                    return (
+                      <tr key={quotation.quotationNumber}>
+                        <td><strong>{quotation.quotationNumber}</strong><div><StatusBadge status={quotation.status} /></div></td>
+                        <td>{quotation.vendorName}</td>
+                        <td>{quotation.enquiryNumber}<div className="vq-secondary-text">{quotation.indentNumber || '—'}</div></td>
+                        <td>{quotation.rejectionReason || 'No reason recorded'}</td>
+                        <td className="vq-rejected-actions-cell">
+                          <div className="vq-action-stack">
+                            <button type="button" className="button-secondary button-small" onClick={() => setViewDetail(quotation.quotationNumber)}>View</button>
+                            {canRequestRevision && latestEvent === 'REJECTED' && (
+                              <button type="button" className="button-primary button-small" onClick={() => handleMarkRevisionSent(quotation)} disabled={revisionRequestBusy}>
+                                {revisionRequestBusy ? 'Saving…' : 'Mark as Sent'}
+                              </button>
+                            )}
+                            {latestEvent === 'REQUESTED' && <span className="vq-secondary-text">Revision Requested</span>}
+                            {canSubmitRevision && latestEvent === 'REQUESTED' && (
+                              <button type="button" className="button-primary button-small" onClick={() => handleEditQuotation(quotation, true)}>
+                                Record Revised Quotation
+                              </button>
+                            )}
+                            <button type="button" className="button-secondary button-small" onClick={() => setViewDetail(quotation.quotationNumber)}>View Revision History</button>
+                            {canCreateFollowup && <button type="button" className="button-secondary button-small" onClick={() => handleBeginFollowup(quotation)}>Choose Another Vendor</button>}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })()
                 ))}
               </tbody>
             </table>
@@ -925,6 +1127,7 @@ const VendorQuotationPage = () => {
               <label>Alternate Vendor from Vendor Master *</label>
               <VendorMasterAutocomplete
                 className="action-select"
+                searchRecords={searchVendorEnquiryVendors}
                 value={followupVendor?.name || ''}
                 onChange={(name) => {
                   if (!followupVendor || followupVendor.name !== name) setFollowupVendor(null);
@@ -955,6 +1158,54 @@ const VendorQuotationPage = () => {
           </div>
           <div className="form-actions">
             <button type="button" className="button-primary" onClick={handleCreateFollowup} disabled={followupBusy}>{followupBusy ? 'Creating...' : 'Create Follow-up Enquiry'}</button>
+          </div>
+        </section>
+      )}
+
+      {followupEmailDraft && (
+        <section className="content-block" aria-labelledby="vq-followup-email-title">
+          <div className="block-header">
+            <div>
+              <h2 id="vq-followup-email-title">Email Follow-up Vendor Enquiry</h2>
+              <p className="section-description">
+                {followupEmailDraft.record.enquiryNumber} · {followupEmailDraft.record.vendorName} · Recipient is resolved from the current Vendor Master record.
+              </p>
+            </div>
+            <button type="button" className="button-secondary" onClick={() => setFollowupEmailDraft(null)} disabled={followupEmailBusy}>Close</button>
+          </div>
+          <div className="section-grid">
+            <div className="field-group">
+              <label htmlFor="vq-followup-email-subject">Email subject *</label>
+              <input id="vq-followup-email-subject" className="action-select" value={followupEmailDraft.subject} onChange={(event) => setFollowupEmailDraft((draft) => ({ ...draft, subject: event.target.value }))} />
+            </div>
+            <div className="field-group full-width">
+              <label htmlFor="vq-followup-email-body">Enquiry email and remarks *</label>
+              <textarea id="vq-followup-email-body" className="action-select" rows={8} value={followupEmailDraft.body} onChange={(event) => setFollowupEmailDraft((draft) => ({ ...draft, body: event.target.value }))} />
+            </div>
+          </div>
+          <div className="field-group">
+            <strong>Attach existing enquiry/quotation documents</strong>
+            {followupEmailDocumentsError && <p className="form-error" role="alert">{followupEmailDocumentsError}</p>}
+            {followupEmailDocuments.length ? followupEmailDocuments.map((document) => (
+              <label key={document.id} className="vq-email-document-option">
+                <input
+                  type="checkbox"
+                  checked={followupEmailDraft.documentIds.includes(document.id)}
+                  onChange={(event) => setFollowupEmailDraft((draft) => ({
+                    ...draft,
+                    documentIds: event.target.checked
+                      ? [...draft.documentIds, document.id]
+                      : draft.documentIds.filter((id) => id !== document.id)
+                  }))}
+                />
+                {document.fileName} · {document.category.replaceAll('_', ' ')}
+              </label>
+            )) : !followupEmailDocumentsError && <p>No existing procurement documents are available to attach.</p>}
+          </div>
+          <div className="form-actions">
+            <button type="button" className="button-primary" onClick={handleSendFollowupEmail} disabled={followupEmailBusy || !followupEmailDraft.subject.trim() || !followupEmailDraft.body.trim()}>
+              {followupEmailBusy ? 'Sending enquiry...' : 'Send Vendor Enquiry Email'}
+            </button>
           </div>
         </section>
       )}
@@ -1146,6 +1397,7 @@ const VendorQuotationPage = () => {
       {viewDetail && (() => {
         const vq = quotations.find((q) => q.quotationNumber === viewDetail);
         if (!vq) return null;
+        const revisionHistory = revisionHistoryByQuotation[vq.quotationNumber];
         const poNumber = poNumberOf(vq);
         const canCreatePO = canCreatePOFromQuotation(vq.quotationNumber).allowed;
         return (
@@ -1226,6 +1478,24 @@ const VendorQuotationPage = () => {
                       ))}
                     </tbody>
                   </table>
+                </div>
+
+                <div style={{ marginTop: '14px' }}>
+                  <strong style={{ fontSize: '14px', color: '#0f172a' }}>Revision Activity History</strong>
+                  {revisionHistoryErrors[vq.quotationNumber] && <p className="form-error" role="alert">{revisionHistoryErrors[vq.quotationNumber]}</p>}
+                  {revisionHistory?.activity?.length ? revisionHistory.activity.map((event, index) => (
+                    <p key={`${event.type}-${event.revisionNumber}-${event.at}-${index}`}>
+                      {revisionActivityLabel(event)} · {event.revisionNumber === 0 ? 'Original' : `Revision ${String(event.revisionNumber).padStart(2, '0')}`}
+                      {' · Status: '}{revisionActivityStatus(event)}
+                      {' · '}{event.actorName || event.actorEmail || '—'}
+                      {event.actorDepartment ? ` · ${event.actorDepartment}` : ''}
+                      {event.actorRole ? ` (${event.actorRole})` : ''}
+                      {event.at ? ` · ${new Date(event.at).toLocaleString()}` : ''}
+                      {event.rejectionReason ? ` · Rejection reason: ${event.rejectionReason}` : ''}
+                      {event.purchaseRemarks ? ` · Purchase remarks: ${event.purchaseRemarks}` : ''}
+                      {!event.purchaseRemarks && event.reason ? ` · ${event.reason}` : ''}
+                    </p>
+                  )) : !revisionHistoryErrors[vq.quotationNumber] ? <p>{revisionHistory ? 'No revision activity is available.' : 'Loading revision activity…'}</p> : null}
                 </div>
 
                 {(vq.otherTerms || vq.remarks) && (

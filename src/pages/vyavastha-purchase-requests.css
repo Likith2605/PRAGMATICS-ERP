@@ -1,0 +1,59 @@
+.vy-purchase-page { min-width: 0; }
+.vy-purchase-empty { padding: 42px 16px; text-align: center; }
+.vy-purchase-empty h2 { margin: 0 0 8px; }
+.vy-purchase-empty p { margin: 0 0 16px; color: #64748b; }
+.vy-purchase-table-wrapper { max-width: 100%; overflow-x: auto; }
+.vy-purchase-backdrop {
+  position: fixed; z-index: 1100; inset: 0; display: flex;
+  align-items: flex-start; justify-content: center; padding: 24px;
+  overflow: auto; background: rgb(15 23 42 / 52%);
+}
+.vy-purchase-modal {
+  width: min(100%, 980px); max-height: calc(100vh - 48px);
+  overflow: auto; border-radius: 10px; background: #fff;
+  box-shadow: 0 18px 50px rgb(15 23 42 / 24%);
+}
+.vy-purchase-header {
+  position: sticky; z-index: 2; top: 0; display: flex;
+  justify-content: space-between; align-items: center; gap: 12px;
+  padding: 16px 20px; border-bottom: 1px solid #e2e8f0; background: #fff;
+}
+.vy-purchase-header h2 { margin: 0; }
+.vy-purchase-form { display: grid; gap: 18px; padding: 20px; }
+.vy-purchase-form section { display: grid; gap: 10px; }
+.vy-purchase-form h3 { margin: 0; }
+.vy-purchase-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 18px; }
+.vy-purchase-grid label { display: grid; gap: 6px; color: #334155; font-size: 13px; font-weight: 600; }
+.vy-purchase-grid input, .vy-purchase-grid select, .vy-purchase-grid textarea,
+.vy-purchase-custom-field input, .vy-purchase-reason {
+  width: 100%; min-width: 0; padding: 9px 10px; border: 1px solid #cbd5e1;
+  border-radius: 5px; color: #0f172a; background: #fff; font: inherit; font-size: 14px;
+}
+.vy-purchase-grid input:read-only { background: #f8fafc; }
+.vy-purchase-span-two { grid-column: 1 / -1; }
+.vy-purchase-section-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.vy-purchase-section-heading p { margin: 4px 0 0; }
+.vy-purchase-items { display: grid; gap: 12px; }
+.vy-purchase-item { display: grid; gap: 12px; padding: 14px; border: 1px solid #e2e8f0; border-radius: 8px; background: #fbfdff; }
+.vy-purchase-item-heading { display: flex; justify-content: space-between; align-items: center; }
+.vy-purchase-requester { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.vy-purchase-requester span { display: grid; gap: 4px; padding: 10px; border: 1px solid #e2e8f0; border-radius: 6px; }
+.vy-purchase-file, .vy-purchase-custom-field { display: flex; align-items: center; gap: 8px; }
+.vy-purchase-file { justify-content: space-between; padding: 8px 10px; border: 1px solid #e2e8f0; border-radius: 5px; }
+.vy-purchase-custom-field input { flex: 1; }
+.vy-purchase-footer { position: sticky; bottom: -20px; z-index: 1; display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin: 0 -20px -20px; padding: 12px 20px; border-top: 1px solid #e2e8f0; background: #fff; }
+.vy-purchase-reason { flex: 1; max-width: 360px; }
+@media (max-width: 820px) {
+  .vy-purchase-grid { grid-template-columns: minmax(0, 1fr); }
+  .vy-purchase-span-two { grid-column: auto; }
+  .vy-purchase-requester { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 560px) {
+  .vy-purchase-backdrop { padding: 8px; }
+  .vy-purchase-modal { max-height: calc(100vh - 16px); }
+  .vy-purchase-header { padding: 12px; }
+  .vy-purchase-form { padding: 12px; }
+  .vy-purchase-requester { grid-template-columns: minmax(0, 1fr); }
+  .vy-purchase-custom-field { align-items: stretch; flex-direction: column; }
+  .vy-purchase-footer { bottom: -12px; margin: 0 -12px -12px; padding: 12px; }
+}

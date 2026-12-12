@@ -1,4 +1,5 @@
 import { randomUUID, createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import express from 'express';
@@ -30,10 +31,10 @@ const drawingView = (row) => ({
     uploadedAt: row.uploaded_at.toISOString(),
     updatedAt: row.updated_at.toISOString()
 });
-const readDrawingBytes = async (drawing, client = getPool()) => {
+const readDrawingFile = async (drawing, client = getPool()) => {
     if (drawing.file_id) {
         const result = await client.query(
-            'SELECT content,size_bytes,checksum_sha256 FROM file_blobs WHERE id=$1 AND scope=$2',
+            'SELECT content,mime_type,size_bytes,checksum_sha256 FROM file_blobs WHERE id=$1 AND scope=$2',
             [drawing.file_id, 'ballooning-drawing']
         );
         if (!result.rowCount) throw notFound('Drawing file not found in PostgreSQL');
@@ -44,10 +45,19 @@ const readDrawingBytes = async (drawing, client = getPool()) => {
         if (drawing.content_sha256 && drawing.content_sha256 !== result.rows[0].checksum_sha256) {
             throw Object.assign(new Error('Ballooning drawing metadata failed its stored SHA-256 integrity check.'), { status: 409 });
         }
-        return result.rows[0].content;
+        return { content: result.rows[0].content, mimeType: result.rows[0].mime_type };
     }
     if (!drawing.storage_name) throw notFound('Drawing file not found');
-    return readFile(await resolveLegacyDrawingPath(storageDir, drawing.storage_name));
+    try {
+        return { filePath: await resolveLegacyDrawingPath(storageDir, drawing.storage_name) };
+    } catch (error) {
+        if (error.code === 'ENOENT') throw notFound('Drawing file not found on disk');
+        throw error;
+    }
+};
+const readDrawingBytes = async (drawing, client = getPool()) => {
+    const file = await readDrawingFile(drawing, client);
+    return file.content || readFile(file.filePath);
 };
 const saveDrawingBlob = async (client, { drawingId, projectId, fileName, mimeType, drawingNo, content, uploadedBy }) => {
     const checksum = createHash('sha256').update(content).digest('hex');
@@ -258,15 +268,36 @@ router.delete('/projects/:projectId/drawings/:drawingId', requireAdmin, async(re
     res.json({ success: true });
 });
 
-router.get('/drawings/:id/file', async(req, res) => {
+router.get('/drawings/:id/file', async(req, res, next) => {
     const result = await getPool().query('SELECT * FROM ballooning_drawings WHERE id = $1', [req.params.id]);
     if (!result.rowCount) throw notFound('Drawing not found');
     const drawing = result.rows[0];
-    if (!drawing.file_id) return res.download(await resolveLegacyDrawingPath(storageDir, drawing.storage_name), drawing.file_name);
-    const content = await readDrawingBytes(drawing);
-    res.type(drawing.file_name);
-    res.attachment(drawing.file_name);
-    res.send(content);
+    const file = await readDrawingFile(drawing);
+    const contentType = /\.pdf$/i.test(drawing.file_name)
+        ? 'application/pdf'
+        : (file.mimeType || 'application/octet-stream');
+    const safeFileName = String(drawing.file_name || 'drawing')
+        .replace(/[^\x20-\x7E]|["\\]/g, '_');
+    res.set({
+        'Content-Type': contentType,
+        'Content-Disposition': `inline; filename="${safeFileName}"`,
+        'X-Content-Type-Options': 'nosniff'
+    });
+    if (file.content) {
+        res.set('Content-Length', String(file.content.length));
+        return res.end(file.content);
+    }
+    const stream = createReadStream(file.filePath);
+    stream.on('error', (error) => {
+        if (res.headersSent) {
+            res.destroy(error);
+        } else if (error.code === 'ENOENT') {
+            res.status(404).json({ error: 'Drawing file not found on disk' });
+        } else {
+            next(error);
+        }
+    });
+    return stream.pipe(res);
 });
 
 router.get('/projects/:id/balloons', async(req, res) => {
@@ -283,15 +314,42 @@ router.get('/projects/:id/balloons', async(req, res) => {
 router.post('/projects/:id/balloons', async(req, res) => {
     await project(req.params.id);
     const body = json(req.body);
-    const count = await getPool().query('SELECT COALESCE(MAX(number), 0) + 1 AS next FROM ballooning_balloons WHERE project_id = $1', [req.params.id]);
+    const number = Number(body.number);
+    if (!Number.isInteger(number) || number < 1) throw badRequest('Balloon number must be a positive integer.');
     const id = randomUUID();
     const timestamp = now();
-    const number = Number(body.number || count.rows[0].next);
     const data = {...body };
     delete data.number;
     delete data.projectId;
-    const result = await getPool().query('INSERT INTO ballooning_balloons (id, project_id, drawing_id, number, data, created_at, updated_at) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $6) RETURNING *', [id, req.params.id, body.drawingId || null, number, JSON.stringify({...data, status: body.status || 'Draft' }), timestamp]);
-    res.status(201).json(balloonView(result.rows[0]));
+    const characteristicData = body.characteristic == null ? null : json(body.characteristic);
+    delete data.characteristic;
+    const client = await getPool().connect();
+    try {
+        await client.query('BEGIN');
+        const insertedBalloon = await client.query(
+            'INSERT INTO ballooning_balloons (id, project_id, drawing_id, number, data, created_at, updated_at) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $6) RETURNING *',
+            [id, req.params.id, body.drawingId || null, number, JSON.stringify({...data, status: body.status || 'Draft' }), timestamp]
+        );
+        let characteristic = null;
+        if (characteristicData) {
+            const characteristicId = randomUUID();
+            const values = {...characteristicData, drawingId: body.drawingId || null, balloonId: id, number};
+            delete values.projectId;
+            const insertedCharacteristic = await client.query(
+                'INSERT INTO ballooning_characteristics (id, project_id, drawing_id, balloon_id, data, created_at, updated_at) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $6) RETURNING *',
+                [characteristicId, req.params.id, body.drawingId || null, id, JSON.stringify({status: 'NOT INSPECTED', ...values}), timestamp]
+            );
+            characteristic = characteristicView(insertedCharacteristic.rows[0]);
+        }
+        await client.query('COMMIT');
+        res.status(201).json({
+            ...balloonView(insertedBalloon.rows[0]),
+            ...(characteristic ? { characteristic } : {})
+        });
+    } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+    } finally { client.release(); }
 });
 
 router.put('/balloons/:id', async(req, res) => {
@@ -308,14 +366,75 @@ router.put('/balloons/:id', async(req, res) => {
 router.delete('/balloons/:id', requireAdmin, async(req, res) => {
     const reason = String(req.body?.reason || '').trim();
     if (!reason) throw badRequest('A reason is required to delete a balloon.');
-    const prior = await getPool().query('SELECT * FROM ballooning_balloons WHERE id=$1', [req.params.id]);
-    if (!prior.rowCount) throw notFound('Balloon not found');
-    const deps = await getPool().query('SELECT count(*) FROM ballooning_characteristics WHERE balloon_id=$1', [req.params.id]);
-    if (Number(deps.rows[0].count)) return res.status(409).json({ error: 'This balloon has characteristic history and cannot be deleted.' });
-    const result = await getPool().query('DELETE FROM ballooning_balloons WHERE id = $1 RETURNING *', [req.params.id]);
-    if (!result.rowCount) throw notFound('Balloon not found');
-    await auditSensitiveAction(req, { module: 'Ballooning', recordId: req.params.id, recordLabel: String(result.rows[0].number), action: 'DELETE_BALLOON', reason, before: result.rows[0].data });
-    res.json({ success: true, balloon: balloonView(result.rows[0]) });
+    const client = await getPool().connect();
+    let deletedBalloon;
+    let deletedCharacteristics;
+    try {
+        await client.query('BEGIN');
+        const prior = await client.query('SELECT * FROM ballooning_balloons WHERE id=$1 FOR UPDATE', [req.params.id]);
+        if (!prior.rowCount) throw notFound('Balloon not found');
+        const characteristics = await client.query(
+            'SELECT * FROM ballooning_characteristics WHERE balloon_id=$1 FOR UPDATE',
+            [req.params.id]
+        );
+        const hasInspectionHistory = characteristics.rows.some(({ data }) => {
+            const values = json(data);
+            return Boolean(
+                String(values.actualValue || '').trim() ||
+                String(values.remarks || '').trim() ||
+                String(values.inspectionDate || '').trim() ||
+                String(values.inspector || '').trim() ||
+                String(values.approvedBy || '').trim() ||
+                (values.result && values.result !== 'NOT INSPECTED') ||
+                (values.status && !['NOT INSPECTED', 'Draft', 'Verified', 'Needs verification'].includes(values.status))
+            );
+        });
+        if (hasInspectionHistory) {
+            throw Object.assign(new Error('This balloon has inspection history and cannot be deleted.'), { status: 409 });
+        }
+        deletedCharacteristics = characteristics.rows;
+        if (deletedCharacteristics.length) {
+            await client.query('DELETE FROM ballooning_characteristics WHERE balloon_id=$1', [req.params.id]);
+        }
+        const result = await client.query('DELETE FROM ballooning_balloons WHERE id = $1 RETURNING *', [req.params.id]);
+        deletedBalloon = result.rows[0];
+        const remaining = await client.query(
+            `SELECT id FROM ballooning_balloons
+             WHERE project_id=$1 AND drawing_id IS NOT DISTINCT FROM $2
+             ORDER BY number,created_at,id`,
+            [deletedBalloon.project_id, deletedBalloon.drawing_id]
+        );
+        for (let index = 0; index < remaining.rows.length; index += 1) {
+            const newNumber = index + 1;
+            const balloonId = remaining.rows[index].id;
+            await client.query(
+                'UPDATE ballooning_balloons SET number=$2,updated_at=$3 WHERE id=$1',
+                [balloonId, newNumber, now()]
+            );
+            await client.query(
+                `UPDATE ballooning_characteristics
+                 SET data=jsonb_set(data,'{number}',to_jsonb($2::integer),true),updated_at=$3
+                 WHERE balloon_id=$1`,
+                [balloonId, newNumber, now()]
+            );
+        }
+        await client.query('COMMIT');
+    } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+    } finally { client.release(); }
+    await auditSensitiveAction(req, {
+        module: 'Ballooning',
+        recordId: req.params.id,
+        recordLabel: String(deletedBalloon.number),
+        action: 'DELETE_BALLOON',
+        reason,
+        before: {
+            balloon: deletedBalloon.data,
+            characteristics: deletedCharacteristics.map((item) => ({ id: item.id, data: item.data }))
+        }
+    });
+    res.json({ success: true, balloon: balloonView(deletedBalloon) });
 });
 
 router.get('/projects/:id/characteristics', async(req, res) => {
@@ -340,10 +459,32 @@ router.post('/projects/:id/characteristics', async(req, res) => {
 });
 
 router.put('/characteristics/:id', async(req, res) => {
-    const old = await getPool().query('SELECT * FROM ballooning_characteristics WHERE id = $1', [req.params.id]);
-    if (!old.rowCount) throw notFound('Characteristic not found');
-    const result = await getPool().query('UPDATE ballooning_characteristics SET data = data || $2::jsonb, updated_at = $3 WHERE id = $1 RETURNING *', [req.params.id, JSON.stringify(json(req.body)), now()]);
-    res.json(characteristicView(result.rows[0]));
+    const body = json(req.body);
+    if (body.number !== undefined && (!Number.isInteger(Number(body.number)) || Number(body.number) < 1)) {
+        throw badRequest('Balloon number must be a positive integer.');
+    }
+    const client = await getPool().connect();
+    try {
+        await client.query('BEGIN');
+        const old = await client.query('SELECT * FROM ballooning_characteristics WHERE id = $1 FOR UPDATE', [req.params.id]);
+        if (!old.rowCount) throw notFound('Characteristic not found');
+        const result = await client.query(
+            'UPDATE ballooning_characteristics SET data = data || $2::jsonb, updated_at = $3 WHERE id = $1 RETURNING *',
+            [req.params.id, JSON.stringify(body), now()]
+        );
+        if (body.number !== undefined && old.rows[0].balloon_id) {
+            const updated = await client.query(
+                'UPDATE ballooning_balloons SET number = $2, updated_at = $3 WHERE id = $1 RETURNING id',
+                [old.rows[0].balloon_id, Number(body.number), now()]
+            );
+            if (!updated.rowCount) throw notFound('Linked balloon not found');
+        }
+        await client.query('COMMIT');
+        res.json(characteristicView(result.rows[0]));
+    } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+    } finally { client.release(); }
 });
 
 router.delete('/characteristics/:id', requireAdmin, async(req, res) => { const reason = String(req.body?.reason || '').trim(); if (!reason) throw badRequest('A reason is required to delete a characteristic.'); const prior = await getPool().query('SELECT data FROM ballooning_characteristics WHERE id=$1', [req.params.id]); if (!prior.rowCount) throw notFound('Characteristic not found'); const result = await getPool().query('DELETE FROM ballooning_characteristics WHERE id = $1 RETURNING id', [req.params.id]); if (!result.rowCount) throw notFound('Characteristic not found'); await auditSensitiveAction(req, { module: 'Ballooning', recordId: req.params.id, action: 'DELETE_CHARACTERISTIC', reason, before: prior.rows[0].data });

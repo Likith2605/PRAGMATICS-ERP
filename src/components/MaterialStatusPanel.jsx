@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { getMaterialRequests, getStoreIssues } from '../services/storeApi.js';
-import { listInventoryItems } from '../services/inventoryApi.js';
 import { listProcurementRecords } from '../services/procurementIntakeApi.js';
+import { getJobCardMaterialInventory } from '../services/productionApi.js';
 import { normalizeInventoryItem } from '../utils/reportApiData.js';
 import {
   ACK_STATUS,
@@ -47,6 +47,7 @@ const getMaterialShortages = (mr, inventory) => {
     const shortage = Math.max(0, balance - available);
     return {
       materialId: item.materialId,
+      inventoryItemFound: Boolean(inv),
       available,
       shortage
     };
@@ -159,7 +160,7 @@ const MaterialStatusPanel = ({ jobCardNumber }) => {
     setInventory([]);
     setIndents([]);
     setIndentError('');
-    Promise.all([getMaterialRequests(), getStoreIssues(), listInventoryItems()])
+    Promise.all([getMaterialRequests(), getStoreIssues(), getJobCardMaterialInventory(jobCardNumber)])
       .then(async ([requestRows, issueRows, inventoryRows]) => {
         if (!active) return;
         const normalizedRequests = requestRows.map(normalizeRequest);
@@ -277,7 +278,7 @@ const MaterialStatusPanel = ({ jobCardNumber }) => {
                         <td>{it.requiredQty} {it.unit}</td>
                         <td>{it.issuedQty} {it.unit}</td>
                         <td>{it.balanceQty} {it.unit}</td>
-                        <td>{short ? short.available : '—'}</td>
+                        <td>{short?.inventoryItemFound ? short.available : 'Not in Inventory Master'}</td>
                         <td><StatusChip status={it.lineStatus} /></td>
                       </tr>
                     );

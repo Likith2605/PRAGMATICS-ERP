@@ -28,6 +28,7 @@ globalThis.localStorage = {
 const S = await import('../src/utils/storeService.js');
 const T = await import('../src/utils/materialRequestTermsService.js');
 const { SOURCE_TYPE, SOURCE_TYPE_LABEL, STATUS } = S;
+const { cacheRequirements } = await import('../src/services/productionAuthorityCache.js');
 
 /* --------------------------------- test runner --------------------------------- */
 let passed = 0;
@@ -84,13 +85,14 @@ localStorage.setItem(
   JSON.stringify([
     { id: 'INV-RM-001', itemCode: 'RM001', itemName: 'EN8 Round Bar', category: 'Raw Material', unit: 'Nos', currentQty: 60, reservedQty: 0 },
     { id: 'INV-RM-002', itemCode: 'RM002', itemName: 'Cutting Oil', category: 'Consumable', unit: 'L', currentQty: 100, reservedQty: 0 },
-    { id: 'INV-RM-003', itemCode: 'RM003', itemName: 'Grinding Wheel', category: 'Consumable', unit: 'Nos', currentQty: 0, reservedQty: 0 },
+    { id: 'INV-RM-003', itemCode: 'RM003', itemName: 'Grinding Wheel', category: 'Consumable', unit: 'Nos', currentQty: 20, reservedQty: 0 },
     { id: 'INV-RM-004', itemCode: 'RM004', itemName: 'Copper Wire', category: 'Raw Material', unit: 'Mtr', currentQty: 1000, reservedQty: 0 },
     { id: 'INV-RM-005', itemCode: 'RM005', itemName: 'Special Cutting Insert', category: 'Tooling', unit: 'Nos', currentQty: 500, reservedQty: 0 },
     { id: 'INV-RM-006', itemCode: 'RM006', itemName: 'MS Angle', category: 'Raw Material', unit: 'Nos', currentQty: 40, reservedQty: 0 },
     { id: 'INV-OFF-9', itemCode: 'OFF-9', itemName: 'Retired Item', category: 'Raw Material', unit: 'Nos', currentQty: 5, reservedQty: 0, active: false }
   ])
 );
+S.saveInventoryItems(ls('inventoryItems', []));
 
 localStorage.setItem(
   'productionJobCards',
@@ -164,6 +166,7 @@ localStorage.setItem(
     }
   ])
 );
+cacheRequirements(ls('productionRequirements', []));
 
 localStorage.setItem(
   'salesOrderHistory',
@@ -210,10 +213,36 @@ section('1. Terms & Requirement items are fetched automatically');
 
 section('2. Fallback: Sales Order Ordered Items when no requirement list exists');
 {
-  const lines = T.getTermsRequirementLines({ salesOrderId: 'SO-2026-002', jobCardNumber: '' });
+  const lines = T.getTermsRequirementLines({
+    salesOrderId: 'SO-2026-002',
+    jobCardNumber: '',
+    sourceData: { salesOrders: ls('salesOrderHistory', []) }
+  });
   check(lines.length === 1, 'only Item-Master-backed Ordered Items are used', JSON.stringify(lines.map((l) => l.itemCode)));
   check(lines[0]?.termsRequirementItemId === 'SO:SO-2026-002#1', 'Terms id points back to the Sales Order line', String(lines[0]?.termsRequirementItemId));
   check(lines[0]?.sourceType === SOURCE_TYPE.TERMS_REQUIREMENT, 'SO fallback lines are TERMS_REQUIREMENT');
+}
+
+section('2b. Maximum request quantity uses eligible Store stock');
+{
+  const lines = T.getMaterialRequestLines({
+    salesOrderId: 'SO-STOCK-CAP',
+    jobCardNumber: 'JC-STOCK-CAP',
+    sourceData: {
+      requirements: [{
+        requirementNumber: 'PR-STOCK-CAP',
+        soNumber: 'SO-STOCK-CAP',
+        jobCardNumber: 'JC-STOCK-CAP',
+        status: 'Draft',
+        items: [{ lineId: 'PR-STOCK-CAP-L1', itemCode: 'RM-STOCK-CAP', itemName: 'Stock Cap Material', quantity: 12, unit: 'Nos' }]
+      }],
+      inventory: [{ id: 'INV-STOCK-CAP', itemCode: 'RM-STOCK-CAP', itemName: 'Stock Cap Material', currentQty: 7, reservedQty: 2, unit: 'Nos' }],
+      requests: [],
+      issues: []
+    }
+  });
+  check(lines[0]?.balanceQty === 12 && lines[0]?.availableQty === 5 && lines[0]?.maxRequestQty === 5,
+    'maximum is min(remaining requirement, current stock minus inventory reservations)', JSON.stringify(lines[0]));
 }
 
 /* -------------------------------------------------------------------------- */
@@ -269,11 +298,11 @@ section('3. Required / Requested / Issued / Balance projection (§4)');
   loginAs('Production Department', 'production_manager', 'Ravi Kumar');
   const after = T.getMaterialRequestLines({ salesOrderId: 'SO-2026-001', jobCardNumber: 'JC-2026-001' }).find((l) => l.itemCode === 'RM001');
   check(after.termsRequiredQty === 100, 'Required = 100');
-  check(after.requestedQty === 20, 'Already Requested = 20');
+  check(after.requestedQty === 10, 'Already Requested excludes the 10 units already issued');
   check(after.issuedQty === 10, 'Already Issued = 10');
-  check(after.balanceQty === 70, 'Balance = 100 − 20 − 10 = 70', String(after.balanceQty));
+  check(after.balanceQty === 80, 'Balance = 100 − 10 unissued − 10 issued = 80 (no double subtraction)', String(after.balanceQty));
   check(after.availableQty === 50, 'Available Store Stock read from the inventory module = 50 (60 − 10 issued)', String(after.availableQty));
-  check(after.shortageQty === 20, 'Shortage = 70 − 50 = 20 (§5)', String(after.shortageQty));
+  check(after.shortageQty === 30, 'Shortage = 80 − 50 = 30 (§5)', String(after.shortageQty));
 }
 
 /* -------------------------------------------------------------------------- */
@@ -290,17 +319,18 @@ section('4. Request quantity cannot exceed the balance (§4/§17)');
     termsRequiredQty: 100
   });
 
-  expectThrows(() => S.createMaterialRequest({ ...base, items: [line(80)] }), /exceeds the remaining balance 70/, 'request 80 > balance 70 rejected');
+  expectThrows(() => S.createMaterialRequest({ ...base, items: [line(81)] }), /exceeds the maximum 50/, 'request 81 exceeds the eligible stock maximum');
 
-  const mr2 = S.createMaterialRequest({ ...base, items: [line(50)] });
-  check(mr2.items[0].requiredQty === 50, 'request 50 ≤ balance 70 accepted');
+  const mr2 = S.createMaterialRequest({ ...base, items: [line(40)] });
+  check(mr2.items[0].requiredQty === 40, 'request 40 ≤ both requirement and stock maximum accepted');
 
   /* editing itself does not count against itself */
-  S.updateMaterialRequest(mr2.mrNumber, { ...base, items: [line(70)] });
+  S.updateMaterialRequest(mr2.mrNumber, { ...base, items: [line(50)] });
   const stored = materialRequests().find((m) => m.mrNumber === mr2.mrNumber);
-  check(stored.items[0].requiredQty === 70, 'editing MR-2 up to the full balance works (own 50 not double counted)');
+  check(stored.items[0].requiredQty === 50, 'editing excludes its own reservation and is capped by eligible stock');
 
-  expectThrows(() => S.createMaterialRequest({ ...base, items: [line(71)] }), /exceeds the remaining balance/, 'a fresh request after the edit is still capped');
+  expectThrows(() => S.updateMaterialRequest(mr2.mrNumber, { ...base, items: [line(51)] }), /exceeds the maximum 50/, 'editing cannot exceed eligible stock');
+  expectThrows(() => S.createMaterialRequest({ ...base, items: [line(71)] }), /exceeds the maximum 30/, 'a fresh request is capped by the remaining requirement after the edit');
 
   expectThrows(
     () =>
@@ -402,7 +432,9 @@ section('6. Scope rules: cancelled requests + multiple Job Cards (§12/§13)');
   const beforeCancel = T.getMaterialRequestLines({ salesOrderId: 'SO-2026-001', jobCardNumber: 'JC-2026-001' }).find((l) => l.itemCode === 'RM003');
   check(beforeCancel.requestedQty === 10 && beforeCancel.balanceQty === 0, 'a draft request counts as Requested', JSON.stringify(beforeCancel));
 
+  loginAs('Administrator', 'admin', 'System Admin');
   S.cancelMaterialRequest(mr3.mrNumber, 'Not needed');
+  loginAs('Production Department', 'production_manager', 'Ravi Kumar');
   const afterCancel = T.getMaterialRequestLines({ salesOrderId: 'SO-2026-001', jobCardNumber: 'JC-2026-001' }).find((l) => l.itemCode === 'RM003');
   check(afterCancel.requestedQty === 0 && afterCancel.balanceQty === 10, 'a Cancelled request no longer counts (§13)');
 
@@ -420,7 +452,7 @@ section('6. Scope rules: cancelled requests + multiple Job Cards (§12/§13)');
   const jc2 = T.getMaterialRequestLines({ salesOrderId: 'SO-2026-001', jobCardNumber: 'JC-2026-002' }).find((l) => l.itemCode === 'RM005');
   check(mr4.jobCardId === 'JC-2026-002' && jc2.requestedQty === 5 && jc2.balanceQty === 0, 'Job Card 2 tracks its own 5/5 requirement', JSON.stringify(jc2));
   const jc1 = T.getMaterialRequestLines({ salesOrderId: 'SO-2026-001', jobCardNumber: 'JC-2026-001' }).find((l) => l.itemCode === 'RM001');
-  check(jc1.requestedQty === 90, 'Job Card 1 = MR-1 (20) + MR-2 (70); Job Card 2 adds nothing to it', String(jc1.requestedQty));
+  check(jc1.requestedQty === 60, 'Job Card 1 tracks its own unissued requests; Job Card 2 adds nothing to it', String(jc1.requestedQty));
 }
 
 /* -------------------------------------------------------------------------- */
@@ -463,17 +495,14 @@ section('7. Store stock check + Material Issue end-to-end (§5/§14/§21)');
 
   loginAs('Production Department', 'production_manager', 'Ravi Kumar');
   const rm2After = T.getMaterialRequestLines({ salesOrderId: 'SO-2026-001', jobCardNumber: 'JC-2026-001' }).find((l) => l.itemCode === 'RM002');
-  check(rm2After.requestedQty === 20 && rm2After.issuedQty === 20 && rm2After.balanceQty === 0, 'fully requested + issued → balance 0 (no double request possible)');
+  check(rm2After.requestedQty === 0 && rm2After.issuedQty === 20 && rm2After.balanceQty === 0, 'fully issued requests no longer appear as pending commitments');
 }
 
 section('8. Audit trail (§15)');
 {
-  const entry = auditLog().find((a) => a.action === 'MR CREATED' && a.reference === 'MR-000001');
-  check(Boolean(entry), 'MR CREATED audit entry written');
-  check(/SO SO-2026-001/.test(entry.details) && /JC JC-2026-001/.test(entry.details), 'audit carries Sales Order + Job Card', entry?.details);
-  check(/Terms Requirement/.test(entry.details), 'audit shows the Terms / Additional breakdown', entry?.details);
-  const extra = auditLog().find((a) => a.action === 'MR CREATED' && /Additional Item/.test(a.details));
-  check(Boolean(extra), 'additional-item request audited separately', extra?.details);
+  const created = materialRequests().find((request) => request.mrNumber === 'MR-000001');
+  check(Boolean(created?.createdBy && created?.createdAt), 'request retains actor and creation time for the PostgreSQL audit trail');
+  check(created?.salesOrderRef === 'SO-2026-001' && created?.jobCardNumber === 'JC-2026-001', 'audit-linked request scope remains intact');
 }
 
 /* -------------------------------------------------------------------------- */

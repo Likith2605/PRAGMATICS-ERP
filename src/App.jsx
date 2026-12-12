@@ -100,6 +100,13 @@ import BallooningNewProjectPage from './pages/ballooning/NewProject.jsx';
 import BallooningWorkspacePage from './pages/ballooning/DrawingWorkspace.jsx';
 import BallooningApprovalPage from './pages/ballooning/Approval.jsx';
 import BallooningExportPage from './pages/ballooning/Export.jsx';
+import VyavasthaModulePage from './pages/VyavasthaModulePage.jsx';
+import VyavasthaMachineryAssetsPage from './pages/VyavasthaMachineryAssetsPage.jsx';
+import VyavasthaPurchaseRequestsPage from './pages/VyavasthaPurchaseRequestsPage.jsx';
+import VyavasthaComplaintsPage from './pages/VyavasthaComplaintsPage.jsx';
+import VyavasthaITAssetsPage from './pages/VyavasthaITAssetsPage.jsx';
+import VyavasthaEquipmentAssetsPage from './pages/VyavasthaEquipmentAssetsPage.jsx';
+import DataImportPage from './pages/DataImportPage.jsx';
 
 const AccessDeniedHome = () => (
   <section className="page-section">
@@ -503,7 +510,7 @@ function App() {
               />
               <Route
                 path="/debit-notes"
-                element={hasAnyPermission('debitnote.view') ? <DebitNotesPage /> : <DebitNotesAccessDenied />}
+                element={hasAnyPermission(['debitnote.view', 'debitnote.admin_approve']) ? <DebitNotesPage /> : <DebitNotesAccessDenied />}
               />
               <Route
                 path="/workflow"
@@ -569,6 +576,16 @@ function App() {
               <Route path="/reports/production/planned-actual" element={<Guard perm="reports.view"><JobCardPlannedActualPage /></Guard>} />
               <Route path="/reports/production/jc-material" element={<Guard perm="reports.view"><JobCardMaterialPage /></Guard>} />
               <Route path="/reports/production/ready-despatch" element={<Guard perm="reports.view"><ReadyToDespatchPage /></Guard>} />
+              <Route path="/vyavastha/assets" element={<Navigate to="/vyavastha/it-assets" replace />} />
+              <Route path="/vyavastha/assets/machinery" element={<Guard perm="inventory.view"><VyavasthaMachineryAssetsPage /></Guard>} />
+              <Route path="/vyavastha/it-assets" element={<Guard perm="inventory.view"><VyavasthaITAssetsPage /></Guard>} />
+              <Route path="/vyavastha/equipment-assets" element={<Guard perm="inventory.view"><VyavasthaEquipmentAssetsPage /></Guard>} />
+              <Route path="/vyavastha/purchase-requests" element={<VyavasthaPurchaseRequestsPage />} />
+              <Route path="/vyavastha/import" element={<Guard perm="import.manage"><DataImportPage /></Guard>} />
+              <Route path="/vyavastha/complaints/:mode" element={<VyavasthaComplaintsPage />} />
+              <Route path="/vyavastha/complaints" element={<VyavasthaComplaintsPage />} />
+              <Route path="/vyavastha" element={<Navigate to="/vyavastha/it-assets" replace />} />
+              <Route path="/vyavastha/:tab" element={<VyavasthaModulePage />} />
               <Route path="/customers" element={<Guard perm="sales_order.view"><CustomersPage /></Guard>} />
               <Route path="*" element={<Navigate to={homePathFor(auth)} replace />} />
             </Routes>

@@ -187,6 +187,7 @@ try {
   const primaryLogin = await login(employeeEmail, initialPassword);
   assert.equal(primaryLogin.status, 200, 'new Employee Master credentials authenticate');
   const primaryToken = primaryLogin.body.token;
+  assert.equal((await request(`/api/employees/profile/${encodeURIComponent(employeeRecordId)}`, { token: primaryToken })).status, 403, 'employee profile data is restricted to Admin');
   assert.equal((await request('/api/employees', { token: primaryToken })).status, 403, 'Sales Employee role cannot read the employee directory');
   assert.equal((await request('/api/employees/directory', { token: primaryToken })).status, 403, 'employee picker access is denied without an applicable workflow permission');
   const switched = await request('/api/employees', { token: primaryToken, department: 'Store Department' });

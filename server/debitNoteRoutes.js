@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { getPool } from './database.js';
 import { authenticateRequest, requireAdmin, requireDepartmentPermission } from './auth.js';
 import { hasPermissionForRole } from './departmentAccess.js';
+import { reconcileDebitNoteNotifications } from './debitNoteNotifications.js';
 import {
   DN_STATUS,
   allRejectionReports,
@@ -32,9 +33,31 @@ import {
 const router = express.Router();
 const admin = (req) => req.user?.roleKey === 'admin' || req.user?.role === 'Administrator';
 const forbidden = () => Object.assign(new Error('Your selected department role does not allow this operation.'), { status: 403 });
+const hasAdminApprovalAccess = (req) =>
+  admin(req) || (
+    String(req.user?.department || '').trim().toLowerCase() === 'admin' &&
+    hasPermissionForRole(req.user?.roleKey, ['debitnote.admin_approve', '*'], req.user?.rolePermissions)
+  );
+const authorizeAdminApproval = (req) => {
+  if (!hasAdminApprovalAccess(req)) throw forbidden();
+};
 const authorize = (req, permissions) => {
+  const required = Array.isArray(permissions) ? permissions : [permissions];
+  if (required.includes('debitnote.admin_approve')) {
+    authorizeAdminApproval(req);
+    return;
+  }
   if (admin(req)) return;
-  if (!hasPermissionForRole(req.user?.roleKey, Array.isArray(permissions) ? permissions : [permissions], req.user?.rolePermissions)) throw forbidden();
+  if (!hasPermissionForRole(req.user?.roleKey, required, req.user?.rolePermissions)) throw forbidden();
+};
+const requireDebitNoteAdminApproval = (req, res, next) => {
+  if (hasAdminApprovalAccess(req)) return next();
+  return res.status(403).json({ error: forbidden().message });
+};
+const requireDebitNoteRead = (req, res, next) => {
+  if (admin(req) || hasPermissionForRole(req.user?.roleKey, 'debitnote.view', req.user?.rolePermissions) ||
+      hasAdminApprovalAccess(req)) return next();
+  return res.status(403).json({ error: forbidden().message });
 };
 const requireWriteAccess = (req, res, next) => {
   if (admin(req)) return next();
@@ -54,7 +77,7 @@ const createTokenOf = (value) => {
   return token;
 };
 const itemFingerprint = (input) => (Array.isArray(input?.items) ? input.items : [])
-  .map((item) => [String(item?.materialCode || item?.materialName || ''), Number(item?.debitQty) || 0])
+  .map((item) => [Number(item?.receiptLineNumber) || String(item?.materialCode || item?.materialName || ''), Number(item?.debitQty) || 0])
   .sort((left, right) => String(left[0]).localeCompare(String(right[0])));
 const signatureOf = (input) => createHash('sha256').update(JSON.stringify({
   rejectionNumber: String(input?.rejectionNumber || '').trim(),
@@ -122,42 +145,79 @@ const insertNote = async (client, number, note, actor, status = DN_STATUS.DRAFT,
 
 const historyNote = (note, action, details, req) => stampHistory(note, action, details, req.user);
 
-router.get('/', requireDepartmentPermission('debitnote.view'), async (_req, res) => {
+router.get('/', requireDebitNoteRead, async (_req, res) => {
   const result = await getPool().query(
     'SELECT * FROM debit_notes WHERE deleted_at IS NULL ORDER BY debit_note_date DESC,debit_note_number DESC'
   );
   res.json({ records: result.rows.map(viewDebitNote) });
 });
 
+router.get('/admin-approval-pending', requireDebitNoteAdminApproval, async (_req, res) => {
+  const result = await getPool().query(
+    'SELECT * FROM debit_notes WHERE deleted_at IS NULL AND status=$1 ORDER BY debit_note_date DESC,debit_note_number DESC',
+    [DN_STATUS.ADMIN_REVIEW]
+  );
+  res.json({ records: result.rows.map(viewDebitNote) });
+});
+
 router.get('/candidates', requireDepartmentPermission('debitnote.view'), async (_req, res) => {
+  await reconcileDebitNoteNotifications(getPool());
   const reports = await allRejectionReports(getPool());
   const candidates = [];
+  const seenQcNumbers = new Set();
+  const appendCandidate = (context) => {
+    if (context.qcNumber) seenQcNumbers.add(context.qcNumber);
+    if (context.totalRemainingQty <= 0 && !context.claimMappingAmbiguous) return;
+    candidates.push({
+      rejectionNumber: context.rejectionNumber,
+      rejectionDate: context.rejectionDate,
+      sourceType: context.sourceType,
+      qcNumber: context.qcNumber,
+      receiptNumber: context.receiptNumber,
+      poNumber: context.poNumber,
+      vendor: context.vendor,
+      invoiceNumber: context.invoiceNumber,
+      invoiceLinked: context.invoiceLinked,
+      invoicePendingReason: context.invoicePendingReason,
+      totalRejectedQty: context.totalRejectedQty,
+      totalDebitedQty: context.totalDebitedQty,
+      totalClaimedQty: context.totalClaimedQty,
+      totalRemainingQty: context.totalRemainingQty,
+      claimMappingAmbiguous: context.claimMappingAmbiguous,
+      reservedByDraftQty: context.reservedByDraftQty,
+      draftNoteNumbers: context.draftNoteNumbers,
+      hasSource: context.hasSource,
+      rejection: context.rejection,
+      receipt: context.receipt,
+      lines: context.lines
+    });
+  };
   for (const report of reports) {
     try {
       const context = await buildDebitNoteContext(getPool(), String(report.rejectionNumber || ''), {
         requireSource: false,
         requirePO: false
       });
-      if (context.totalRemainingQty > 0) {
-        candidates.push({
-          rejectionNumber: context.rejectionNumber,
-          rejectionDate: context.rejectionDate,
-          qcNumber: context.qcNumber,
-          receiptNumber: context.receiptNumber,
-          poNumber: context.poNumber,
-          vendor: context.vendor,
-          totalRejectedQty: context.totalRejectedQty,
-          totalDebitedQty: context.totalDebitedQty,
-          totalRemainingQty: context.totalRemainingQty,
-          reservedByDraftQty: context.reservedByDraftQty,
-          draftNoteNumbers: context.draftNoteNumbers,
-          hasSource: context.hasSource,
-          rejection: report,
-          lines: context.lines
-        });
-      }
-    } catch {
-      /* Incomplete legacy reports stay off the candidate list until repaired. */
+      appendCandidate(context);
+    } catch (error) {
+      if (![404, 409].includes(Number(error.status))) throw error;
+    }
+  }
+  const qcRows = await getPool().query(
+    `SELECT DISTINCT q.qc_number
+       FROM material_receipt_inspections q
+       JOIN material_receipt_inspection_items qi ON qi.qc_number=q.qc_number
+      WHERE qi.rejected_qty>0 ORDER BY q.qc_number`
+  );
+  for (const row of qcRows.rows) {
+    if (seenQcNumbers.has(row.qc_number)) continue;
+    try {
+      appendCandidate(await buildDebitNoteContext(getPool(), row.qc_number, {
+        requireSource: false,
+        requirePO: false
+      }));
+    } catch (error) {
+      if (![404, 409].includes(Number(error.status))) throw error;
     }
   }
   candidates.sort((left, right) => String(right.rejectionNumber).localeCompare(String(left.rejectionNumber)));
@@ -209,12 +269,17 @@ router.post('/', requireWriteAccess, async (req, res) => {
     note.history = [{ action: 'Debit note drafted', details: `${note.items.length} material(s), ${note.grandTotal}`, at: new Date().toISOString(), by: req.user.email, dept: req.user.department || '' }];
     const saved = await insertNote(client, number, note, req.user.email, DN_STATUS.DRAFT, token);
     await insertDebitNoteItems(client, number, note.items);
+    await reconcileDebitNoteNotifications(client, {
+      qcNumber: note.qcNumber,
+      receiptNumber: note.receiptNumber,
+      actorEmail: req.user.email
+    });
     await auditDebitNote(client, req, number, 'CREATE', null, note);
     return { record: viewDebitNote(saved), duplicate: false };
   }).then((result) => res.status(result.duplicate ? 200 : 201).json(result));
 });
 
-router.get('/:number', requireDepartmentPermission('debitnote.view'), async (req, res) => {
+router.get('/:number', requireDebitNoteRead, async (req, res) => {
   const result = await getPool().query('SELECT * FROM debit_notes WHERE debit_note_number=$1 AND deleted_at IS NULL', [req.params.number]);
   if (!result.rowCount) throw notFound('Debit Note not found.');
   const report = result.rows[0].rejection_number
@@ -229,14 +294,14 @@ router.put('/:number', requireWriteAccess, async (req, res) => {
   const version = versionOf(req.body?.version);
   const data = req.body?.data;
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw bad('A complete Debit Note is required.');
-  if (String(data.rejectionNumber || '') && String(data.rejectionNumber) !== number && !String(data.rejectionNumber).startsWith('RRN')) {
-    throw bad('The Rejection Report link cannot be changed.');
-  }
 
   return transaction(async (client) => {
     const current = await lockNote(client, number);
     if (Number(current.version) !== version) throw conflict('Debit Note changed on the server. Reload before editing.', viewDebitNote(current));
     if (current.status !== DN_STATUS.DRAFT) throw conflict('Only a Draft Debit Note can be edited.');
+    if (String(data.rejectionNumber || '') && String(data.rejectionNumber) !== String(current.rejection_number || '')) {
+      throw bad('The Quality Check / Rejection Report link cannot be changed.');
+    }
 
     await lockSource(client, current.rejection_number);
     const proposed = {
@@ -274,6 +339,11 @@ router.put('/:number', requireWriteAccess, async (req, res) => {
     );
     if (!saved.rowCount) throw conflict('Debit Note changed on the server. Reload before editing.');
     await insertDebitNoteItems(client, number, note.items);
+    await reconcileDebitNoteNotifications(client, {
+      qcNumber: note.qcNumber,
+      receiptNumber: note.receiptNumber,
+      actorEmail: req.user.email
+    });
     await auditDebitNote(client, req, number, 'UPDATE', current.payload, note);
     return { record: viewDebitNote(saved.rows[0]) };
   }).then((result) => res.json(result));
@@ -284,7 +354,7 @@ const TRANSITIONS = Object.freeze({
   submit: { from: [DN_STATUS.DRAFT], to: DN_STATUS.ADMIN_REVIEW, action: 'SUBMIT', permission: 'debitnote.create', stamp: 'requestedBy', at: 'requestedAt', message: 'Debit Note request raised' },
   review: { from: [DN_STATUS.REQUESTED], to: DN_STATUS.PURCHASE_REVIEW, action: 'REVIEW', permission: 'debitnote.record', stamp: 'reviewedBy', at: 'reviewedAt', message: 'Purchase review started' },
   authorise: { from: [DN_STATUS.PURCHASE_REVIEW], to: DN_STATUS.ADMIN_REVIEW, action: 'AUTHORISE', permission: 'debitnote.record', stamp: 'purchaseAuthorizedBy', at: 'purchaseAuthorizedAt', message: 'Purchase authorised the Debit Note' },
-  approve: { from: [DN_STATUS.ADMIN_REVIEW], to: DN_STATUS.APPROVED, action: 'APPROVE', permission: 'admin', stamp: 'adminApprovedBy', at: 'adminApprovedAt', message: 'Debit note approved by Admin' },
+  approve: { from: [DN_STATUS.ADMIN_REVIEW], to: DN_STATUS.APPROVED, action: 'APPROVE', permission: 'debitnote.admin_approve', stamp: 'adminApprovedBy', at: 'adminApprovedAt', message: 'Debit note approved by Admin' },
   issue: { from: [DN_STATUS.APPROVED], to: DN_STATUS.ISSUED, action: 'ISSUE', permission: 'debitnote.record', stamp: 'issuedBy', at: 'issuedAt', message: 'Debit note issued to vendor' },
   send: { from: [DN_STATUS.ISSUED, DN_STATUS.CREATED, DN_STATUS.SENT], to: DN_STATUS.SENT_VENDOR, action: 'SEND_VENDOR', permission: 'debitnote.record', stamp: 'sentToVendorBy', at: 'sentToVendorAt', message: 'Debit note sent to vendor with rejection reasons' },
   close: { from: [DN_STATUS.SENT_VENDOR, DN_STATUS.RECORDED], to: DN_STATUS.CLOSED, action: 'CLOSE', permission: 'debitnote.record', stamp: 'closedBy', at: 'closedAt', message: 'Debit note closed' }
@@ -306,6 +376,8 @@ const transitionHandler = (explicit) => async (req, res) => {
       throw conflict(`Debit Note ${number} is "${current.status}" and cannot make that transition.`);
     }
     authorize(req, transition.permission);
+    const approvalRemarks = transition.action === 'APPROVE' ? String(req.body?.remarks || '').trim() : '';
+    if (transition.action === 'APPROVE' && !approvalRemarks) throw bad('Admin approval remarks are required.');
     await lockSource(client, current.rejection_number);
 
     const note = await validateAndBuildDebitNote(client, {
@@ -331,7 +403,10 @@ const transitionHandler = (explicit) => async (req, res) => {
     note.status = transition.to;
     note[transition.at] = new Date().toISOString();
     note[transition.stamp] = req.user.name || req.user.email;
-    note.history = historyNote(current.payload || {}, transition.message, `${note.items.length} material(s), ${note.grandTotal}`, req).history;
+    const details = transition.action === 'APPROVE'
+      ? `${note.items.length} material(s), ${note.grandTotal} · Admin remarks: ${approvalRemarks}`
+      : `${note.items.length} material(s), ${note.grandTotal}`;
+    note.history = historyNote(current.payload || {}, transition.message, details, req).history;
 
     const saved = await client.query(
       `UPDATE debit_notes SET status=$2,payload=$3::jsonb,version=version+1,updated_by=$4,updated_at=now()
@@ -340,7 +415,12 @@ const transitionHandler = (explicit) => async (req, res) => {
     );
     if (!saved.rowCount) throw conflict('Debit Note changed on the server. Reload before continuing.');
     await insertDebitNoteItems(client, number, note.items);
-    await auditDebitNote(client, req, number, transition.action, current.payload, note);
+    await reconcileDebitNoteNotifications(client, {
+      qcNumber: note.qcNumber,
+      receiptNumber: note.receiptNumber,
+      actorEmail: req.user.email
+    });
+    await auditDebitNote(client, req, number, transition.action, current.payload, note, approvalRemarks);
     await client.query('COMMIT');
     res.json({ record: viewDebitNote(saved.rows[0]) });
   } catch (error) {
@@ -352,14 +432,18 @@ const transitionHandler = (explicit) => async (req, res) => {
 };
 
 const terminalHandler = (action) => async (req, res) => {
-  authorize(req, action === 'REJECT' ? ['debitnote.record', 'debitnote.create'] : ['debitnote.create', 'debitnote.record']);
   const number = String(req.params.number);
   const version = versionOf(req.body?.version);
   const reason = String(req.body?.reason || '').trim();
-  if (action === 'REJECT' && !reason) throw bad('A rejection reason is required.');
 
   return transaction(async (client) => {
     const current = await lockNote(client, number);
+    if (action === 'REJECT' && current.status === DN_STATUS.ADMIN_REVIEW) {
+      authorizeAdminApproval(req);
+    } else {
+      authorize(req, ['debitnote.record', 'debitnote.create']);
+    }
+    if (action === 'REJECT' && !reason) throw bad('A rejection reason is required.');
     if (Number(current.version) !== version) throw conflict('Debit Note changed on the server. Reload before continuing.', viewDebitNote(current));
     if (!isActiveStatus(current.status) || current.status === DN_STATUS.CLOSED) {
       throw conflict(`Debit Note ${number} is "${current.status}" and cannot be ${action === 'REJECT' ? 'rejected' : 'cancelled'}.`);
@@ -381,16 +465,21 @@ const terminalHandler = (action) => async (req, res) => {
     );
     if (!saved.rowCount) throw conflict('Debit Note changed on the server. Reload before continuing.');
     await auditDebitNote(client, req, number, action, current.payload, note, reason);
+    await reconcileDebitNoteNotifications(client, {
+      qcNumber: note.qcNumber,
+      receiptNumber: note.receiptNumber,
+      actorEmail: req.user.email
+    });
     return { record: viewDebitNote(saved.rows[0]) };
   }).then((result) => res.json(result));
 };
 
-router.post('/:number/approve', requireWriteAccess, transitionHandler(null));
+router.post('/:number/approve', requireDebitNoteAdminApproval, transitionHandler('approve'));
 for (const [name] of Object.entries(TRANSITIONS)) {
   if (name === 'approve') continue;
   router.post(`/:number/${name}`, requireWriteAccess, transitionHandler(name));
 }
-router.post('/:number/reject', requireWriteAccess, terminalHandler('REJECT'));
+router.post('/:number/reject', terminalHandler('REJECT'));
 router.post('/:number/cancel', requireWriteAccess, terminalHandler('CANCEL'));
 
 router.post('/:number/restore', requireAdmin, async (req, res) => {
@@ -424,6 +513,11 @@ router.post('/:number/restore', requireAdmin, async (req, res) => {
       [number, DN_STATUS.CANCELLED, JSON.stringify(note), req.user.email, version]
     );
     await auditDebitNote(client, req, number, 'RESTORE', current.payload, note, reason);
+    await reconcileDebitNoteNotifications(client, {
+      qcNumber: note.qcNumber,
+      receiptNumber: note.receiptNumber,
+      actorEmail: req.user.email
+    });
     return { record: viewDebitNote(restored.rows[0]) };
   }).then((result) => res.json(result));
 });
@@ -442,6 +536,11 @@ router.delete('/:number', requireAdmin, async (req, res) => {
     );
     if (!saved.rowCount) throw conflict('Debit Note changed on the server. Reload before deleting.');
     await auditDebitNote(client, req, number, 'SOFT_DELETE', current.payload, null, reason);
+    await reconcileDebitNoteNotifications(client, {
+      qcNumber: current.payload?.qcNumber,
+      receiptNumber: current.payload?.receiptNumber,
+      actorEmail: req.user.email
+    });
     return { deleted: number };
   }).then((result) => res.json(result));
 });

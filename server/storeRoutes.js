@@ -1,17 +1,29 @@
 import express from 'express';
+import { randomUUID } from 'node:crypto';
 import { getPool } from './database.js';
 import { requireAdmin, safeAuditValues } from './auth.js';
-import { hasPermissionForRole } from './departmentAccess.js';
+import { hasPermissionForRole, normalizeDepartment } from './departmentAccess.js';
 import { postStockMovement } from './stockLedger.js';
+import {
+  calculateMaterialRequestScopeQuantities,
+  calculateMaxMaterialRequestQty,
+  calculateRemainingMaterialQty,
+  isMaterialRequestReservationStatus,
+  isValidMaterialRequestQuantity
+} from '../src/utils/materialRequestQuantity.js';
 
 const router = express.Router();
 const badRequest = (message) => Object.assign(new Error(message), { status: 400 });
+const forbidden = (message) => Object.assign(new Error(message), { status: 403 });
 const conflict = (message, current = null) => Object.assign(new Error(message), { status: 409, current });
 const notFound = (message) => Object.assign(new Error(message), { status: 404 });
 const num = (value) => Number.isFinite(Number(value)) ? Number(value) : 0;
 const text = (value, fallback = '') => String(value ?? fallback).trim();
 const today = () => new Date().toISOString().slice(0, 10);
 const dateText = (value) => value instanceof Date ? value.toISOString().slice(0, 10) : String(value || '').slice(0, 10);
+const isAdminUser = (user) => user?.roleKey === 'admin' || user?.role === 'Administrator';
+const isProductionUser = (user) => normalizeDepartment(user?.department) === 'Production Department';
+const isStoreUser = (user) => normalizeDepartment(user?.department) === 'Store Department';
 const closedStatuses = new Set(['Cancelled', 'Closed', 'Rejected', 'Fully Issued']);
 const issuableStatuses = new Set(['Submitted', 'Approved', 'Pending Store', 'Partially Issued']);
 /* Mirrors MR_EDITABLE_STATUSES in src/utils/storeService.js. */
@@ -72,15 +84,128 @@ const requestItems = async (client, mrNumber) => {
   return result.rows;
 };
 
-const requestView = async (client, row) => {
-  const items = (await requestItems(client, row.mr_number)).map((item) => ({
-    ...item,
-    ...(item.payload || {}),
-    issuedQty: num(item.issued_qty),
-    balanceQty: Math.max(0, num(item.required_qty) - num(item.issued_qty))
-  }));
-  return { ...(row.payload || {}), ...row, mrNumber: row.mr_number, recordVersion: Number(row.version), items };
+const requestDateText = (value) => value instanceof Date
+  ? value.toISOString().slice(0, 10)
+  : String(value || '').slice(0, 10);
+const requestTimestampText = (value) => value instanceof Date ? value.toISOString() : String(value || '');
+
+const requestViews = async (client, mrNumbers = null, includeDeleted = false) => {
+  if (Array.isArray(mrNumbers) && mrNumbers.length === 0) return [];
+  const filter = Array.isArray(mrNumbers)
+    ? `WHERE mr.mr_number=ANY($1::text[])${includeDeleted ? '' : ' AND mr.deleted_at IS NULL'}`
+    : includeDeleted ? '' : 'WHERE mr.deleted_at IS NULL';
+  const result = await client.query(
+    `SELECT mr.*,
+       COALESCE(NULLIF(jc.project_id,''),NULLIF(so.project_id,''),NULLIF(mr.project_id,'')) AS related_project_id,
+       COALESCE(NULLIF(project.data->>'projectName',''),NULLIF(project.data->>'name',''),
+         NULLIF(project.data->>'title',''),NULLIF(jc.payload->>'projectName',''),
+         NULLIF(so.payload->'soDetails'->>'projectName',''),NULLIF(so.payload->>'projectName','')) AS related_project_name,
+       COALESCE(NULLIF(so.payload->'customerDetails'->>'companyName',''),NULLIF(jc.customer_name,''),
+         NULLIF(so.payload->'customerDetails'->>'customerName',''),NULLIF(so.customer_name,'')) AS related_customer,
+       COALESCE(NULLIF(jc.part_name,''),NULLIF(so_line.part_name,'')) AS related_part_name,
+       COALESCE(NULLIF(jc.payload->>'drawingNumber',''),NULLIF(jc.payload->>'drawingNo',''),
+         NULLIF(so_line.drawing_number,'')) AS related_drawing_number,
+       request_audit.submitted_at,request_audit.created_as_submitted_at,
+       item.id AS request_item_id,item.line_number AS request_item_line_number,
+       item.material_id AS request_item_material_id,item.material_name AS request_item_material_name,
+       item.required_qty AS request_item_required_qty,item.issued_qty AS request_item_issued_qty,
+       item.unit AS request_item_unit,item.batch_no AS request_item_batch_no,
+       item.payload AS request_item_payload
+     FROM material_requests mr
+     LEFT JOIN job_cards jc ON jc.job_card_number=mr.job_card_number AND jc.deleted_at IS NULL
+     LEFT JOIN sales_orders so ON so.so_number=mr.sales_order_ref AND so.deleted_at IS NULL
+     LEFT JOIN module_records project
+       ON project.storage_key='projectRequests'
+       AND project.record_id=COALESCE(NULLIF(jc.project_id,''),NULLIF(so.project_id,''),NULLIF(mr.project_id,''))
+     LEFT JOIN LATERAL (
+       SELECT
+         CASE WHEN count(*)=1 THEN max(line.item_name) ELSE '' END AS part_name,
+         CASE WHEN count(*)=1 THEN max(NULLIF(COALESCE(line.payload->>'drawingNo',
+           line.payload->>'drawingNumber',line.payload->>'drawing_no'),'')) ELSE '' END AS drawing_number
+       FROM sales_order_items line
+       WHERE line.so_number=mr.sales_order_ref
+         AND (
+           (NULLIF(jc.part_code,'') IS NOT NULL AND lower(COALESCE(
+             NULLIF(line.payload->>'itemCode',''),NULLIF(line.payload->>'item_code',''),''))=lower(jc.part_code))
+           OR (NULLIF(jc.part_name,'') IS NOT NULL AND lower(trim(line.item_name))=lower(trim(jc.part_name)))
+         )
+     ) so_line ON true
+     LEFT JOIN LATERAL (
+       SELECT
+         min(created_at) FILTER (WHERE action='MATERIAL_REQUEST_SUBMITTED') AS submitted_at,
+         min(created_at) FILTER (
+           WHERE action='MATERIAL_REQUEST_CREATED' AND after_values->>'status'='Submitted'
+         ) AS created_as_submitted_at
+       FROM material_issue_audit
+       WHERE issue_number=mr.mr_number
+     ) request_audit ON true
+     LEFT JOIN material_request_items item ON item.mr_number=mr.mr_number
+     ${filter}
+     ORDER BY mr.mr_date DESC,mr.created_at DESC,item.line_number`,
+    Array.isArray(mrNumbers) ? [mrNumbers] : []
+  );
+  const grouped = new Map();
+  for (const row of result.rows) {
+    let request = grouped.get(row.mr_number);
+    if (!request) {
+      const record = { ...row };
+      const relatedProjectId = record.related_project_id;
+      const relatedProjectName = record.related_project_name;
+      const relatedCustomer = record.related_customer;
+      const relatedPartName = record.related_part_name;
+      const relatedDrawingNumber = record.related_drawing_number;
+      const submittedAt = record.submitted_at;
+      const createdAsSubmittedAt = record.created_as_submitted_at;
+      [
+        'related_project_id', 'related_project_name', 'related_customer', 'related_part_name',
+        'related_drawing_number', 'submitted_at', 'created_as_submitted_at',
+        'request_item_id', 'request_item_line_number', 'request_item_material_id',
+        'request_item_material_name', 'request_item_required_qty', 'request_item_issued_qty',
+        'request_item_unit', 'request_item_batch_no', 'request_item_payload'
+      ].forEach((key) => delete record[key]);
+      request = {
+        ...record,
+        mrNumber: record.mr_number,
+        recordVersion: Number(record.version),
+        projectId: text(relatedProjectId || record.project_id || record.payload?.projectId),
+        projectName: text(relatedProjectName || record.project_name || record.payload?.projectName),
+        customer: text(relatedCustomer || record.customer || record.payload?.customer),
+        partName: text(relatedPartName || record.payload?.partName),
+        drawingNumber: text(relatedDrawingNumber || record.payload?.drawingNumber || record.payload?.drawingNo),
+        requestDate: requestDateText(submittedAt || createdAsSubmittedAt || record.payload?.submittedAt ||
+          record.payload?.requestDate || record.mr_date),
+        requiredDate: text(record.payload?.requiredDate || record.payload?.required_date || record.required_date),
+        createdAt: requestTimestampText(record.created_at || record.payload?.createdAt),
+        items: []
+      };
+      grouped.set(row.mr_number, request);
+    }
+    if (row.request_item_id != null) {
+      const item = {
+        id: row.request_item_id,
+        mr_number: row.mr_number,
+        line_number: row.request_item_line_number,
+        material_id: row.request_item_material_id,
+        material_name: row.request_item_material_name,
+        required_qty: row.request_item_required_qty,
+        issued_qty: row.request_item_issued_qty,
+        unit: row.request_item_unit,
+        batch_no: row.request_item_batch_no,
+        payload: row.request_item_payload
+      };
+      request.items.push({
+        ...item,
+        ...(item.payload || {}),
+        issuedQty: num(item.issued_qty),
+        balanceQty: Math.max(0, num(item.required_qty) - num(item.issued_qty))
+      });
+    }
+  }
+  return Array.from(grouped.values());
 };
+
+const requestView = async (client, row) =>
+  (await requestViews(client, [row.mr_number], true))[0];
 
 router.post('/sequences/next', async (req, res) => {
   const prefix = text(req.body?.prefix, 'SI');
@@ -99,11 +224,7 @@ router.post('/sequences/next', async (req, res) => {
 router.get('/requests', async (req, res) => {
   const client = await getPool().connect();
   try {
-    const rows = (await client.query(
-      'SELECT * FROM material_requests WHERE deleted_at IS NULL ORDER BY mr_date DESC,created_at DESC'
-    )).rows;
-    const records = [];
-    for (const row of rows) records.push(await requestView(client, row));
+    const records = await requestViews(client);
     res.json({ records });
   } finally { client.release(); }
 });
@@ -114,33 +235,387 @@ const insertRequestItems = async (client, mrNumber, items) => {
       `INSERT INTO material_request_items (mr_number,line_number,material_id,material_name,required_qty,issued_qty,unit,batch_no,payload)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)`,
       [mrNumber, index + 1, text(item.materialId || item.itemCode || item.materialCode),
-        text(item.materialName || item.itemName), Math.abs(num(item.requiredQty ?? item.quantity)),
+        text(item.materialName || item.itemName), num(item.requiredQty ?? item.quantity),
         num(item.issuedQty || 0), text(item.unit, 'Nos'), text(item.batchNo), JSON.stringify(item)]
     );
   }
 };
 
+const normalizedKey = (value) => text(value).toLowerCase();
+const requestLineSourceIds = (item) => {
+  const ids = Array.isArray(item?.termsRequirementItemIds)
+    ? item.termsRequirementItemIds
+    : [item?.termsRequirementItemId];
+  return ids.map((id) => text(id)).filter(Boolean);
+};
+
+const materialMasterIndex = async (client) => {
+  const result = await client.query(
+    'SELECT item_code,material_name FROM inventory_items WHERE deleted_at IS NULL ORDER BY material_name,item_code'
+  );
+  const byCode = new Map();
+  const byName = new Map();
+  result.rows.forEach((row) => {
+    const code = text(row.item_code);
+    const name = normalizedKey(row.material_name);
+    if (code) byCode.set(normalizedKey(code), code);
+    if (name && !byName.has(name)) byName.set(name, code);
+  });
+  return { byCode, byName };
+};
+
+const loadRequirementSources = async (client, salesOrderRef, jobCardNumber) => {
+  const so = text(salesOrderRef);
+  const jc = text(jobCardNumber);
+  const headers = await client.query(
+    `SELECT * FROM production_requirements
+      WHERE deleted_at IS NULL
+        AND (($1 <> '' AND lower(COALESCE(so_number,''))=lower($1))
+          OR ($2 <> '' AND payload->>'jobCardNumber'=$2))
+      ORDER BY created_at,requirement_number`,
+    [so, jc]
+  );
+  const relevantHeaders = headers.rows.filter((row) => {
+    if (normalizedKey(row.status) === 'cancelled') return false;
+    const rowSO = text(row.so_number || row.payload?.soNumber || row.payload?.salesOrderRef);
+    const rowJC = text(row.payload?.jobCardNumber || row.payload?.jobCardId);
+    if (jc) return rowJC === jc || (!rowJC && so && normalizedKey(rowSO) === normalizedKey(so));
+    return Boolean(so && !rowJC && normalizedKey(rowSO) === normalizedKey(so));
+  });
+  const inventory = await materialMasterIndex(client);
+  const byMaterial = new Map();
+  if (relevantHeaders.length) {
+    const requirementNumbers = relevantHeaders.map((row) => row.requirement_number);
+    const items = await client.query(
+      `SELECT * FROM production_requirement_items
+        WHERE requirement_number=ANY($1::text[]) ORDER BY requirement_number,line_number`,
+      [requirementNumbers]
+    );
+    const headersByNumber = new Map(relevantHeaders.map((row) => [row.requirement_number, row]));
+    items.rows.forEach((item, index) => {
+      const header = headersByNumber.get(item.requirement_number);
+      if (!header) return;
+      const payload = item.payload || {};
+      const rawCode = text(item.material_code || payload.materialCode || payload.itemCode || payload.materialId);
+      const name = text(item.material_name || payload.materialName || payload.itemName);
+      const materialId = inventory.byCode.get(normalizedKey(rawCode)) ||
+        inventory.byName.get(normalizedKey(name)) || rawCode;
+      const materialKey = normalizedKey(materialId);
+      if (!materialKey) return;
+      const lineId = text(payload.lineId || payload.line_id) ||
+        `REQ:${header.requirement_number}#${Number(item.line_number) || index + 1}`;
+      const current = byMaterial.get(materialKey) || {
+        materialId,
+        materialName: name,
+        unit: text(item.unit || payload.unit, 'Nos'),
+        requiredQty: 0,
+        lineIds: [],
+        sourceRefs: []
+      };
+      current.requiredQty += num(item.required_qty);
+      if (!current.lineIds.includes(lineId)) current.lineIds.push(lineId);
+      if (!current.sourceRefs.includes(header.requirement_number)) current.sourceRefs.push(header.requirement_number);
+      byMaterial.set(materialKey, current);
+    });
+  }
+
+  if (byMaterial.size === 0 && so) {
+    const order = await client.query(
+      `SELECT item.line_number,item.item_name,item.quantity,item.payload
+         FROM sales_order_items item
+         JOIN sales_orders header ON header.so_number=item.so_number
+        WHERE item.so_number=$1 AND header.deleted_at IS NULL
+        ORDER BY item.line_number`,
+      [so]
+    );
+    order.rows.forEach((item, index) => {
+      const payload = item.payload || {};
+      const rawCode = text(payload.itemCode || payload.item_code || payload.materialCode);
+      const name = text(item.item_name || payload.itemName || payload.item_name);
+      const materialId = inventory.byCode.get(normalizedKey(rawCode)) ||
+        inventory.byName.get(normalizedKey(name));
+      if (!materialId) return;
+      const materialKey = normalizedKey(materialId);
+      const current = byMaterial.get(materialKey) || {
+        materialId,
+        materialName: name,
+        unit: text(payload.unit, 'Nos'),
+        requiredQty: 0,
+        lineIds: [],
+        sourceRefs: []
+      };
+      const lineNumber = Number(item.line_number) || index + 1;
+      const lineId = `SO:${so}#${lineNumber}`;
+      current.requiredQty += num(item.quantity);
+      if (!current.lineIds.includes(lineId)) current.lineIds.push(lineId);
+      if (!current.sourceRefs.includes(so)) current.sourceRefs.push(so);
+      byMaterial.set(materialKey, current);
+    });
+  }
+  return byMaterial;
+};
+
+const lockMaterialRequestBudget = async (client, scopes) => {
+  const keys = new Set();
+  (scopes || []).forEach((scope) => {
+    const so = normalizedKey(scope.salesOrderRef);
+    const jc = normalizedKey(scope.jobCardNumber);
+    if (so) keys.add(`so:${so}`);
+    if (jc) keys.add(`jc:${jc}`);
+    if (!so && !jc) keys.add('unscoped');
+  });
+  for (const key of [...keys].sort()) {
+    await client.query(
+      "SELECT pg_advisory_xact_lock(hashtext('material-request-budget:' || $1))",
+      [key]
+    );
+  }
+};
+
+const resolveMaterialRequestScope = async (client, salesOrderRef, jobCardNumber) => {
+  const so = text(salesOrderRef);
+  const jc = text(jobCardNumber);
+  if (!jc) return { salesOrderRef: so, jobCardNumber: jc };
+  const card = await client.query(
+    'SELECT so_number FROM job_cards WHERE job_card_number=$1 AND deleted_at IS NULL',
+    [jc]
+  );
+  const cardSO = text(card.rows[0]?.so_number);
+  if (cardSO && so && normalizedKey(cardSO) !== normalizedKey(so)) {
+    throw badRequest(`Job Card ${jc} does not belong to Sales Order ${so}.`);
+  }
+  return { salesOrderRef: so || cardSO, jobCardNumber: jc };
+};
+
+const loadMaterialRequestProgress = async (client, {
+  salesOrderRef,
+  jobCardNumber,
+  excludeMrNumber,
+  requirementSources
+}) => {
+  const so = text(salesOrderRef);
+  const jc = text(jobCardNumber);
+  const requestResult = await client.query(
+    `SELECT * FROM material_requests
+      WHERE ($1 <> '' AND lower(COALESCE(sales_order_ref,''))=lower($1))
+         OR ($2 <> '' AND job_card_number=$2)`,
+    [so, jc]
+  );
+  const requests = requestResult.rows.map((row) => ({
+    ...(row.payload || {}),
+    mrNumber: row.mr_number,
+    status: row.status,
+    jobCardNumber: row.job_card_number || '',
+    salesOrderRef: row.sales_order_ref || '',
+    deleted_at: row.deleted_at,
+    items: []
+  }));
+  const requestNumbers = requests.map((row) => row.mrNumber);
+  if (requestNumbers.length) {
+    const requestItemsResult = await client.query(
+      `SELECT * FROM material_request_items
+        WHERE mr_number=ANY($1::text[]) ORDER BY mr_number,line_number`,
+      [requestNumbers]
+    );
+    const requestByNumber = new Map(requests.map((row) => [row.mrNumber, row]));
+    requestItemsResult.rows.forEach((item) => {
+      const request = requestByNumber.get(item.mr_number);
+      if (request) request.items.push({
+        ...(item.payload || {}),
+        materialId: item.material_id,
+        requiredQty: num(item.required_qty)
+      });
+    });
+  }
+
+  const issueResult = await client.query(
+    `SELECT s.issue_number,s.mr_number,s.job_card_number,s.sales_order_ref,s.deleted_at,
+            i.material_id,i.material_name,i.quantity,i.payload
+       FROM store_issues s
+       JOIN store_issue_items i ON i.issue_number=s.issue_number
+      WHERE s.deleted_at IS NULL
+        AND (($1 <> '' AND lower(COALESCE(s.sales_order_ref,''))=lower($1))
+          OR ($2 <> '' AND s.job_card_number=$2)
+          OR s.mr_number=ANY($3::text[]))
+      ORDER BY s.issue_number,i.line_number`,
+    [so, jc, requestNumbers]
+  );
+  const issueByNumber = new Map();
+  issueResult.rows.forEach((row) => {
+    const issue = issueByNumber.get(row.issue_number) || {
+      issueNumber: row.issue_number,
+      mrNumber: row.mr_number || '',
+      jobCardNumber: row.job_card_number || '',
+      salesOrderRef: row.sales_order_ref || '',
+      items: []
+    };
+    issue.items.push({
+      ...(row.payload || {}),
+      materialId: row.material_id,
+      quantity: num(row.quantity)
+    });
+    issueByNumber.set(row.issue_number, issue);
+  });
+
+  const requirementLineIdsByMaterial = Object.fromEntries([...requirementSources.entries()].map(([key, source]) => [
+    key,
+    source.lineIds
+  ]));
+  return calculateMaterialRequestScopeQuantities({
+    requests,
+    issues: [...issueByNumber.values()],
+    salesOrderRef: so,
+    jobCardNumber: jc,
+    excludeMrNumber,
+    requirementLineIdsByMaterial
+  });
+};
+
+const validateMaterialRequestLines = async (client, {
+  items,
+  salesOrderRef,
+  jobCardNumber,
+  excludeMrNumber = ''
+}) => {
+  if (!Array.isArray(items) || !items.length) throw badRequest('At least one item line is required.');
+  const scope = await resolveMaterialRequestScope(client, salesOrderRef, jobCardNumber);
+  const effectiveSO = scope.salesOrderRef;
+  const jc = scope.jobCardNumber;
+
+  const sources = await loadRequirementSources(client, effectiveSO, jc);
+  const progress = await loadMaterialRequestProgress(client, {
+    salesOrderRef: effectiveSO,
+    jobCardNumber: jc,
+    excludeMrNumber,
+    requirementSources: sources
+  });
+  const requestedMaterialKeys = [...new Set(items
+    .map((item) => normalizedKey(item?.materialId || item?.itemCode || item?.materialCode))
+    .filter(Boolean))].sort();
+  const stockRows = requestedMaterialKeys.length
+    ? await client.query(
+      `SELECT item_code,current_qty,
+              CASE
+                WHEN COALESCE(NULLIF(payload->>'reservedQty',''),NULLIF(payload->>'reserved_qty',''),'') ~ '^-?[0-9]+([.][0-9]+)?$'
+                THEN GREATEST(COALESCE(NULLIF(payload->>'reservedQty',''),NULLIF(payload->>'reserved_qty',''))::numeric,0)
+                ELSE 0
+              END AS reserved_qty
+         FROM inventory_items
+        WHERE deleted_at IS NULL AND lower(item_code)=ANY($1::text[])
+        ORDER BY lower(item_code),item_code
+        FOR UPDATE`,
+      [requestedMaterialKeys]
+    )
+    : { rows: [] };
+  const eligibleStockByMaterial = new Map(stockRows.rows.map((row) => [
+    normalizedKey(row.item_code),
+    Math.max(0, num(row.current_qty) - num(row.reserved_qty))
+  ]));
+  const seen = new Set();
+  const normalizedItems = [];
+  for (const [index, raw] of items.entries()) {
+    const item = raw || {};
+    const materialId = text(item.materialId || item.itemCode || item.materialCode);
+    const materialKey = normalizedKey(materialId);
+    const label = text(item.materialName || item.itemName, materialId || `line ${index + 1}`);
+    const quantity = Number(item.requiredQty ?? item.quantity);
+    if (!materialId) throw badRequest(`Material code is required on line ${index + 1}.`);
+    if (!isValidMaterialRequestQuantity(quantity)) {
+      throw badRequest(`Request quantity for "${label}" must be positive and have no more than four decimal places.`);
+    }
+    if (seen.has(materialKey)) {
+      throw badRequest(`"${label}" is already included in the Material Request. Update the existing line instead.`);
+    }
+    seen.add(materialKey);
+    const eligibleStock = eligibleStockByMaterial.get(materialKey);
+    if (eligibleStock === undefined) {
+      throw badRequest(`"${label}" is not an active Inventory Item Master record.`);
+    }
+
+    const source = sources.get(materialKey);
+    const suppliedIds = requestLineSourceIds(item);
+    if ((suppliedIds.length || text(item.sourceType).toUpperCase() === 'TERMS_REQUIREMENT') && !source) {
+      throw conflict(
+        `The Terms & Requirement line for "${label}" is no longer available for Job Card ${jc || 'N/A'} ` +
+        `and Sales Order ${effectiveSO || 'N/A'}. Reload the current requirements.`
+      );
+    }
+    if (source) {
+      if (suppliedIds.length && !suppliedIds.some((id) =>
+        source.lineIds.some((sourceId) => normalizedKey(sourceId) === normalizedKey(id))
+      )) {
+        throw conflict(`The Terms & Requirement reference for "${label}" does not match the current PostgreSQL requirement.`);
+      }
+      const applicableIds = suppliedIds.length
+        ? suppliedIds.filter((id) => source.lineIds.some((sourceId) => normalizedKey(sourceId) === normalizedKey(id)))
+        : source.lineIds;
+      const alreadyRequested = Number(progress.requested[materialKey]) || 0;
+      const alreadyIssued = Number(progress.issued[materialKey]) || 0;
+      const balance = calculateRemainingMaterialQty(source.requiredQty, alreadyRequested, alreadyIssued);
+      const maximum = calculateMaxMaterialRequestQty(balance, eligibleStock);
+      if (quantity > maximum) {
+        throw conflict(
+          `"${label}": request quantity ${quantity} exceeds the PostgreSQL maximum ${maximum} ` +
+          `(remaining requirement ${balance}; eligible Store stock ${eligibleStock}).`
+        );
+      }
+      normalizedItems.push({
+        ...item,
+        materialId: source.materialId,
+        materialName: text(item.materialName || item.itemName, source.materialName),
+        requiredQty: quantity,
+        termsRequiredQty: source.requiredQty,
+        sourceType: 'TERMS_REQUIREMENT',
+        termsRequirementItemId: applicableIds[0] || '',
+        termsRequirementItemIds: applicableIds,
+        sourceRef: source.sourceRefs.join(', ')
+      });
+      continue;
+    }
+
+    if (text(item.sourceType).toUpperCase() === 'ADDITIONAL' && !text(item.reason)) {
+      throw badRequest(`"${label}" needs a reason because it is an Additional Item.`);
+    }
+    if (quantity > eligibleStock) {
+      throw conflict(`"${label}": request quantity ${quantity} exceeds eligible Store stock ${eligibleStock}.`);
+    }
+    normalizedItems.push({ ...item, materialId, requiredQty: quantity });
+  }
+  return { items: normalizedItems, salesOrderRef: effectiveSO };
+};
+
 router.post('/requests', requirePermission('material_request.create'), async (req, res) => {
   const data = req.body?.data || req.body || {};
+  const productionRequest = isProductionUser(req.user);
+  if (productionRequest && data.status && data.status !== 'Draft') {
+    throw forbidden('Production Material Requests must be created as Draft and submitted through the submit action.');
+  }
   const items = Array.isArray(data.items) ? data.items : [];
   if (!items.length) throw badRequest('At least one item line is required.');
   const client = await getPool().connect();
   try {
     await client.query('BEGIN');
-    const mrNumber = text(data.mrNumber) || await sequenceNext(client, 'MR', 'materialRequest', 'material_requests', 'mr_number');
+    const scope = await resolveMaterialRequestScope(client, data.salesOrderRef, data.jobCardNumber);
+    await lockMaterialRequestBudget(client, [scope]);
+    const validated = await validateMaterialRequestLines(client, {
+      items,
+      ...scope
+    });
+    const requestData = { ...data, items: validated.items, salesOrderRef: validated.salesOrderRef };
+    const mrNumber = text(requestData.mrNumber) || await sequenceNext(client, 'MR', 'materialRequest', 'material_requests', 'mr_number');
     const duplicate = await client.query('SELECT 1 FROM material_requests WHERE mr_number=$1 FOR UPDATE', [mrNumber]);
     if (duplicate.rowCount) throw conflict(`Material Request ${mrNumber} already exists.`);
     await client.query(
       `INSERT INTO material_requests (mr_number,mr_date,department,requested_by,status,job_card_number,sales_order_ref,
         project_id,project_name,customer,remarks,created_by,updated_by,version,payload)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12,1,$13::jsonb)`,
-      [mrNumber, data.date || data.mrDate || today(), text(data.department, req.user?.department || 'Production'),
-        text(data.requestedBy, req.user?.name || req.user?.email || 'User'), text(data.status, 'Submitted'),
-        data.jobCardNumber || null, data.salesOrderRef || null, data.projectId || null, data.projectName || null,
-        data.customer || null, text(data.remarks), req.user?.email || 'System', JSON.stringify(data)]
+      [mrNumber, requestData.date || requestData.mrDate || today(), productionRequest ? 'Production Department' : text(requestData.department, req.user?.department || 'Production'),
+        text(requestData.requestedBy, req.user?.name || req.user?.email || 'User'), productionRequest ? 'Draft' : text(requestData.status, 'Submitted'),
+        requestData.jobCardNumber || null, requestData.salesOrderRef || null, requestData.projectId || null, requestData.projectName || null,
+        requestData.customer || null, text(requestData.remarks), req.user?.email || 'System', JSON.stringify(requestData)]
     );
-    await insertRequestItems(client, mrNumber, items);
-    await auditIssue(client, req, mrNumber, 'MATERIAL_REQUEST_CREATED', null, data, 'Created through PostgreSQL API');
+    await insertRequestItems(client, mrNumber, validated.items);
+    await auditIssue(client, req, mrNumber, 'MATERIAL_REQUEST_CREATED', null, requestData, 'Created through PostgreSQL API');
     await client.query('COMMIT');
     res.status(201).json({ record: await requestView(client, (await getPool().query('SELECT * FROM material_requests WHERE mr_number=$1', [mrNumber])).rows[0]) });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
@@ -158,20 +633,91 @@ router.put('/requests/:mrNumber', requirePermission('material_request.edit'), as
     if (!current.rowCount) throw notFound(`Material Request ${mrNumber} not found.`);
     if (Number(current.rows[0].version) !== version) throw conflict('Material Request changed on the server. Reload before editing.', await requestView(client, current.rows[0]));
     if (closedStatuses.has(String(current.rows[0].status))) throw conflict(`Material Request ${mrNumber} is ${current.rows[0].status} and cannot be edited.`);
-    const payload = { ...(current.rows[0].payload || {}), ...data, mrNumber };
+    const currentRow = current.rows[0];
+    if (isProductionUser(req.user) && (
+      normalizeDepartment(currentRow.department) !== 'Production Department' ||
+      currentRow.status !== 'Draft' ||
+      String(currentRow.created_by || '').trim().toLowerCase() !== String(req.user?.email || '').trim().toLowerCase()
+    )) {
+      throw forbidden('Production may edit only its own Draft Material Requests.');
+    }
+    if (isStoreUser(req.user) && normalizeDepartment(currentRow.department) === 'Production Department' && currentRow.status === 'Draft') {
+      throw forbidden('Store cannot edit an unsubmitted Production Material Request.');
+    }
+    const requestedStatus = text(data.status, currentRow.status);
+    if (requestedStatus !== currentRow.status && !isAdminUser(req.user) &&
+      !(['Pending Store', 'Closed'].includes(requestedStatus) &&
+        hasPermissionForRole(req.user?.roleKey, ['material_issue.confirm'], req.user?.rolePermissions))) {
+      throw forbidden('Use the authorized Material Request workflow action to change its status.');
+    }
+    const nextDepartment = isAdminUser(req.user) ? text(data.department, currentRow.department) : currentRow.department;
+    const nextJobCardNumber = Object.prototype.hasOwnProperty.call(data, 'jobCardNumber')
+      ? text(data.jobCardNumber)
+      : text(currentRow.job_card_number);
+    const nextSalesOrderRef = Object.prototype.hasOwnProperty.call(data, 'salesOrderRef')
+      ? text(data.salesOrderRef)
+      : text(currentRow.sales_order_ref);
+    const scope = await resolveMaterialRequestScope(client, nextSalesOrderRef, nextJobCardNumber);
+    await lockMaterialRequestBudget(client, [
+      { salesOrderRef: currentRow.sales_order_ref, jobCardNumber: currentRow.job_card_number },
+      scope
+    ]);
+
+    const currentItems = (await requestItems(client, mrNumber)).map((item) => ({
+      ...(item.payload || {}),
+      materialId: item.material_id,
+      materialName: item.material_name,
+      requiredQty: num(item.required_qty),
+      issuedQty: num(item.issued_qty)
+    }));
+    if (Array.isArray(data.items)) {
+      const issueHistory = await client.query(
+        'SELECT 1 FROM store_issues WHERE mr_number=$1 AND deleted_at IS NULL LIMIT 1',
+        [mrNumber]
+      );
+      if (currentItems.some((item) => num(item.issuedQty) > 0) || issueHistory.rowCount) {
+        throw conflict('Request lines cannot be edited after material has been issued; existing issue quantities must remain unchanged.');
+      }
+    }
+    const nextItems = Array.isArray(data.items) ? data.items : currentItems;
+    const scopeChanged =
+      normalizedKey(scope.salesOrderRef) !== normalizedKey(currentRow.sales_order_ref) ||
+      normalizedKey(scope.jobCardNumber) !== normalizedKey(currentRow.job_card_number);
+    const newlyReserved = !isMaterialRequestReservationStatus(currentRow.status) &&
+      isMaterialRequestReservationStatus(requestedStatus);
+    const validated = Array.isArray(data.items) || scopeChanged || newlyReserved
+      ? await validateMaterialRequestLines(client, {
+        items: nextItems,
+        salesOrderRef: scope.salesOrderRef,
+        jobCardNumber: scope.jobCardNumber,
+        excludeMrNumber: mrNumber
+      })
+      : null;
+    const savedItems = validated?.items || nextItems;
+    const payload = {
+      ...(current.rows[0].payload || {}),
+      ...data,
+      mrNumber,
+      department: nextDepartment,
+      jobCardNumber: scope.jobCardNumber,
+      salesOrderRef: validated?.salesOrderRef || scope.salesOrderRef
+    };
     const saved = await client.query(
       `UPDATE material_requests SET mr_date=$2,department=$3,status=$4,job_card_number=$5,sales_order_ref=$6,
         project_id=$7,project_name=$8,customer=$9,remarks=$10,updated_by=$11,version=version+1,payload=$12::jsonb
        WHERE mr_number=$1 RETURNING *`,
-      [mrNumber, data.date || data.mrDate || current.rows[0].mr_date, data.department || current.rows[0].department,
-        data.status || current.rows[0].status, data.jobCardNumber || current.rows[0].job_card_number,
-        data.salesOrderRef || current.rows[0].sales_order_ref, data.projectId || current.rows[0].project_id,
+      [mrNumber, data.date || data.mrDate || currentRow.mr_date, nextDepartment,
+        requestedStatus, scope.jobCardNumber || null,
+        scope.salesOrderRef || null, data.projectId || currentRow.project_id,
         data.projectName || current.rows[0].project_name, data.customer || current.rows[0].customer,
         data.remarks ?? current.rows[0].remarks, req.user?.email || 'System', JSON.stringify(payload)]
     );
     if (Array.isArray(data.items)) {
       await client.query('DELETE FROM material_request_items WHERE mr_number=$1', [mrNumber]);
-      await insertRequestItems(client, mrNumber, data.items);
+      await insertRequestItems(client, mrNumber, savedItems);
+    } else if (validated) {
+      await client.query('DELETE FROM material_request_items WHERE mr_number=$1', [mrNumber]);
+      await insertRequestItems(client, mrNumber, savedItems);
     }
     await auditIssue(client, req, mrNumber, 'MATERIAL_REQUEST_UPDATED', current.rows[0], saved.rows[0], text(req.body?.reason));
     await client.query('COMMIT');
@@ -209,7 +755,7 @@ router.delete('/requests/:mrNumber', requireAdmin, async (req, res) => {
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
 });
 
-const transitionRequest = (target, action) => async (req, res) => {
+const transitionRequest = (target, action, allowedFrom) => async (req, res) => {
   const version = Number(req.body?.version);
   if (!Number.isInteger(version) || version < 1) throw badRequest('The current PostgreSQL version is required.');
   const client = await getPool().connect();
@@ -218,20 +764,45 @@ const transitionRequest = (target, action) => async (req, res) => {
     const current = await client.query('SELECT * FROM material_requests WHERE mr_number=$1 AND deleted_at IS NULL FOR UPDATE', [req.params.mrNumber]);
     if (!current.rowCount) throw notFound('Material Request not found.');
     if (Number(current.rows[0].version) !== version) throw conflict('Material Request changed on the server. Reload before retrying.');
-    if (closedStatuses.has(String(current.rows[0].status))) throw conflict(`Material Request ${current.rows[0].status} cannot be ${action}.`);
+    if (!allowedFrom.includes(String(current.rows[0].status))) {
+      throw conflict(`Material Request cannot be ${action} from ${current.rows[0].status}.`);
+    }
+    if (action === 'MATERIAL_REQUEST_REJECTED') {
+      const items = await requestItems(client, req.params.mrNumber);
+      if (items.some((item) => num(item.issued_qty) > 0)) throw conflict('Material cannot be rejected after any quantity has been issued.');
+    }
     const payload = { ...(current.rows[0].payload || {}), status: target, decisionReason: text(req.body?.reason), decidedBy: req.user?.email || '', decidedAt: new Date().toISOString() };
     const saved = await client.query(
       'UPDATE material_requests SET status=$2,payload=$3::jsonb,version=version+1,updated_by=$4,updated_at=now() WHERE mr_number=$1 RETURNING *',
       [req.params.mrNumber, target, JSON.stringify(payload), req.user?.email || 'System']
     );
     await auditIssue(client, req, req.params.mrNumber, action, current.rows[0], saved.rows[0], text(req.body?.reason));
+    if (action === 'MATERIAL_REQUEST_SUBMITTED') {
+      const projectId = text(current.rows[0].project_id || payload.projectId);
+      const jobCardNumber = text(current.rows[0].job_card_number || payload.jobCardNumber);
+      const context = [projectId && `Project ${projectId}`, jobCardNumber && `Job Card ${jobCardNumber}`].filter(Boolean).join(' · ');
+      await client.query(
+        `INSERT INTO erp_notifications
+           (id,event_key,target_department,notification_type,title,message,reference_id,navigation_path,created_by)
+         VALUES($1,$2,'Store Department','material_request_submitted','New Production Material Request',$3,$4,$5,$6)
+         ON CONFLICT(event_key) DO NOTHING`,
+        [
+          randomUUID(),
+          `material-request-submit:${req.params.mrNumber}:${Number(current.rows[0].version) + 1}`,
+          `Material Request ${req.params.mrNumber} submitted by Production${context ? ` — ${context}` : ''} is ready for Store review.`,
+          req.params.mrNumber,
+          '/store/issues?tab=pending',
+          req.user?.email || 'System'
+        ]
+      );
+    }
     await client.query('COMMIT');
     res.json({ record: await requestView(client, saved.rows[0]) });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
 };
-router.post('/requests/:mrNumber/submit', requirePermission('material_request.edit'), transitionRequest('Submitted', 'MATERIAL_REQUEST_SUBMITTED'));
-router.post('/requests/:mrNumber/approve', requirePermission('material_request.edit'), transitionRequest('Approved', 'MATERIAL_REQUEST_APPROVED'));
-router.post('/requests/:mrNumber/reject', requirePermission('material_request.edit'), transitionRequest('Rejected', 'MATERIAL_REQUEST_REJECTED'));
+router.post('/requests/:mrNumber/submit', requirePermission('material_request.submit'), transitionRequest('Submitted', 'MATERIAL_REQUEST_SUBMITTED', ['Draft']));
+router.post('/requests/:mrNumber/approve', requirePermission('material_request.approve'), transitionRequest('Approved', 'MATERIAL_REQUEST_APPROVED', ['Submitted']));
+router.post('/requests/:mrNumber/reject', requirePermission('material_issue.confirm'), transitionRequest('Rejected', 'MATERIAL_REQUEST_REJECTED', ['Submitted', 'Pending Store', 'Partially Issued']));
 
 const selectBatchAllocations = async (client, materialId, requested, batchInfo, location) => {
   const batches = (await client.query(

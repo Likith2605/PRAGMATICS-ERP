@@ -1,0 +1,165 @@
+.machinery-assets-page { min-width: 0; }
+.machinery-filter-row {
+  display: grid;
+  grid-template-columns: minmax(240px, 2fr) repeat(3, minmax(160px, 1fr));
+  gap: 10px;
+  align-items: center;
+}
+.machinery-filter-row .machinery-search { width: 100%; }
+.machinery-empty-state {
+  padding: 34px 16px;
+  color: #64748b;
+  text-align: center;
+}
+.machinery-table-wrapper { max-width: 100%; overflow-x: auto; }
+.machinery-table { min-width: 900px; }
+.machinery-row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.machinery-delete-button { color: #b42318; }
+.machinery-modal-backdrop {
+  position: fixed;
+  z-index: 1100;
+  inset: 0;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 24px;
+  overflow: auto;
+  background: rgb(15 23 42 / 52%);
+}
+.machinery-modal,
+.machinery-confirm-dialog,
+.machinery-preview-dialog {
+  width: min(100%, 980px);
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  border-radius: 10px;
+  background: #fff;
+  box-shadow: 0 18px 50px rgb(15 23 42 / 24%);
+}
+.machinery-modal-header,
+.machinery-modal-footer,
+.machinery-section-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+.machinery-modal-header {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  padding: 16px 20px;
+  border-bottom: 1px solid #e2e8f0;
+  background: #fff;
+}
+.machinery-modal-header h2,
+.machinery-section-title h3 { margin: 0; }
+.machinery-modal-header p { margin: 4px 0 0; color: #64748b; font-size: 13px; }
+.machinery-form { display: grid; gap: 18px; padding: 20px; }
+.machinery-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 18px;
+}
+.machinery-form label,
+.machinery-confirm-dialog label {
+  display: grid;
+  gap: 6px;
+  color: #334155;
+  font-size: 13px;
+  font-weight: 600;
+}
+.machinery-form input:not([type="file"]),
+.machinery-form select,
+.machinery-form textarea,
+.machinery-confirm-dialog textarea,
+.machinery-inline-add input {
+  width: 100%;
+  min-width: 0;
+  padding: 9px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  color: #0f172a;
+  background: #fff;
+  font: inherit;
+  font-size: 14px;
+}
+.machinery-form input:read-only,
+.machinery-form textarea:read-only { background: #f8fafc; }
+.machinery-form select:disabled { color: #475569; background: #f8fafc; }
+.machinery-form input:focus,
+.machinery-form select:focus,
+.machinery-form textarea:focus,
+.machinery-confirm-dialog textarea:focus {
+  outline: 2px solid #93c5fd;
+  outline-offset: 1px;
+  border-color: #2563eb;
+}
+.machinery-description { display: grid; gap: 7px; }
+.required-mark { color: #b42318; }
+.machinery-additional-fields,
+.machinery-attachments { display: grid; gap: 10px; }
+.machinery-additional-fields { padding-top: 16px; border-top: 1px solid #e2e8f0; }
+.machinery-section-title h3 { color: #1e293b; font-size: 16px; }
+.machinery-section-title .muted-text { font-size: 12px; }
+.machinery-custom-field,
+.machinery-file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.machinery-custom-field > input { flex: 1; }
+.machinery-file-row {
+  padding: 8px 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 5px;
+  color: #334155;
+  font-size: 13px;
+}
+.machinery-category-control { display: flex; gap: 6px; }
+.machinery-category-control select { flex: 1; }
+.machinery-add-option {
+  margin: 5px 0 0;
+  padding: 0;
+  border: 0;
+  color: #1d4ed8;
+  background: transparent;
+  font-size: 12px;
+  cursor: pointer;
+}
+.machinery-inline-add { display: flex; gap: 6px; margin-top: 6px; }
+.machinery-inline-add button {
+  padding: 6px 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  background: #f8fafc;
+  cursor: pointer;
+}
+.machinery-modal-footer { justify-content: flex-end; padding-top: 10px; border-top: 1px solid #e2e8f0; }
+.machinery-confirm-dialog { width: min(100%, 480px); margin-top: 10vh; padding: 20px; }
+.machinery-confirm-dialog h2 { margin: 0 0 8px; }
+.machinery-confirm-dialog p { color: #475569; }
+.machinery-confirm-dialog .machinery-modal-footer { margin-top: 18px; }
+.machinery-danger { background: #b42318 !important; }
+.machinery-preview-backdrop { z-index: 1110; align-items: center; }
+.machinery-preview-dialog { width: min(100%, 1100px); height: min(85vh, 850px); }
+.machinery-preview-image { display: block; max-width: 100%; max-height: calc(85vh - 74px); margin: 12px auto; object-fit: contain; }
+.machinery-preview-frame { width: 100%; height: calc(85vh - 74px); border: 0; }
+.machinery-preview-message { padding: 24px; color: #475569; }
+
+@media (max-width: 820px) {
+  .machinery-filter-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .machinery-filter-row .machinery-search { grid-column: 1 / -1; }
+}
+@media (max-width: 560px) {
+  .machinery-modal-backdrop { padding: 8px; }
+  .machinery-modal { max-height: calc(100vh - 16px); }
+  .machinery-form-grid { grid-template-columns: minmax(0, 1fr); }
+  .machinery-filter-row { grid-template-columns: minmax(0, 1fr); }
+  .machinery-filter-row .machinery-search { grid-column: auto; }
+  .machinery-modal-header { padding: 12px; }
+  .machinery-form { padding: 12px; }
+  .machinery-custom-field { align-items: stretch; flex-direction: column; }
+  .machinery-file-row { align-items: flex-start; flex-direction: column; }
+}

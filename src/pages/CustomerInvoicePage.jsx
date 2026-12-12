@@ -11,11 +11,12 @@ import { generateQuotationPDF } from '../services/pdfGenerator.js';
 import { getAllProjectsSummary, getFullProjectData } from '../utils/projectTracker.js';
 import { listMasters } from '../services/masterApi.js';
 import { listSalesOrders } from '../services/salesOrderApi.js';
+import { getCustomerPurchaseOrders } from '../services/customerPurchaseOrderApi.js';
 import { getInvoiceBillTo, getInvoiceShipTo, makeInvoiceAddress } from '../utils/invoiceAddresses.js';
 import { pushNotification, appendAuditLog } from '../utils/storeService.js';
 import WorkflowNavigator from '../components/WorkflowNavigator.jsx';
 import ProjectIdAutocomplete from '../components/ProjectIdAutocomplete.jsx';
-import { getCustomerInvoiceProjectId } from '../utils/customerInvoiceProject.js';
+import { getCustomerInvoiceCustomerPONumber, getCustomerInvoiceProjectId } from '../utils/customerInvoiceProject.js';
 import { isAdmin } from '../utils/auth.js';
 import { listCustomerInvoices, reserveNextCustomerInvoiceNumber, createCustomerInvoice, updateCustomerInvoice, deleteCustomerInvoice } from '../services/customerInvoiceApi.js';
 import { normalizeCustomerDetails } from '../utils/customerDetails.js';
@@ -87,7 +88,11 @@ const CustomerInvoicePage = () => {
   const [customerMasterError, setCustomerMasterError] = useState('');
   const [historyError, setHistoryError] = useState('');
   const [salesOrderError, setSalesOrderError] = useState('');
+  const [customerPOError, setCustomerPOError] = useState('');
   const [salesOrders, setSalesOrders] = useState([]);
+  const [customerPurchaseOrders, setCustomerPurchaseOrders] = useState([]);
+  const [salesOrdersLoading, setSalesOrdersLoading] = useState(true);
+  const [customerPurchaseOrdersLoading, setCustomerPurchaseOrdersLoading] = useState(true);
   const [historyLoading, setHistoryLoading] = useState(true);
   const [selectedInvoice, setSelectedInvoice] = useState(null);
   const [editingInvoice, setEditingInvoice] = useState(null);
@@ -199,7 +204,16 @@ const CustomerInvoicePage = () => {
     let active = true;
     listSalesOrders()
       .then((records) => { if (active) { setSalesOrders(records); setSalesOrderError(''); } })
-      .catch((error) => { if (active) setSalesOrderError(`Sales Orders could not be loaded from PostgreSQL: ${error.message}`); });
+      .catch((error) => { if (active) setSalesOrderError(`Sales Orders could not be loaded from PostgreSQL: ${error.message}`); })
+      .finally(() => { if (active) setSalesOrdersLoading(false); });
+    return () => { active = false; };
+  }, []);
+  useEffect(() => {
+    let active = true;
+    getCustomerPurchaseOrders()
+      .then((records) => { if (active) { setCustomerPurchaseOrders(records); setCustomerPOError(''); } })
+      .catch((error) => { if (active) setCustomerPOError(`Customer Purchase Orders could not be loaded from PostgreSQL: ${error.message}`); })
+      .finally(() => { if (active) setCustomerPurchaseOrdersLoading(false); });
     return () => { active = false; };
   }, []);
   useEffect(() => {
@@ -433,6 +447,19 @@ const CustomerInvoicePage = () => {
 
   const viewCurrency = selectedInvoice?.invoiceDetails?.currency || 'INR';
   const viewTaxMode = selectedInvoice?.invoiceDetails?.taxMode || 'intra';
+  const viewTaxLabel = viewTaxMode === 'inter'
+    ? 'IGST (inter-state)'
+    : viewTaxMode === 'export'
+    ? 'Export / LUT - zero rated'
+    : 'CGST + SGST';
+  const viewCurrencyLabel = `${viewCurrency}${isForeignCurrency(viewCurrency) && selectedInvoice?.invoiceDetails?.exchangeRate
+    ? ` (1 ${viewCurrency} = ${selectedInvoice.invoiceDetails.exchangeRate} INR)`
+    : ''}`;
+  const viewCustomerPONumber = getCustomerInvoiceCustomerPONumber(
+    selectedInvoice,
+    salesOrders,
+    customerPurchaseOrders
+  ) || '—';
   const viewBillTo = getInvoiceBillTo(selectedInvoice || {});
   const viewShipTo = getInvoiceShipTo(selectedInvoice || {});
   const viewHasAnyLotNumber = Boolean(
@@ -513,11 +540,12 @@ const CustomerInvoicePage = () => {
   };
 
   const handlePrintPDF = () => {
+    if (salesOrdersLoading || customerPurchaseOrdersLoading) return;
     window.print();
   };
 
   const handleDownloadPDF = async () => {
-    if (!selectedInvoice) return;
+    if (!selectedInvoice || salesOrdersLoading || customerPurchaseOrdersLoading) return;
     try {
       const isLegacy = selectedInvoice.isLegacy;
       const fyLabel = selectedInvoice.fyLabel || 'FY 2026-27';
@@ -531,19 +559,25 @@ const CustomerInvoicePage = () => {
           { label: 'Invoice No', value: selectedInvoice.invoiceDetails?.invoiceNumber || '-' },
           { label: 'Invoice Date', value: selectedInvoice.invoiceDetails?.invoiceDate || '-' },
           { label: 'Due Date', value: selectedInvoice.invoiceDetails?.dueDate || '-' },
-          { label: 'Quotation Ref', value: selectedInvoice.invoiceDetails?.quotationRef || '-' },
-          { label: 'Project ID', value: selectedInvoice.invoiceDetails?.projectId || '-' }
+          { label: 'Customer PO No.', value: viewCustomerPONumber },
+          { label: 'Tax', value: viewTaxLabel },
+          { label: 'Currency', value: viewCurrencyLabel }
         ],
         quotationDetails: {
           quotationNumber: selectedInvoice.invoiceDetails?.invoiceNumber,
           quotationDate: selectedInvoice.invoiceDetails?.invoiceDate,
           placeOfSupply: selectedInvoice.billTo?.state || selectedInvoice.customerDetails?.state || '',
-          projectId: selectedInvoice.invoiceDetails?.projectId,
           termsAndConditions: selectedInvoice.invoiceDetails?.termsAndConditions,
           notes: selectedInvoice.invoiceDetails?.notes
         }
       };
-      await generateQuotationPDF(pdfPayload);
+      const documentSheet = document.querySelector('.quotation-doc-sheet');
+      if (documentSheet) documentSheet.classList.add('invoice-pdf-capture');
+      try {
+        await generateQuotationPDF(pdfPayload);
+      } finally {
+        if (documentSheet) documentSheet.classList.remove('invoice-pdf-capture');
+      }
     } catch {
       alert('Error generating PDF.');
     }
@@ -624,6 +658,7 @@ const CustomerInvoicePage = () => {
       <div className="content-block">
         {historyError && <div role="alert" className="alert alert-error">{historyError}</div>}
         {salesOrderError && <div role="alert" className="alert alert-error">{salesOrderError}</div>}
+        {customerPOError && <div role="alert" className="alert alert-error">{customerPOError}</div>}
         {customerMasterError && <div role="alert" className="alert alert-error">{customerMasterError}</div>}
         {mode === 'list' && (
           <>
@@ -1138,10 +1173,10 @@ const CustomerInvoicePage = () => {
         {mode === 'view' && selectedInvoice && (
           <div>
             <div className="no-print" style={{ display: 'flex', gap: '10px', marginBottom: '20px', justifyContent: 'flex-end' }}>
-              <button className="button-primary" onClick={handleDownloadPDF}>
+              <button className="button-primary" onClick={handleDownloadPDF} disabled={salesOrdersLoading || customerPurchaseOrdersLoading}>
                 Download PDF
               </button>
-              <button className="button-secondary" onClick={handlePrintPDF}>
+              <button className="button-secondary" onClick={handlePrintPDF} disabled={salesOrdersLoading || customerPurchaseOrdersLoading}>
                 Print Invoice
               </button>
               <button
@@ -1189,7 +1224,7 @@ const CustomerInvoicePage = () => {
                   <InvoiceAddressDocumentBox title="Ship To (Shipping Address):" address={viewShipTo} />
                 </div>
 
-                <div className="doc-full-box invoice-document-details">
+                <div className="doc-full-box invoice-document-details invoice-screen-details">
                   <div className="doc-box-title">Invoice Details:</div>
                   <div className="invoice-document-details-grid">
                       <div><strong>Invoice No:</strong> {selectedInvoice.invoiceDetails?.invoiceNumber || '-'}</div>
@@ -1217,6 +1252,18 @@ const CustomerInvoicePage = () => {
                           ? 'Export / LUT - zero rated'
                           : 'CGST + SGST'}
                       </div>
+                  </div>
+                </div>
+
+                <div className="doc-full-box invoice-document-details invoice-print-details">
+                  <div className="doc-box-title">Invoice Details:</div>
+                  <div className="invoice-document-details-grid">
+                    <div><strong>Invoice No:</strong> {selectedInvoice.invoiceDetails?.invoiceNumber || '—'}</div>
+                    <div><strong>Invoice Date:</strong> {selectedInvoice.invoiceDetails?.invoiceDate || '—'}</div>
+                    <div><strong>Due Date:</strong> {selectedInvoice.invoiceDetails?.dueDate || '—'}</div>
+                    <div><strong>Customer PO No.:</strong> {viewCustomerPONumber}</div>
+                    <div><strong>Tax:</strong> {viewTaxLabel}</div>
+                    <div><strong>Currency:</strong> {viewCurrencyLabel}</div>
                   </div>
                 </div>
 

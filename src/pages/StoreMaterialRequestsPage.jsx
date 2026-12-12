@@ -889,7 +889,7 @@ const StoreMaterialRequestsPage = () => {
     if (!selected) return;
     if (!window.confirm(`Close ${selected.mrNumber} now that all material is issued?`)) return;
     try {
-      if (!hasPermission('material_issue.confirm') && !hasPermission('material_request.submit')) {
+      if (!hasPermission('material_issue.confirm')) {
         throw new Error('Permission denied: you cannot close a material request.');
       }
       const totalRequired = (selected.items || []).reduce((a, it) => a + num(it.requiredQty), 0);

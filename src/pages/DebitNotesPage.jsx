@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { FileText } from 'lucide-react';
 import NotificationsPanel from '../components/NotificationsPanel.jsx';
 import RecordSearchBar from '../components/RecordSearchBar.jsx';
 import { filterDebitCandidates, filterMaterialRecords } from '../utils/historySearch.js';
-import { hasPermission } from '../utils/permissions.js';
+import { getCurrentDepartment, hasPermission } from '../utils/permissions.js';
 import {
   listDebitNotes,
   getDebitNoteDetail,
@@ -22,6 +22,12 @@ import { saveWorkflowDocument, openWorkflowDocument } from '../utils/workflowFil
 import { generateDebitNotePDF } from '../services/pdfGenerator.js';
 import { numberToWords } from '../utils/numberToWords.js';
 import { setDebitNoteAuthorityCache } from '../utils/workflowService.js';
+import { listMasters } from '../services/masterApi.js';
+import {
+  buildDebitNoteEmailUrl,
+  buildDebitNoteWhatsAppUrl,
+  findDebitNoteVendorMaster
+} from '../utils/debitNoteSharing.js';
 
 /** Mirrors workflowService.DEBIT_NOTE_STATUS so the UI keeps the same vocabulary. */
 export const DEBIT_NOTE_STATUS = Object.freeze({
@@ -44,7 +50,7 @@ const money = (v) => num(v).toFixed(2);
 
 /* ------------------------------ create / edit form ------------------------------ */
 
-const DebitNoteForm = ({ context, existing, onDone, onError }) => {
+const DebitNoteForm = ({ context, existing, preselectedReceiptLine, onDone, onError }) => {
   const navigate = useNavigate();
   const [date, setDate] = useState(existing?.debitNoteDate || new Date().toISOString().slice(0, 10));
   const [remarks, setRemarks] = useState(existing?.remarks || '');
@@ -52,17 +58,22 @@ const DebitNoteForm = ({ context, existing, onDone, onError }) => {
   const [uploading, setUploading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [createToken] = useState(() => debitNoteCreateToken());
+  const keyOf = (line) => line.receiptLineNumber
+    ? `receipt-line:${line.receiptLineNumber}`
+    : line.materialCode || line.materialName;
   const [qty, setQty] = useState(() => {
     const seed = {};
     (context.lines || []).forEach((l) => {
-      seed[l.materialCode || l.materialName] = existing
-        ? num((existing.items || []).find((i) => (i.materialCode || i.materialName) === (l.materialCode || l.materialName))?.debitQty)
-        : l.remainingQty;
+      const key = keyOf(l);
+      seed[key] = existing
+        ? num((existing.items || []).find((i) => keyOf(i) === key)?.debitQty)
+        : preselectedReceiptLine
+          ? Number(l.receiptLineNumber) === Number(preselectedReceiptLine) ? l.remainingQty : 0
+          : l.remainingQty;
     });
     return seed;
   });
 
-  const keyOf = (l) => l.materialCode || l.materialName;
   const setLineQty = (line, value) =>
     setQty((prev) => ({ ...prev, [keyOf(line)]: value === '' ? '' : Number(value) }));
 
@@ -71,6 +82,8 @@ const DebitNoteForm = ({ context, existing, onDone, onError }) => {
     const list = [];
     if (!context.hasSource)
       list.push('No Material Arrival or Material Receipt / Tax Invoice is linked to this Rejection Report yet.');
+    if (!context.invoiceLinked)
+      list.push(context.invoicePendingReason || 'A linked supplier tax invoice is required before creating a Debit Note.');
     context.lines.forEach((l) => {
       if (l.remainingQty <= 0) return;
       if (l.priceMissing) list.push(`PO ${context.rejection.poNumber} has no rate for "${l.materialName}".`);
@@ -127,7 +140,13 @@ const DebitNoteForm = ({ context, existing, onDone, onError }) => {
         documents: docs,
         items: context.lines
           .filter((l) => num(qty[keyOf(l)]) > 0)
-          .map((l) => ({ materialCode: l.materialCode, materialName: l.materialName, debitQty: num(qty[keyOf(l)]) }))
+          .map((l) => ({
+            materialCode: l.materialCode,
+            materialName: l.materialName,
+            receiptLineNumber: l.receiptLineNumber,
+            lotNumber: l.lotNumber,
+            debitQty: num(qty[keyOf(l)])
+          }))
       };
       const response = existing
         ? await updateDebitNote(existing.debitNoteNumber, existing.version, payload)
@@ -215,6 +234,14 @@ const DebitNoteForm = ({ context, existing, onDone, onError }) => {
           </div>
         </div>
       )}
+      {!context.invoiceLinked && (
+        <div
+          role="status"
+          style={{ padding: '10px 14px', borderRadius: '8px', marginBottom: '16px', background: '#fff7ed', color: '#9a3412' }}
+        >
+          Pending supplier tax invoice: {context.invoicePendingReason || 'Link the invoice to the Material Receipt before creating a Debit Note.'}
+        </div>
+      )}
 
       <div className="form-section">
         <div className="section-heading">
@@ -226,10 +253,12 @@ const DebitNoteForm = ({ context, existing, onDone, onError }) => {
               <tr>
                 <th>SL.No</th>
                 <th>Material</th>
+                <th>Lot / Receipt Line</th>
                 <th>HSN</th>
                 <th>Unit</th>
                 <th>Rejected Qty</th>
-                <th>Already Debited</th>
+                <th>Previously Debited</th>
+                <th>Draft Reserved</th>
                 <th>Available Qty</th>
                 <th>Debit Qty *</th>
                 <th>Rate (PO)</th>
@@ -253,10 +282,12 @@ const DebitNoteForm = ({ context, existing, onDone, onError }) => {
                     <td>
                       <strong>{l.materialName}</strong>
                     </td>
+                    <td>{l.lotNumber || '—'}{l.receiptLineNumber ? ` / Line ${l.receiptLineNumber}` : ''}</td>
                     <td>{l.hsnSac || '—'}</td>
                     <td>{l.unit}</td>
                     <td style={{ color: '#b91c1c', fontWeight: 700 }}>{num(l.rejectedQty)}</td>
                     <td>{num(l.debitedQty)}</td>
+                    <td>{num(l.draftQty)}</td>
                     <td>
                       <strong>{num(l.remainingQty)}</strong>
                     </td>
@@ -373,10 +404,13 @@ const DebitNoteForm = ({ context, existing, onDone, onError }) => {
 const DebitNoteDetail = ({ note, pendingReplacement = 0, onBack, onRefresh, flash, canCreate }) => {
   const navigate = useNavigate();
   const [busy, setBusy] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [vendorRecords, setVendorRecords] = useState(null);
+  const [vendorLoading, setVendorLoading] = useState(false);
+  const [vendorLoadError, setVendorLoadError] = useState('');
   const isDraft = note.status === DEBIT_NOTE_STATUS.DRAFT;
   const canRecord = hasPermission('debitnote.record');
-  const isAdmin = hasPermission('*') || hasPermission('debitnote.admin_approve');
-  const canApproveAdmin = isAdmin;
+  const canApproveAdmin = getCurrentDepartment() === 'Admin' && hasPermission('debitnote.admin_approve');
   const D = DEBIT_NOTE_STATUS;
   const closeBlocked = pendingReplacement > 0;
 
@@ -385,7 +419,8 @@ const DebitNoteDetail = ({ note, pendingReplacement = 0, onBack, onRefresh, flas
     if (busy) return;
     setBusy(true);
     try {
-      await action();
+      const result = await action();
+      if (result === false) return;
       await onRefresh();
       flash('ok', okMessage);
     } catch (err) {
@@ -396,11 +431,52 @@ const DebitNoteDetail = ({ note, pendingReplacement = 0, onBack, onRefresh, flas
     }
   };
 
-  const actionButton = (label, action, message, className = 'button-primary', title = '') => (
-    <button className={className} title={title} disabled={busy} onClick={() => run(action, message)}>
+  const actionButton = (label, action, message, className = 'button-primary', title = '', confirmation = '') => (
+    <button className={className} title={title} disabled={busy} onClick={() => {
+      if (confirmation && !window.confirm(confirmation)) return;
+      run(action, message);
+    }}>
       {label}
     </button>
   );
+
+  const toggleShareOptions = async () => {
+    const shouldOpen = !shareOpen;
+    setShareOpen(shouldOpen);
+    if (!shouldOpen || vendorRecords !== null || vendorLoading) return;
+
+    setVendorLoading(true);
+    setVendorLoadError('');
+    try {
+      setVendorRecords(await listMasters('vendors'));
+    } catch (error) {
+      setVendorLoadError(`Could not load Vendor Master contacts: ${error.message}`);
+    } finally {
+      setVendorLoading(false);
+    }
+  };
+
+  const shareWithVendor = (buildUrl, target) => {
+    const vendor = findDebitNoteVendorMaster(vendorRecords || [], note);
+    if (!vendor) {
+      flash('err', 'This vendor could not be matched to Vendor Master. Verify the vendor details before sharing.');
+      return;
+    }
+
+    try {
+      const url = buildUrl(note, vendor);
+      if (target === 'whatsapp') {
+        const openedWindow = window.open(url, '_blank');
+        if (openedWindow) openedWindow.opener = null;
+        else window.location.assign(url);
+      } else {
+        window.location.assign(url);
+      }
+      setShareOpen(false);
+    } catch (error) {
+      flash('err', error.message);
+    }
+  };
 
   return (
     <div>
@@ -690,6 +766,47 @@ const DebitNoteDetail = ({ note, pendingReplacement = 0, onBack, onRefresh, flas
         <button className="button-secondary" onClick={() => generateDebitNotePDF(note)}>
           Download PDF
         </button>
+        <div className="debit-note-share">
+          <button
+            type="button"
+            className="button-secondary"
+            aria-haspopup="menu"
+            aria-expanded={shareOpen}
+            onClick={toggleShareOptions}
+          >
+            Share
+          </button>
+          {shareOpen && (
+            <div className="debit-note-share-menu" role="menu" aria-label="Share Debit Note">
+              {vendorLoading ? (
+                <p className="debit-note-share-feedback">Loading Vendor Master contacts…</p>
+              ) : vendorLoadError ? (
+                <p className="debit-note-share-feedback debit-note-share-error" role="alert">
+                  {vendorLoadError}
+                </p>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="debit-note-share-option"
+                    onClick={() => shareWithVendor(buildDebitNoteWhatsAppUrl, 'whatsapp')}
+                  >
+                    WhatsApp
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="debit-note-share-option"
+                    onClick={() => shareWithVendor(buildDebitNoteEmailUrl, 'email')}
+                  >
+                    Email
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </div>
         {isDraft && canCreate && actionButton(
           'Submit for Admin Approval',
           () => transitionDebitNote(note.debitNoteNumber, 'submit', note.version),
@@ -711,10 +828,16 @@ const DebitNoteDetail = ({ note, pendingReplacement = 0, onBack, onRefresh, flas
         )}
         {note.status === D.ADMIN_REVIEW && canApproveAdmin && actionButton(
           'Approve & Send to Purchase',
-          () => approveDebitNote(note.debitNoteNumber, note.version),
+          async () => {
+            const remarks = window.prompt(`Admin approval remarks for ${note.debitNoteNumber}:`);
+            if (remarks === null) return false;
+            if (!remarks.trim()) throw new Error('Admin approval remarks are required.');
+            return approveDebitNote(note.debitNoteNumber, note.version, remarks.trim());
+          },
           `Debit Note ${note.debitNoteNumber} approved by Admin — sent to Purchase to issue and send it to ${note.vendor || 'the vendor'} with the rejection reasons.`,
           'button-primary',
-          'Admin approval hands the Debit Note over to the Purchase Department'
+          'Admin approval hands the Debit Note over to the Purchase Department',
+          `Approve Debit Note ${note.debitNoteNumber} and send it to Purchase?`
         )}
         {note.status === D.ADMIN_REVIEW && !canApproveAdmin && (
           <span className="status-badge st-admin-approval">Awaiting Admin approval</span>
@@ -754,15 +877,19 @@ const DebitNoteDetail = ({ note, pendingReplacement = 0, onBack, onRefresh, flas
           `Debit Note ${note.debitNoteNumber} cancelled.`,
           'button-secondary'
         )}
-        {[D.DRAFT, D.REQUESTED, D.PURCHASE_REVIEW, D.ADMIN_REVIEW].includes(note.status) && canRecord && actionButton(
+        {(note.status === D.ADMIN_REVIEW
+          ? canApproveAdmin
+          : [D.DRAFT, D.REQUESTED, D.PURCHASE_REVIEW].includes(note.status) && canRecord) && actionButton(
           'Reject Debit Note',
           async () => {
             const reason = window.prompt('Reason for rejecting this Debit Note:');
-            if (!reason) throw new Error('A rejection reason is required.');
-            await rejectDebitNote(note.debitNoteNumber, note.version, reason);
+            if (!reason?.trim()) throw new Error('A rejection reason is required.');
+            await rejectDebitNote(note.debitNoteNumber, note.version, reason.trim());
           },
           `Debit Note ${note.debitNoteNumber} rejected.`,
-          'button-secondary'
+          'button-secondary',
+          '',
+          `Reject Debit Note ${note.debitNoteNumber}?`
         )}
       </div>
 
@@ -814,8 +941,10 @@ const DebitNoteDetail = ({ note, pendingReplacement = 0, onBack, onRefresh, flas
 
 const DebitNotesPage = () => {
   const location = useLocation();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [openNo, setOpenNo] = useState(location.state?.openDebitNote || null);
   const [creatingFor, setCreatingFor] = useState(location.state?.newDebitNoteFor || '');
+  const [preselectedReceiptLine, setPreselectedReceiptLine] = useState(location.state?.newDebitNoteReceiptLine || 0);
   const [message, setMessage] = useState(null);
   const [notes, setNotes] = useState([]);
   const [candidates, setCandidates] = useState([]);
@@ -843,7 +972,7 @@ const DebitNotesPage = () => {
           setDebitNoteAuthorityCache(nextNotes);
           return nextNotes;
         }),
-        getDebitNoteCandidates()
+        hasPermission('debitnote.view') ? getDebitNoteCandidates() : Promise.resolve([])
       ]);
       setNotes(nextNotes);
       setCandidates(nextCandidates);
@@ -860,15 +989,27 @@ const DebitNotesPage = () => {
   }, []);
 
   useEffect(() => {
+    const qcNumber = searchParams.get('qc');
+    if (qcNumber) {
+      setNote(null);
+      setOpenNo(null);
+      setCreatingFor(qcNumber);
+      setPreselectedReceiptLine(Number(searchParams.get('receiptLine')) || 0);
+    }
+  }, [location.search, searchParams]);
+
+  useEffect(() => {
     const state = location.state;
     if (!state) return;
     if (state.newDebitNoteFor) {
       setNote(null);
       setOpenNo(null);
       setCreatingFor(state.newDebitNoteFor);
+      setPreselectedReceiptLine(Number(state.newDebitNoteReceiptLine) || 0);
     } else if (state.openDebitNote) {
       setContext(null);
       setCreatingFor('');
+      setPreselectedReceiptLine(0);
       setOpenNo(state.openDebitNote);
     }
   }, [location.state]);
@@ -904,6 +1045,7 @@ const DebitNotesPage = () => {
       return;
     }
     let cancelled = false;
+    setContext(null);
     setContextLoading(true);
     getDebitNoteContext(creatingFor)
       .then((result) => { if (!cancelled) setContext(result); })
@@ -927,6 +1069,9 @@ const DebitNotesPage = () => {
   };
 
   const filteredCandidates = filterDebitCandidates(candidates, candidateSearch);
+  const candidateRows = filteredCandidates.flatMap((candidate) =>
+    (candidate.lines || []).map((line) => ({ candidate, line }))
+  );
   const filteredNotes = filterMaterialRecords(notes, notesSearch, ['rejectionNumber','debitNoteNumber','poNumber','qcNumber','receiptNumber','vendor','debitNoteDate','status']);
   const canCreate = hasPermission('debitnote.create');
   const isStoreUser = hasPermission('store.module') && !hasPermission('purchase.order');
@@ -991,7 +1136,7 @@ const DebitNotesPage = () => {
           <div className="page-header" style={{ marginBottom: '12px' }}>
             <div>
               <h2 className="page-title" style={{ fontSize: '18px' }}>
-                New Debit Note — Rejection Report {context.rejection.rejectionNumber}
+                    New Debit Note — {context.sourceType === 'qualityCheck' ? 'Quality Check' : 'Rejection Report'} {context.rejection.rejectionNumber}
               </h2>
               <p className="page-description">
                 Rejected {context.totalRejectedQty} · Already claimed {context.totalClaimedQty} · Available{' '}
@@ -999,22 +1144,31 @@ const DebitNotesPage = () => {
               </p>
             </div>
             <div className="header-actions">
-              <button className="button-secondary" onClick={() => setCreatingFor('')}>
+              <button className="button-secondary" onClick={() => {
+                setCreatingFor('');
+                setPreselectedReceiptLine(0);
+                setSearchParams({}, { replace: true });
+              }}>
                 ← Cancel
               </button>
             </div>
           </div>
           <DebitNoteForm
-            key={context.rejection.rejectionNumber}
+            key={`${context.rejection.rejectionNumber}:${preselectedReceiptLine || 'all'}`}
             context={context}
             existing={null}
+            preselectedReceiptLine={preselectedReceiptLine}
             onError={(err) => flash('err', err.message)}
             onDone={async (saved) => {
               if (!saved) {
                 setCreatingFor('');
+                setPreselectedReceiptLine(0);
+                setSearchParams({}, { replace: true });
                 return;
               }
               setCreatingFor('');
+              setPreselectedReceiptLine(0);
+              setSearchParams({}, { replace: true });
               setOpenNo(saved.debitNoteNumber);
               setNote(saved);
               setPendingReplacement(0);
@@ -1027,46 +1181,42 @@ const DebitNotesPage = () => {
 
       {!note && !context && (
         <>
-          {canCreate && candidates.length > 0 && (
+          {candidates.length > 0 && (
             <div className="content-block">
               <div className="block-header">
                 <h3 className="block-title">Rejections Awaiting Debit Note ({candidates.length})</h3>
-                <span className="muted-text">Only rejected material with an unclaimed balance is listed</span>
+                <span className="muted-text">Rejected receipt lines with an unclaimed balance; invoice-pending lines cannot be created yet</span>
               </div>
               <RecordSearchBar value={candidateSearch} onChange={setCandidateSearch} placeholder="Search rejection report, PO, QC, receipt, vendor..." label="Search rejections awaiting debit note" />
-              <div className="history-table-wrapper">
-                <table className="history-table">
+              <div className="history-table-wrapper debit-note-candidates-wrapper">
+                <table className="history-table debit-note-candidates-table">
                   <thead>
                     <tr>
-                      <th>Rejection Report</th>
+                      <th>Source</th>
                       <th>Date</th>
                       <th>PO</th>
                       <th>QC</th>
                       <th>Receipt</th>
                       <th>Vendor</th>
+                      <th>Supplier Invoice</th>
                       <th>Rejected Qty</th>
-                      <th>Claimed</th>
-                      <th>Available</th>
                       <th>Action</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {filteredCandidates.length === 0 && <tr><td colSpan="10" className="no-history-row">No rejections match your search.</td></tr>}
-                    {filteredCandidates.map((c) => (
-                      <tr key={c.rejection.rejectionNumber}>
+                    {candidateRows.length === 0 && <tr><td colSpan="9" className="no-history-row">No rejections match your search.</td></tr>}
+                    {candidateRows.map(({ candidate: c, line }) => (
+                      <tr key={`${c.rejectionNumber}:${line.receiptLineNumber || line.materialCode || line.materialName}`}>
                         <td>
-                          <strong>{c.rejection.rejectionNumber}</strong>
+                          <strong>{c.sourceType === 'qualityCheck' ? 'QC' : 'Rejection'} {c.rejectionNumber}</strong>
                         </td>
-                        <td>{c.rejection.rejectionDate}</td>
-                        <td>{c.rejection.poNumber || '—'}</td>
-                        <td>{c.rejection.qcNumber || '—'}</td>
-                        <td>{c.receipt?.receiptNumber || <span style={{ color: '#b91c1c' }}>Not recorded</span>}</td>
+                        <td>{c.rejectionDate || '—'}</td>
+                        <td>{c.poNumber || '—'}</td>
+                        <td>{c.qcNumber || '—'}</td>
+                        <td>{c.receiptNumber || <span style={{ color: '#b91c1c' }}>Not recorded</span>}</td>
                         <td>{c.vendor || '—'}</td>
-                        <td style={{ color: '#b91c1c', fontWeight: 700 }}>{num(c.totalRejectedQty)}</td>
-                        <td>{num(c.totalDebitedQty)}</td>
-                        <td>
-                          <strong>{num(c.totalRemainingQty)}</strong>
-                        </td>
+                        <td>{c.invoiceNumber || '—'}</td>
+                        <td style={{ color: '#b91c1c', fontWeight: 700 }}>{num(line.rejectedQty)}</td>
                         <td>
                           {c.draftNoteNumbers?.length > 0 && (
                             <button
@@ -1077,9 +1227,20 @@ const DebitNotesPage = () => {
                               Draft {c.draftNoteNumbers.join(', ')}
                             </button>
                           )}
-                          <button className="button-small button-primary" onClick={() => setCreatingFor(c.rejection.rejectionNumber)}>
-                            Create Debit Note
-                          </button>
+                          {canCreate && c.invoiceLinked && line.remainingQty > 0 ? (
+                            <button
+                              className="button-small button-primary"
+                              onClick={() => {
+                                setCreatingFor(c.rejectionNumber);
+                                setPreselectedReceiptLine(Number(line.receiptLineNumber) || 0);
+                              }}
+                            >
+                              Create Debit Note
+                            </button>
+                          ) : line.claimMappingAmbiguous ? <span className="muted-text">Manual claim review</span>
+                            : !c.invoiceLinked ? <span className="muted-text">Pending invoice</span>
+                            : line.remainingQty <= 0 ? <span className="muted-text">Fully claimed</span>
+                              : <span className="muted-text">Permission required</span>}
                         </td>
                       </tr>
                     ))}

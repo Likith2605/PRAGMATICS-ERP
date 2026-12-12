@@ -308,6 +308,51 @@ button {
   min-width: 760px;
 }
 
+.production-job-cards-table {
+  min-width: 1120px;
+  table-layout: fixed;
+}
+
+.history-table.debit-note-candidates-table {
+  min-width: 0;
+  table-layout: fixed;
+}
+
+.history-table.debit-note-candidates-table th,
+.history-table.debit-note-candidates-table td {
+  padding: 10px 8px;
+  overflow-wrap: anywhere;
+}
+
+.history-table.debit-note-candidates-table th:nth-child(1) { width: 17%; }
+.history-table.debit-note-candidates-table th:nth-child(2) { width: 9%; }
+.history-table.debit-note-candidates-table th:nth-child(3) { width: 8%; }
+.history-table.debit-note-candidates-table th:nth-child(4) { width: 9%; }
+.history-table.debit-note-candidates-table th:nth-child(5) { width: 9%; }
+.history-table.debit-note-candidates-table th:nth-child(6) { width: 14%; }
+.history-table.debit-note-candidates-table th:nth-child(7) { width: 12%; }
+.history-table.debit-note-candidates-table th:nth-child(8) { width: 9%; }
+.history-table.debit-note-candidates-table th:nth-child(9) { width: 13%; }
+
+.history-table.debit-note-candidates-table th:last-child,
+.history-table.debit-note-candidates-table td:last-child {
+  min-width: 0;
+  white-space: normal;
+}
+
+.history-table.debit-note-candidates-table td:last-child .button-small {
+  max-width: 100%;
+  height: auto;
+  min-height: 32px;
+  white-space: normal;
+}
+
+@media (max-width: 760px) {
+  .history-table.debit-note-candidates-table {
+    min-width: 760px;
+  }
+}
+
 .quotation-history-table {
   table-layout: fixed;
 }
@@ -792,6 +837,53 @@ button {
 .share-whatsapp .share-icon {
   font-size: 0.88rem;
   margin-top: 6px;
+}
+
+.debit-note-share {
+  position: relative;
+  display: inline-flex;
+}
+
+.debit-note-share-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 20;
+  display: grid;
+  min-width: 170px;
+  gap: 4px;
+  padding: 6px;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  background: #ffffff;
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.14);
+}
+
+.debit-note-share-option {
+  padding: 9px 12px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #111827;
+  text-align: left;
+  cursor: pointer;
+}
+
+.debit-note-share-option:hover,
+.debit-note-share-option:focus-visible {
+  background: #f3f4f6;
+}
+
+.debit-note-share-feedback {
+  margin: 0;
+  padding: 8px;
+  color: #4b5563;
+  font-size: 0.88rem;
+}
+
+.debit-note-share-error {
+  max-width: 260px;
+  color: #991b1b;
 }
 
 .form-error {
@@ -1291,6 +1383,7 @@ button {
 }
 @media (max-width: 560px) {
   .store-item-form-grid { grid-template-columns: 1fr; }
+  .debit-note-share-menu { left: auto; right: 0; }
 }
 .tax-summary-row > div {
   display: flex;
@@ -1412,6 +1505,18 @@ button {
 
 .invoice-document-details {
   break-inside: avoid;
+}
+
+.invoice-print-details {
+  display: none;
+}
+
+.quotation-doc-sheet.invoice-pdf-capture .invoice-screen-details {
+  display: none !important;
+}
+
+.quotation-doc-sheet.invoice-pdf-capture .invoice-print-details {
+  display: block !important;
 }
 
 .invoice-document-details-grid {
@@ -2292,6 +2397,12 @@ button {
 }
 
 @media print {
+  .invoice-screen-details {
+    display: none !important;
+  }
+  .invoice-print-details {
+    display: block !important;
+  }
   body {
     background: #ffffff !important;
   }

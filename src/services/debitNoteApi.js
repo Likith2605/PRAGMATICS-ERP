@@ -26,6 +26,8 @@ export const debitNoteCreateToken = () => {
 };
 
 export const listDebitNotes = async () => (await request('/debit-notes')).records || [];
+export const listDebitNotesAwaitingAdminApproval = async () =>
+  (await request('/debit-notes/admin-approval-pending')).records || [];
 export const getDebitNoteDetail = async (number) => request(`/debit-notes/${encodeURIComponent(number)}`);
 export const getDebitNote = async (number) => (await getDebitNoteDetail(number)).record;
 export const getDebitNoteCandidates = async () => (await request('/debit-notes/candidates')).candidates || [];
@@ -38,8 +40,11 @@ export const updateDebitNote = (number, version, data) =>
   request(`/debit-notes/${encodeURIComponent(number)}`, { method: 'PUT', body: JSON.stringify({ version, data }) });
 export const transitionDebitNote = (number, transition, version) =>
   request(`/debit-notes/${encodeURIComponent(number)}/${transition}`, { method: 'POST', body: JSON.stringify({ version }) });
-export const approveDebitNote = (number, version) =>
-  request(`/debit-notes/${encodeURIComponent(number)}/approve`, { method: 'POST', body: JSON.stringify({ version }) });
+export const approveDebitNote = (number, version, remarks = '') =>
+  request(`/debit-notes/${encodeURIComponent(number)}/approve`, {
+    method: 'POST',
+    body: JSON.stringify({ version, remarks })
+  });
 export const rejectDebitNote = (number, version, reason) =>
   request(`/debit-notes/${encodeURIComponent(number)}/reject`, { method: 'POST', body: JSON.stringify({ version, reason }) });
 export const cancelDebitNote = (number, version, reason = '') =>

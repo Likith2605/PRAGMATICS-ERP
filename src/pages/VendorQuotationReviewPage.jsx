@@ -1,7 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { isAdmin } from '../utils/permissions.js';
-import { getProcurementRecord, getVendorQuotationRevisionHistory } from '../services/procurementIntakeApi.js';
+import {
+  getProcurementRecord,
+  getVendorQuotationRevisionHistory
+} from '../services/procurementIntakeApi.js';
 import { listMasters } from '../services/masterApi.js';
 import { approveVendorQuotation, rejectVendorQuotation } from '../services/vendorQuotationApproval.js';
 import { listProcurementDocuments, openProcurementDocument } from '../services/procurementDocumentApi.js';
@@ -13,6 +16,21 @@ const formatAmount = (value) => `₹ ${Number(value || 0).toLocaleString('en-IN'
   maximumFractionDigits: 2
 })}`;
 const showValue = (value) => value === undefined || value === null || value === '' ? '—' : value;
+const revisionActivityLabel = (event) => {
+  if (event.type === 'REJECTED' && event.revisionNumber === 0) return 'Original quotation rejected';
+  return ({
+    REQUESTED: 'Revision request marked as sent',
+    SUBMITTED: 'Revised quotation recorded',
+    REJECTED: 'Revision rejected',
+    APPROVED: 'Revision approved'
+  })[event.type] || event.type.replaceAll('_', ' ');
+};
+const revisionActivityStatus = (event) => ({
+  REQUESTED: 'Revision Requested',
+  SUBMITTED: 'Pending Admin Approval',
+  REJECTED: 'Rejected',
+  APPROVED: 'Approved'
+})[event.type] || event.type;
 const findEnquiryVendor = (enquiry, quotation) => {
   const expectedId = String(quotation.vendorId || '').trim();
   const expectedName = String(quotation.vendorName || '').trim().toLowerCase();
@@ -268,6 +286,7 @@ const VendorQuotationReviewPage = () => {
                         {revision.events?.filter((event) => ['REJECTED', 'REQUESTED'].includes(event.type)).map((event, index) => (
                           <p key={`${event.type}-${index}`} className={event.type === 'REJECTED' ? 'form-error' : ''}>
                             {event.type === 'REJECTED' ? 'Rejected' : 'Revision requested'} by {event.actorName || event.actorEmail || '—'}
+                            {event.actorDepartment ? ` (${event.actorDepartment})` : ''}
                             {event.reason ? `: ${event.reason}` : ''} · {formatDate(event.at)}
                           </p>
                         ))}
@@ -317,6 +336,27 @@ const VendorQuotationReviewPage = () => {
                   ))}
                 </ul>
               ) : <p>No follow-up enquiries have been created.</p>}
+            </section>
+
+            <section className="content-block" aria-labelledby="vq-review-activity-title">
+              <div className="block-header"><h2 id="vq-review-activity-title">Revision Activity History</h2></div>
+              {revisionHistory.activity?.length ? (
+                <ul>
+                  {revisionHistory.activity.map((event, index) => (
+                    <li key={`${event.type}-${event.revisionNumber}-${event.at}-${index}`}>
+                      {revisionActivityLabel(event)} · {event.revisionNumber === 0 ? 'Original' : `Revision ${String(event.revisionNumber).padStart(2, '0')}`}
+                      {' · Status: '}{revisionActivityStatus(event)}
+                      {' '}· {event.actorName || event.actorEmail || '—'}
+                      {event.actorDepartment ? ` · ${event.actorDepartment}` : ''}
+                      {event.actorRole ? ` (${event.actorRole})` : ''}
+                      {event.at ? ` · ${new Date(event.at).toLocaleString()}` : ''}
+                      {event.rejectionReason ? ` · Rejection reason: ${event.rejectionReason}` : ''}
+                      {event.purchaseRemarks ? ` · Purchase remarks: ${event.purchaseRemarks}` : ''}
+                      {!event.purchaseRemarks && event.reason ? ` · ${event.reason}` : ''}
+                    </li>
+                  ))}
+                </ul>
+              ) : <p>No revision activity has been recorded.</p>}
             </section>
 
             <section className="content-block" aria-labelledby="vq-review-documents-title">

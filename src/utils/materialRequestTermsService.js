@@ -27,6 +27,11 @@ import {
   getMRScopeQtyMaps,
   SOURCE_TYPE
 } from './storeService.js';
+import {
+  calculateMaxMaterialRequestQty,
+  calculateRemainingMaterialQty,
+  getMaterialRequestMapQuantity
+} from './materialRequestQuantity.js';
 
 const norm = (v) => String(v ?? '').trim();
 const num = (v) => Number(v) || 0;
@@ -42,7 +47,8 @@ const normalizeInventoryItem = (item = {}) => ({
   itemCode: norm(item.itemCode || item.item_code || item.payload?.itemCode),
   itemName: norm(item.itemName || item.material_name || item.payload?.itemName),
   unit: norm(item.unit || item.payload?.unit || 'Nos'),
-  currentQty: num(item.currentQty ?? item.current_qty ?? item.payload?.currentQty)
+  currentQty: num(item.currentQty ?? item.current_qty ?? item.payload?.currentQty),
+  reservedQty: Math.max(0, num(item.reservedQty ?? item.reserved_qty ?? item.payload?.reservedQty ?? item.payload?.reserved_qty))
 });
 
 const buildInventoryIndex = (inventory = getInventoryItems()) => {
@@ -105,10 +111,13 @@ export const getTermsRequirementLines = ({
   const rows = [];
 
   requirementsFor(so, jc, sourceData?.requirements).forEach((rec) => {
-    (rec.items || []).forEach((line) => {
+    (rec.items || []).forEach((line, lineIndex) => {
       const inv = matchInventory(idx, { itemCode: line.itemCode, itemName: line.itemName });
+      const lineId = norm(line.lineId || line.line_id) ||
+        `REQ:${norm(rec.requirementNumber)}#${Number(line.lineNumber) || lineIndex + 1}`;
       rows.push({
-        termsRequirementItemId: norm(line.lineId),
+        termsRequirementItemId: lineId,
+        termsRequirementItemIds: lineId ? [lineId] : [],
         itemId: norm(inv?.id || line.itemId),
         materialId: norm(inv?.itemCode || line.itemCode),
         itemCode: norm(inv?.itemCode || line.itemCode),
@@ -136,8 +145,10 @@ export const getTermsRequirementLines = ({
     (soRec?.payload?.items || []).forEach((line, i) => {
       const inv = matchInventory(idx, { itemCode: line.itemCode, itemName: line.itemName });
       if (!inv) return; /* not in the Item Master → cannot be requested (spec §10) */
+      const lineNumber = Number(line.lineNumber) || i + 1;
       rows.push({
-        termsRequirementItemId: `SO:${so}#${i + 1}`,
+        termsRequirementItemId: `SO:${so}#${lineNumber}`,
+        termsRequirementItemIds: [`SO:${so}#${lineNumber}`],
         itemId: norm(inv.id),
         materialId: norm(inv.itemCode),
         itemCode: norm(inv.itemCode),
@@ -163,6 +174,9 @@ export const getTermsRequirementLines = ({
     const found = byKey.get(key);
     if (found) {
       found.termsRequiredQty += r.termsRequiredQty;
+      found.termsRequirementItemIds = [
+        ...new Set([...(found.termsRequirementItemIds || []), ...(r.termsRequirementItemIds || [])])
+      ];
       if (!found.sourceRef.includes(r.sourceRef)) found.sourceRef += `, ${r.sourceRef}`;
       found.inMaster = found.inMaster || r.inMaster;
       return;
@@ -174,9 +188,9 @@ export const getTermsRequirementLines = ({
 
 /**
  * Already-requested / already-issued quantities for the given scope.
- * Scope = the selected Job Card, or any Material Request raised against the
- * same Sales Order (so sibling job cards cannot double-request the same line).
- * Cancelled / Rejected requests are ignored.
+ * Requests for sibling Job Cards count only when they reference the same
+ * stable Terms & Requirement line. Actual issued quantities are never counted
+ * twice as both requested and issued.
  *
  * @returns {{requested: Object.<string, number>, issued: Object.<string, number>}}
  */
@@ -185,14 +199,25 @@ export const getScopeQtyMaps = ({
   jobCardNumber = '',
   excludeMrNumber = '',
   sourceData
-} = {}) =>
-  getMRScopeQtyMaps({
+} = {}) => {
+  const lines = getTermsRequirementLines({
+    salesOrderId: salesOrderRef,
+    jobCardNumber,
+    sourceData
+  });
+  const requirementLineIdsByMaterial = Object.fromEntries(lines.map((line) => [
+    (line.materialId || line.itemCode || line.itemName).toLowerCase(),
+    line.termsRequirementItemIds || (line.termsRequirementItemId ? [line.termsRequirementItemId] : [])
+  ]));
+  return getMRScopeQtyMaps({
     salesOrderRef,
     jobCardNumber,
     excludeMrNumber,
     requests: sourceData?.requests,
-    issues: sourceData?.issues
+    issues: sourceData?.issues,
+    requirementLineIdsByMaterial
   });
+};
 
 /**
  * Terms & Requirement lines + live quantity projection used by the
@@ -222,14 +247,14 @@ export const getMaterialRequestLines = ({
   const invIdx = buildInventoryIndex(sourceData?.inventory);
 
   return lines.map((ln) => {
-    const key = (ln.materialId || ln.itemCode || ln.itemName).toLowerCase();
-    const reqKey = norm(ln.materialId);
-    const req = num(requested[reqKey] || requested[key]);
-    const iss = num(issued[reqKey] || issued[key]);
+    const reqKey = ln.materialId || ln.itemCode || ln.itemName;
+    const req = getMaterialRequestMapQuantity(requested, reqKey);
+    const iss = getMaterialRequestMapQuantity(issued, reqKey);
     const inv = matchInventory(invIdx, { itemCode: ln.itemCode, itemName: ln.itemName });
-    const available = num(inv?.currentQty);
+    const available = Math.max(0, num(inv?.currentQty) - num(inv?.reservedQty));
     const required = num(ln.termsRequiredQty);
-    const balance = Math.max(0, required - req - iss);
+    const balance = calculateRemainingMaterialQty(required, req, iss);
+    const maxRequestQty = calculateMaxMaterialRequestQty(balance, available);
     return {
       ...ln,
       requestedQty: req,
@@ -237,6 +262,7 @@ export const getMaterialRequestLines = ({
       termsRequiredQty: required,
       balanceQty: balance,
       availableQty: available,
+      maxRequestQty,
       shortageQty: Math.max(0, balance - available)
     };
   });

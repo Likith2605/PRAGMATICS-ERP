@@ -5,6 +5,7 @@ import { hasPermissionForRole } from './departmentAccess.js';
 import { safeAuditValues } from './auth.js';
 import { measurePurchaseOrder, reconcilePurchaseOrderProgress } from './purchaseOrderReconciliation.js';
 import { postStockMovement } from './stockLedger.js';
+import { reconcileDebitNoteNotifications } from './debitNoteNotifications.js';
 
 const router = express.Router();
 const bad = (message) => Object.assign(new Error(message), { status: 400 });
@@ -43,6 +44,9 @@ const inspectionSignature = (value) => {
   delete copy.version; delete copy.recordVersion; delete copy.updatedAt;
   return canonical(comparable(copy));
 };
+const firstPresent = (...values) => values.find((value) =>
+  value !== null && value !== undefined && String(value).trim() !== ''
+);
 const addHistory = (record, action, details, req) => ({
   ...record,
   history: [...(record.history || []), { action, details, at: new Date().toISOString(), by: req.user?.name || req.user?.email || 'ERP user' }],
@@ -64,6 +68,51 @@ const persistReceiptItems = async (client, receiptNumber, items) => {
     );
   }
 };
+const receiptViewsWithLines = async (rows) => {
+  if (!rows.length) return [];
+  const receiptNumbers = rows.map((row) => row.receipt_number);
+  const lineResult = await getPool().query(
+    'SELECT receipt_number,line_number,material_code,material_name,unit,ordered_qty,received_qty,accepted_qty,rejected_qty,batch_number,internal_batch_id,lot_number,mfg_date,expiry_date,payload FROM material_receipt_items WHERE receipt_number=ANY($1::text[]) ORDER BY receipt_number,line_number',
+    [receiptNumbers]
+  );
+  const headersByReceipt = new Map(rows.map((row) => [row.receipt_number, row]));
+  const linesByReceipt = new Map();
+  for (const row of lineResult.rows) {
+    const header = headersByReceipt.get(row.receipt_number);
+    const receiptLines = linesByReceipt.get(row.receipt_number) || [];
+    const storedLine = row.payload && typeof row.payload === 'object' ? row.payload : {};
+    receiptLines.push({
+      ...storedLine,
+      receiptNumber: row.receipt_number,
+      poNumber: header?.po_number || storedLine.poNumber || '',
+      receiptLineNumber: Number(row.line_number),
+      materialId: String(firstPresent(
+        storedLine.materialId,
+        storedLine.material_id,
+        storedLine.itemId,
+        row.material_code
+      ) || ''),
+      materialCode: row.material_code || storedLine.materialCode || storedLine.itemCode || '',
+      materialName: row.material_name || storedLine.materialName || storedLine.itemName || '',
+      unit: row.unit || storedLine.unit || 'Nos',
+      orderedQty: Number(row.ordered_qty),
+      receivedQty: Number(row.received_qty),
+      acceptedQty: Number(row.accepted_qty),
+      rejectedQty: Number(row.rejected_qty),
+      batchNumber: row.batch_number || storedLine.batchNumber || '',
+      internalBatchId: row.internal_batch_id || storedLine.internalBatchId || '',
+      lotNumber: String(firstPresent(row.lot_number, storedLine.lotNumber, storedLine.lot_number, storedLine.lotNo) || ''),
+      mfgDate: row.mfg_date || storedLine.mfgDate || '',
+      expiryDate: row.expiry_date || storedLine.expiryDate || ''
+    });
+    linesByReceipt.set(row.receipt_number, receiptLines);
+  }
+  return rows.map((row) => {
+    const record = view(row);
+    const storedLines = linesByReceipt.get(row.receipt_number);
+    return storedLines?.length ? { ...record, items: storedLines } : record;
+  });
+};
 const inspectionView = (row) => ({ ...row.payload, version: Number(row.version), recordVersion: Number(row.version), postedToInventory: Boolean(row.posted_at), postedAt: row.posted_at?.toISOString?.() || row.payload.postedAt || '', postedBy: row.posted_by || row.payload.postedBy || '', inventoryPostedQty: Number(row.posted_qty || 0) });
 const inspectionAudit = (client, req, qc, receipt, action, before, after, reason = '') => client.query(
   `INSERT INTO material_receipt_inspection_audit(qc_number,receipt_number,actor_id,actor_email,actor_role,action,reason,before_values,after_values)
@@ -71,16 +120,29 @@ const inspectionAudit = (client, req, qc, receipt, action, before, after, reason
   [qc, receipt, req.user?.id || null, req.user?.email || '', req.user?.role || req.user?.roleKey || '', action, reason,
     before == null ? null : JSON.stringify(safeAuditValues(before)), after == null ? null : JSON.stringify(safeAuditValues(after))]
 );
-/**
- * Linked Quality Checks and Rejection Reports are authoritative per-record rows
- * in module_records. Browser snapshots are not consulted for live validation.
+/** Resolve a linked record by its authoritative business field, then fall back
+ * to legacy rows whose record_id is the same value. Browser snapshots are never
+ * consulted for live validation.
  */
-const readLinkedRecord = async (client, key, idField, id, column = 'record_id') => {
+const readLinkedRecord = async (client, key, idField, id) => {
   const authoritative = await client.query(
-    `SELECT record_id,data,version FROM module_records WHERE storage_key=$1 AND ${column}=$2 FOR UPDATE`, [key, id]
+    'SELECT record_id,data,version FROM module_records WHERE storage_key=$1 AND data->>$2=$3 FOR UPDATE',
+    [key, idField, id]
   );
-  if (!authoritative.rowCount) return null;
-  const row = authoritative.rows[0];
+  if (authoritative.rowCount > 1) throw conflict(`${key} business identifier ${id} is not unique in PostgreSQL.`);
+  if (authoritative.rowCount) {
+    const row = authoritative.rows[0];
+    return { recordId: row.record_id, data: row.data, version: Number(row.version) };
+  }
+  const legacy = await client.query(
+    'SELECT record_id,data,version FROM module_records WHERE storage_key=$1 AND record_id=$2 FOR UPDATE',
+    [key, id]
+  );
+  if (!legacy.rowCount) return null;
+  const row = legacy.rows[0];
+  if (row.data?.[idField] && String(row.data[idField]) !== String(id)) {
+    throw conflict(`${key} record ${id} does not match its ${idField} in PostgreSQL.`);
+  }
   return { recordId: row.record_id, data: row.data, version: Number(row.version) };
 };
 const writeLinkedRecord = async (client, req, key, recordId, version, before, after) => {
@@ -105,12 +167,202 @@ const auditLinkedRecord = (client, req, key, recordId, receipt, action, before, 
 const applyReplacementReceipt = async (client, req, record, previousItems = [], action = 'Replacement receipt received in Store') => {
   if (!record?.isReplacement || !record.rejectionNumber) return;
   const linked = await readLinkedRecord(client, 'rejectionReports', 'rejectionNumber', record.rejectionNumber);
-  if (!linked || String(linked.data?.poNumber) !== String(record.poNumber)) throw conflict(`Replacement receipt no longer matches PostgreSQL Rejection Report ${record.rejectionNumber}.`);
+  if (!linked) {
+    const qcNumber = ref(record.replacementForQc || record.originalQcNumber);
+    const sourceReceiptNumber = ref(record.replacementForReceiptNumber || record.originalReceiptNumber);
+    const qcResult = await client.query(
+      `SELECT inspection.receipt_number,inspection.status,inspection.payload,receipt.po_number
+         FROM material_receipt_inspections inspection
+         JOIN material_receipts receipt ON receipt.receipt_number=inspection.receipt_number
+        WHERE inspection.qc_number=$1 AND receipt.deleted_at IS NULL
+        FOR UPDATE OF inspection,receipt`,
+      [qcNumber]
+    );
+    const qc = qcResult.rows[0];
+    const expectedRejectionNumber = ref(
+      qc?.payload?.rejectionNumber || qc?.payload?.rejectionReportNumber
+    ) || (qcNumber ? `RRN-${qcNumber}` : '');
+    if (
+      !qc ||
+      !qcNumber ||
+      expectedRejectionNumber !== String(record.rejectionNumber) ||
+      String(qc.po_number) !== String(record.poNumber) ||
+      String(qc.receipt_number) !== sourceReceiptNumber ||
+      !['Approved', 'Partially Approved', 'Rejected'].includes(String(qc.status))
+    ) throw conflict(`Replacement receipt no longer matches PostgreSQL Rejection Report ${record.rejectionNumber}.`);
+
+    const sourceLinesResult = await client.query(
+      `SELECT qc_line.line_number AS qc_line_number,qc_line.receipt_line_number,
+              qc_line.material_code,qc_line.material_name,qc_line.unit,qc_line.rejected_qty,
+              qc_line.payload AS qc_line_payload,receipt_line.payload AS receipt_line_payload,
+              receipt_line.batch_number,receipt_line.lot_number
+         FROM material_receipt_inspection_items qc_line
+         JOIN material_receipt_items receipt_line
+           ON receipt_line.receipt_number=$2 AND receipt_line.line_number=qc_line.receipt_line_number
+        WHERE qc_line.qc_number=$1 AND qc_line.rejected_qty>0
+        ORDER BY qc_line.line_number
+        FOR UPDATE OF qc_line,receipt_line`,
+      [qcNumber, sourceReceiptNumber]
+    );
+    if (!sourceLinesResult.rowCount) throw conflict(`Quality Check ${qcNumber} has no rejected receipt lines for replacement.`);
+
+    const replacementRows = await client.query(
+      `SELECT receipt.receipt_number,receipt_line.line_number,receipt_line.received_qty,
+              receipt_line.payload AS line_payload,inspection.status AS qc_status,
+              replacement_qc.accepted_qty,replacement_qc.rejected_qty
+         FROM material_receipts receipt
+         JOIN material_receipt_items receipt_line ON receipt_line.receipt_number=receipt.receipt_number
+         LEFT JOIN material_receipt_inspections inspection ON inspection.receipt_number=receipt.receipt_number
+         LEFT JOIN material_receipt_inspection_items replacement_qc
+           ON replacement_qc.qc_number=inspection.qc_number
+          AND replacement_qc.receipt_line_number=receipt_line.line_number
+        WHERE receipt.po_number=$1 AND receipt.deleted_at IS NULL
+          AND (receipt.payload->>'replacementForQc'=$2 OR receipt.payload->>'originalQcNumber'=$2)
+        ORDER BY receipt.receipt_number,receipt_line.line_number
+        FOR UPDATE OF receipt,receipt_line`,
+      [record.poNumber, qcNumber]
+    );
+    const totalsBySourceLine = new Map();
+    for (const row of replacementRows.rows) {
+      const sourceLineNumber = Number(
+        row.line_payload?.replacementForReceiptLineNumber ||
+        row.line_payload?.sourceReceiptLineNumber
+      ) || 0;
+      if (!sourceLineNumber) continue;
+      const totals = totalsBySourceLine.get(sourceLineNumber) || {
+        received: 0,
+        accepted: 0,
+        rejected: 0,
+        awaitingQC: 0
+      };
+      const received = Number(row.received_qty) || 0;
+      totals.received += received;
+      if (!['Approved', 'Partially Approved', 'Rejected'].includes(String(row.qc_status || ''))) {
+        totals.awaitingQC += received;
+      } else {
+        const accepted = Number(row.accepted_qty) || 0;
+        const rejected = Number(row.rejected_qty) || 0;
+        totals.accepted += accepted;
+        totals.rejected += rejected;
+        totals.awaitingQC += Math.max(0, received - accepted - rejected);
+      }
+      totalsBySourceLine.set(sourceLineNumber, totals);
+    }
+
+    const items = sourceLinesResult.rows.map((line) => {
+      const totals = totalsBySourceLine.get(Number(line.receipt_line_number)) || {
+        received: 0,
+        accepted: 0,
+        rejected: 0,
+        awaitingQC: 0
+      };
+      const rejectedQty = Number(line.rejected_qty) || 0;
+      const totalRejectedQty = rejectedQty + totals.rejected;
+      const sourcePayload = line.receipt_line_payload || {};
+      const qcPayload = line.qc_line_payload || {};
+      return {
+        ...sourcePayload,
+        ...qcPayload,
+        receiptLineNumber: Number(line.receipt_line_number),
+        qcLineNumber: Number(line.qc_line_number),
+        materialCode: line.material_code || sourcePayload.materialCode || '',
+        materialName: line.material_name || sourcePayload.materialName || '',
+        unit: line.unit || sourcePayload.unit || 'Nos',
+        batchNumber: line.batch_number || sourcePayload.batchNumber || '',
+        lotNumber: line.lot_number || sourcePayload.lotNumber || '',
+        rejectedQty,
+        totalRejectedQty,
+        replacementQty: totals.received,
+        replacementReceivedQty: totals.received,
+        replacementAcceptedQty: totals.accepted,
+        replacementAwaitingQCQty: totals.awaitingQC,
+        pendingReplacementQty: Math.max(0, totalRejectedQty - totals.accepted - totals.awaitingQC),
+        qualityCheckLineId: `${qcNumber}:${Number(line.qc_line_number)}`
+      };
+    });
+    const rejectionReport = {
+      id: null,
+      rejectionNumber: expectedRejectionNumber,
+      qcNumber,
+      receiptNumber: sourceReceiptNumber,
+      poNumber: String(qc.po_number),
+      status: 'Raised',
+      readOnlyProjection: true,
+      items,
+      rejectedTotal: items.reduce((sum, line) => sum + Number(line.totalRejectedQty || 0), 0),
+      replacementQty: items.reduce((sum, line) => sum + Number(line.replacementReceivedQty || 0), 0),
+      replacementAcceptedQty: items.reduce((sum, line) => sum + Number(line.replacementAcceptedQty || 0), 0),
+      replacementAwaitingQCQty: items.reduce((sum, line) => sum + Number(line.replacementAwaitingQCQty || 0), 0),
+      pendingReplacementQty: items.reduce((sum, line) => sum + Number(line.pendingReplacementQty || 0), 0)
+    };
+    return {
+      rejectionReport,
+      qualityCheck: {
+        ...(qc.payload || {}),
+        qcNumber,
+        receiptNumber: sourceReceiptNumber,
+        poNumber: String(qc.po_number),
+        status: qc.status
+      },
+      replacementLink: {
+        rejectionNumber: expectedRejectionNumber,
+        rejectionReportId: null,
+        replacementReceiptNumber: record.receiptNumber,
+        qcNumber,
+        originalReceiptNumber: sourceReceiptNumber
+      }
+    };
+  }
+  if (String(linked.data?.poNumber) !== String(record.poNumber)) throw conflict(`Replacement receipt no longer matches PostgreSQL Rejection Report ${record.rejectionNumber}.`);
   const before = linked.data;
+  const qcNumber = ref(record.replacementForQc || record.originalQcNumber);
+  const sourceReceiptNumber = ref(record.replacementForReceiptNumber || record.originalReceiptNumber);
+  if (
+    (linked.data?.rejectionNumber && String(linked.data.rejectionNumber) !== String(record.rejectionNumber)) ||
+    (linked.data?.qcNumber && String(linked.data.qcNumber) !== qcNumber) ||
+    (linked.data?.receiptNumber && String(linked.data.receiptNumber) !== sourceReceiptNumber)
+  ) throw conflict(`Replacement receipt no longer matches PostgreSQL Rejection Report ${record.rejectionNumber}.`);
+  const relationalReportResult = await client.query(
+    `SELECT module_record_id,qc_number,receipt_number,po_number
+       FROM incoming_rejection_reports
+      WHERE rejection_number=$1
+      FOR UPDATE`,
+    [record.rejectionNumber]
+  );
+  const relationalReport = relationalReportResult.rows[0];
+  if (
+    relationalReport &&
+    (String(relationalReport.module_record_id) !== String(linked.recordId) ||
+      (relationalReport.qc_number && String(relationalReport.qc_number) !== qcNumber) ||
+      (relationalReport.receipt_number && String(relationalReport.receipt_number) !== sourceReceiptNumber) ||
+      (relationalReport.po_number && String(relationalReport.po_number) !== String(record.poNumber)))
+  ) throw conflict(`Replacement receipt no longer matches PostgreSQL Rejection Report ${record.rejectionNumber}.`);
   const report = { ...before };
-  const key = (line) => lineKey(line);
-  const oldByKey = new Map((previousItems || []).map((line) => [key(line), Number(line.receivedQty || 0)]));
-  const newByKey = new Map((record.items || []).map((line) => [key(line), Number(line.receivedQty || 0)]));
+  for (const line of record.items || []) {
+    const sourceLineNumber = Number(
+      line.replacementForReceiptLineNumber || line.sourceReceiptLineNumber
+    ) || 0;
+    const exactMatches = (report.items || []).filter((reportLine) =>
+      Number(reportLine.receiptLineNumber || reportLine.sourceReceiptLineNumber) === sourceLineNumber
+    );
+    const materialMatches = (report.items || []).filter((reportLine) =>
+      lineKey(reportLine) === lineKey(line)
+    );
+    const reportLineMatches = sourceLineNumber && exactMatches.length
+      ? exactMatches.some((reportLine) => lineKey(reportLine) === lineKey(line))
+      : materialMatches.length === 1;
+    if (!reportLineMatches) throw conflict(`Replacement line does not match a unique material line on Rejection Report ${record.rejectionNumber}.`);
+  }
+  const key = (line, isSourceLine = false) => {
+    const receiptLineNumber = Number(
+      isSourceLine
+        ? line?.replacementForReceiptLineNumber || line?.sourceReceiptLineNumber
+        : line?.receiptLineNumber
+    ) || 0;
+    return receiptLineNumber ? `receipt-line:${receiptLineNumber}` : `material:${lineKey(line)}`;
+  };
+  const oldByKey = new Map((previousItems || []).map((line) => [key(line, true), Number(line.receivedQty || 0)]));
+  const newByKey = new Map((record.items || []).map((line) => [key(line, true), Number(line.receivedQty || 0)]));
   report.items = (report.items || []).map((line) => {
     const delta = (newByKey.get(key(line)) || 0) - (oldByKey.get(key(line)) || 0);
     if (!delta) return line;
@@ -122,8 +374,96 @@ const applyReplacementReceipt = async (client, req, record, previousItems = [], 
   report.replacementReceiptNumber = record.receiptNumber;
   report.replacementArrivedAt = new Date().toISOString();
   report.history = [...(report.history || []), { action, details: `${record.receiptNumber} | ${record.items?.length || 0} line(s)`, at: new Date().toISOString(), by: req.user?.name || req.user?.email || 'ERP user' }];
-  await writeLinkedRecord(client, req, 'rejectionReports', linked.recordId, linked.version, before, report);
+  const reportVersion = await writeLinkedRecord(client, req, 'rejectionReports', linked.recordId, linked.version, before, report);
   await auditLinkedRecord(client, req, 'rejectionReports', linked.recordId, record.receiptNumber, 'REPLACEMENT_RECEIPT', before, report);
+  const relationalLink = await client.query(
+    `SELECT report.rejection_number,report.replacement_receipt_number,report.qc_number,
+            qc.receipt_number AS qc_receipt_number,qc.status AS qc_status,qc.payload AS qc_payload
+       FROM incoming_rejection_reports report
+       LEFT JOIN incoming_quality_checks qc ON qc.qc_number=report.qc_number
+      WHERE report.rejection_number=$1`,
+    [record.rejectionNumber]
+  );
+  const linkedRows = relationalLink.rows[0];
+  return {
+    rejectionReport: {
+      ...report,
+      id: linked.recordId,
+      recordVersion: reportVersion
+    },
+    qualityCheck: linkedRows?.qc_number
+      ? {
+        ...(linkedRows.qc_payload || {}),
+        qcNumber: linkedRows.qc_number,
+        receiptNumber: linkedRows.qc_receipt_number || '',
+        status: linkedRows.qc_status || ''
+      }
+      : null,
+    replacementLink: linkedRows
+      ? {
+        rejectionNumber: linkedRows.rejection_number,
+        replacementReceiptNumber: linkedRows.replacement_receipt_number,
+        rejectionReportId: linked.recordId,
+        qcNumber: linkedRows.qc_number
+      }
+      : {
+        rejectionNumber: record.rejectionNumber,
+        replacementReceiptNumber: record.receiptNumber,
+        rejectionReportId: linked.recordId,
+        qcNumber: qcNumber || linked.data?.qcNumber || '',
+        originalReceiptNumber: sourceReceiptNumber || linked.data?.receiptNumber || ''
+      }
+  };
+};
+const persistReplacementRelationships = async (client, receiptNumber, record, replacementUpdates) => {
+  const report = replacementUpdates?.rejectionReport;
+  const reportId = replacementUpdates?.replacementLink?.rejectionReportId || report?.id;
+  if (!reportId || !report || report.id === null) {
+    const hasUntrustedReportIds = Object.prototype.hasOwnProperty.call(record, 'rejectionReportId') ||
+      (record.items || []).some((line) => Object.prototype.hasOwnProperty.call(line, 'rejectionReportLineId'));
+    if (!hasUntrustedReportIds) return { record };
+    const items = (record.items || []).map((line) => {
+      const cleanLine = { ...line };
+      delete cleanLine.rejectionReportLineId;
+      return cleanLine;
+    });
+    const cleanRecord = { ...record };
+    delete cleanRecord.rejectionReportId;
+    const sanitizedRecord = { ...cleanRecord, items };
+    const saved = await client.query(
+      'UPDATE material_receipts SET payload=$2::jsonb,updated_at=now() WHERE receipt_number=$1 RETURNING *',
+      [receiptNumber, JSON.stringify(sanitizedRecord)]
+    );
+    if (!saved.rowCount) throw conflict(`Replacement receipt ${receiptNumber} could not be saved with its PostgreSQL source links.`);
+    await persistReceiptItems(client, receiptNumber, items);
+    return { record: view(saved.rows[0]), payload: sanitizedRecord };
+  }
+  const items = (record.items || []).map((line) => {
+    const sourceLineNumber = Number(
+      line.replacementForReceiptLineNumber || line.sourceReceiptLineNumber
+    ) || 0;
+    const reportLineIndex = (report.items || []).findIndex((reportLine) =>
+      Number(reportLine.receiptLineNumber || reportLine.sourceReceiptLineNumber) === sourceLineNumber
+    );
+    return {
+      ...line,
+      rejectionReportLineId: reportLineIndex >= 0
+        ? `${report.rejectionNumber}:${reportLineIndex + 1}`
+        : ''
+    };
+  });
+  const linkedRecord = {
+    ...record,
+    rejectionReportId: String(reportId),
+    items
+  };
+  const saved = await client.query(
+    'UPDATE material_receipts SET payload=$2::jsonb,updated_at=now() WHERE receipt_number=$1 RETURNING *',
+    [receiptNumber, JSON.stringify(linkedRecord)]
+  );
+  if (!saved.rowCount) throw conflict(`Replacement receipt ${receiptNumber} could not be linked to its PostgreSQL Rejection Report.`);
+  await persistReceiptItems(client, receiptNumber, items);
+  return { record: view(saved.rows[0]), payload: linkedRecord };
 };
 const ref = (value) => { const s = String(value || '').trim(); return ['', '-', '—'].includes(s) ? '' : s; };
 const vendorDeliverySignature = (record) => canonical({
@@ -168,27 +508,263 @@ const receiptRows = async (client, poNumber, excludeId = '') => {
   );
   return db.rows.map((row) => row.payload);
 };
+const validateQCReplacement = async (client, poNumber, record, previous, poItems, excludeId) => {
+  const qcNumber = ref(record.replacementForQc || record.originalQcNumber);
+  if (!qcNumber) throw conflict('Replacement receipt must identify its source Quality Check.');
+  const inspectionResult = await client.query(
+    'SELECT receipt_number,status,payload FROM material_receipt_inspections WHERE qc_number=$1 FOR UPDATE',
+    [qcNumber]
+  );
+  const inspection = inspectionResult.rows[0];
+  const sourceReceiptNumber = ref(record.replacementForReceiptNumber || inspection?.receipt_number);
+  if (!inspection || !sourceReceiptNumber) throw conflict(`Quality Check ${qcNumber} is not available as a replacement source.`);
+  const sourceReceiptResult = await client.query(
+    'SELECT po_number,payload FROM material_receipts WHERE receipt_number=$1 AND deleted_at IS NULL FOR UPDATE',
+    [sourceReceiptNumber]
+  );
+  const sourceReceipt = sourceReceiptResult.rows[0];
+  if (
+    !sourceReceipt ||
+    sourceReceipt.po_number !== poNumber ||
+    /cancel|void|deleted/i.test(String(sourceReceipt.payload?.status || '')) ||
+    inspection.receipt_number !== sourceReceiptNumber ||
+    !['Approved', 'Partially Approved', 'Rejected'].includes(inspection.status)
+  ) throw conflict(`Quality Check ${qcNumber} is not a completed inspection on a valid receipt for PO ${poNumber}.`);
+  const sourceLinesResult = await client.query(
+    `SELECT qi.line_number,qi.receipt_line_number,qi.material_code,qi.material_name,qi.rejected_qty,
+            qi.payload,ri.payload AS source_line_payload,ri.material_code AS source_material_code
+     FROM material_receipt_inspection_items qi
+     JOIN material_receipt_items ri
+       ON ri.receipt_number=qi.receipt_number AND ri.line_number=qi.receipt_line_number
+     WHERE qi.qc_number=$1 ORDER BY qi.line_number FOR UPDATE OF qi,ri`,
+    [qcNumber]
+  );
+  const sourceLines = new Map(
+    sourceLinesResult.rows.map((line) => [Number(line.receipt_line_number), line])
+  );
+
+  if (sourceReceipt.payload?.isReplacement || sourceReceipt.payload?.receiptType === 'Replacement Receipt') {
+    throw conflict(`Use the original Purchase Order Quality Check when creating a replacement for ${qcNumber}.`);
+  }
+  const allReceiptRows = await client.query(
+    'SELECT receipt_number,payload FROM material_receipts WHERE po_number=$1 AND deleted_at IS NULL ORDER BY receipt_number FOR UPDATE',
+    [poNumber]
+  );
+  const receiptsByNumber = new Map(
+    allReceiptRows.rows.map((row) => [row.receipt_number, row.payload || {}])
+  );
+  const allReceiptNumbers = [...receiptsByNumber.keys()];
+  const allInspectionRows = allReceiptNumbers.length
+    ? await client.query(
+      'SELECT qc_number,receipt_number,status FROM material_receipt_inspections WHERE receipt_number=ANY($1::text[]) ORDER BY qc_number FOR UPDATE',
+      [allReceiptNumbers]
+    )
+    : { rows: [] };
+  const inspectionByNumber = new Map(allInspectionRows.rows.map((row) => [row.qc_number, row]));
+  const inspectionByReceipt = new Map(allInspectionRows.rows.map((row) => [row.receipt_number, row]));
+  const allQcNumbers = allInspectionRows.rows.map((row) => row.qc_number);
+  const allInspectionLines = allQcNumbers.length
+    ? await client.query(
+      'SELECT qc_number,receipt_line_number,accepted_qty,rejected_qty FROM material_receipt_inspection_items WHERE qc_number=ANY($1::text[]) ORDER BY qc_number,line_number FOR UPDATE',
+      [allQcNumbers]
+    )
+    : { rows: [] };
+  const qcLinesByNumber = new Map();
+  for (const line of allInspectionLines.rows) {
+    const lines = qcLinesByNumber.get(line.qc_number) || [];
+    lines.push(line);
+    qcLinesByNumber.set(line.qc_number, lines);
+  }
+  const isReplacement = (payload) =>
+    Boolean(payload?.isReplacement) || payload?.receiptType === 'Replacement Receipt';
+  const rootSource = (receiptNumber, lineNumber, seen = new Set()) => {
+    const key = `${receiptNumber}:${lineNumber}`;
+    if (seen.has(key)) return null;
+    seen.add(key);
+    const payload = receiptsByNumber.get(receiptNumber);
+    if (!payload) return null;
+    if (!isReplacement(payload)) {
+      const rootInspection = inspectionByReceipt.get(receiptNumber);
+      return rootInspection ? { qcNumber: rootInspection.qc_number, receiptLineNumber: lineNumber } : null;
+    }
+    const receiptLine = (payload.items || []).find(
+      (line, index) => (Number(line.receiptLineNumber) || index + 1) === Number(lineNumber)
+    );
+    if (!receiptLine) return null;
+    const parentQcNumber = ref(payload.replacementForQc || payload.originalQcNumber);
+    const parentQc = inspectionByNumber.get(parentQcNumber);
+    const parentReceiptNumber = ref(payload.replacementForReceiptNumber || parentQc?.receipt_number);
+    const parentLineNumber = Number(receiptLine.replacementForReceiptLineNumber || receiptLine.sourceReceiptLineNumber) || 0;
+    if (!parentQc || parentQc.receipt_number !== parentReceiptNumber || !parentLineNumber) return null;
+    return rootSource(parentReceiptNumber, parentLineNumber, seen);
+  };
+  const acceptedBySourceLine = new Map();
+  const rejectedBySourceLine = new Map();
+  const awaitingBySourceLine = new Map();
+  for (const [receiptNumber, payload] of receiptsByNumber) {
+    if (
+      receiptNumber === excludeId ||
+      !isReplacement(payload) ||
+      /cancel|void|deleted/i.test(String(payload.status || ''))
+    ) continue;
+    const qc = inspectionByReceipt.get(receiptNumber);
+    const completed = ['Approved', 'Partially Approved', 'Rejected'].includes(String(qc?.status || ''));
+    for (const [index, line] of (payload.items || []).entries()) {
+      const ownLineNumber = Number(line.receiptLineNumber) || index + 1;
+      const root = rootSource(receiptNumber, ownLineNumber);
+      if (!root || root.qcNumber !== qcNumber) continue;
+      const sourceLineNumber = root.receiptLineNumber;
+      if (!sourceLines.has(sourceLineNumber)) continue;
+      const received = Number(line.receivedQty || 0);
+      if (!completed) {
+        awaitingBySourceLine.set(sourceLineNumber, (awaitingBySourceLine.get(sourceLineNumber) || 0) + received);
+        continue;
+      }
+      const qcLine = (qcLinesByNumber.get(qc.qc_number) || []).find(
+        (item) => Number(item.receipt_line_number) === ownLineNumber
+      );
+      if (!qcLine) throw conflict(`Quality Check for replacement receipt ${receiptNumber} is missing line ${ownLineNumber}.`);
+      acceptedBySourceLine.set(sourceLineNumber, (acceptedBySourceLine.get(sourceLineNumber) || 0) + Number(qcLine.accepted_qty || 0));
+      rejectedBySourceLine.set(sourceLineNumber, (rejectedBySourceLine.get(sourceLineNumber) || 0) + Number(qcLine.rejected_qty || 0));
+      awaitingBySourceLine.set(
+        sourceLineNumber,
+        (awaitingBySourceLine.get(sourceLineNumber) || 0) +
+          Math.max(0, received - Number(qcLine.accepted_qty || 0) - Number(qcLine.rejected_qty || 0))
+      );
+    }
+  }
+
+  const submittedByLine = new Map();
+  for (const line of record.items || []) {
+    const sourceLineNumber = Number(line.replacementForReceiptLineNumber) || 0;
+    const sourceLine = sourceLines.get(sourceLineNumber);
+    if (!sourceLine || !(Number(sourceLine.rejected_qty) > 0)) {
+      throw conflict(`Replacement line ${line.materialName || line.materialCode || ''} is not linked to rejected material on Quality Check ${qcNumber}.`);
+    }
+    if (!poItems.some((item) => lineKey(item) === lineKey(line))) {
+      throw conflict(`Material '${line.materialName || line.materialCode}' is not on PO ${poNumber}.`);
+    }
+    const sourceCode = String(sourceLine.material_code || sourceLine.source_material_code || '').trim().toLowerCase();
+    const submittedCode = String(line.materialCode || line.itemCode || '').trim().toLowerCase();
+    if (sourceCode && submittedCode && sourceCode !== submittedCode) {
+      throw conflict(`Replacement material does not match receipt line ${sourceLineNumber} on Quality Check ${qcNumber}.`);
+    }
+    const qcLineNumber = Number(line.replacementForQcLineNumber) || 0;
+    if (qcLineNumber && qcLineNumber !== Number(sourceLine.line_number)) {
+      throw conflict(`Replacement line does not match Quality Check line ${sourceLine.line_number} on ${qcNumber}.`);
+    }
+    if (line.qualityCheckLineId && String(line.qualityCheckLineId) !== `${qcNumber}:${Number(sourceLine.line_number)}`) {
+      throw conflict(`Replacement line does not match the stable Quality Check line ID on ${qcNumber}.`);
+    }
+    if (line.originalReceiptNumber && String(line.originalReceiptNumber) !== sourceReceiptNumber) {
+      throw conflict(`Replacement line does not match original Material Receipt ${sourceReceiptNumber}.`);
+    }
+    if (
+      line.originalReceiptLineId &&
+      String(line.originalReceiptLineId) !== `${sourceReceiptNumber}:${sourceLineNumber}`
+    ) {
+      throw conflict(`Replacement line does not match original receipt line ${sourceLineNumber} on ${sourceReceiptNumber}.`);
+    }
+    const sourceReceiptPayload = sourceLine.source_line_payload || {};
+    const sourceMaterialId = String(
+      firstPresent(sourceReceiptPayload.materialId, sourceReceiptPayload.material_id,
+        sourceReceiptPayload.itemId, sourceLine.source_material_code) || ''
+    );
+    const submittedMaterialId = String(line.materialId || '');
+    if (sourceMaterialId && submittedMaterialId && sourceMaterialId !== submittedMaterialId) {
+      throw conflict(`Replacement material ID does not match receipt line ${sourceLineNumber} on Quality Check ${qcNumber}.`);
+    }
+    const sourcePoLineCandidates = poItems
+      .map((item, index) => ({ item, poLineNumber: index + 1 }))
+      .filter(({ item }) => lineKey(item) === lineKey({
+        materialCode: sourceLine.source_material_code || sourceLine.material_code,
+        materialName: sourceLine.material_name
+      }));
+    const sourcePoLineNumber = Number(
+      sourceReceiptPayload.poLineNumber ||
+      sourceReceiptPayload.purchaseOrderLineNumber ||
+      (sourcePoLineCandidates.length === 1 ? sourcePoLineCandidates[0].poLineNumber : 0)
+    ) || 0;
+    const sourcePoItem = sourcePoLineCandidates.find(
+      ({ poLineNumber }) => poLineNumber === sourcePoLineNumber
+    )?.item;
+    const submittedPoLineNumber = Number(line.poLineNumber || line.purchaseOrderLineId) || 0;
+    if (sourcePoLineNumber && submittedPoLineNumber !== sourcePoLineNumber) {
+      throw conflict(`Replacement line does not match PO line ${sourcePoLineNumber} for Quality Check ${qcNumber}.`);
+    }
+    const sourcePoLineId = String(
+      sourceReceiptPayload.purchaseOrderLineId ||
+      sourceReceiptPayload.poLineId ||
+      (sourcePoLineNumber > 0
+        ? sourcePoItem?.purchaseOrderLineId ||
+          sourcePoItem?.poLineId ||
+          sourcePoItem?.lineId ||
+          `${poNumber}:${sourcePoLineNumber}`
+        : '')
+    );
+    const submittedPoLineId = String(line.purchaseOrderLineId || '');
+    if (sourcePoLineId && submittedPoLineId && sourcePoLineId !== submittedPoLineId) {
+      throw conflict(`Replacement line does not match the stable Purchase Order line ID on ${poNumber}.`);
+    }
+    submittedByLine.set(sourceLineNumber, (submittedByLine.get(sourceLineNumber) || 0) + Number(line.receivedQty || 0));
+  }
+  for (const [sourceLineNumber, received] of submittedByLine) {
+    const rejected = (Number(sourceLines.get(sourceLineNumber).rejected_qty) || 0) +
+      (rejectedBySourceLine.get(sourceLineNumber) || 0);
+    const accepted = acceptedBySourceLine.get(sourceLineNumber) || 0;
+    const awaitingQC = awaitingBySourceLine.get(sourceLineNumber) || 0;
+    const pending = Math.max(0, rejected - accepted - awaitingQC);
+    if (received > pending + 1e-9) {
+      throw conflict(`Replacement quantity ${received} exceeds the outstanding replacement quantity ${pending} on receipt line ${sourceLineNumber} for Quality Check ${qcNumber} (rejected ${rejected}, accepted replacement ${accepted}, awaiting QC ${awaitingQC}).`);
+    }
+  }
+};
 const validateQuantities = async (client, poNumber, record, excludeId = '') => {
   const po = await getPurchaseOrder(client, poNumber);
   if (!po) throw conflict(`Purchase Order ${poNumber} is not present in PostgreSQL.`);
   if (String(po.status || '').toLowerCase() === 'cancelled') throw conflict(`Purchase Order ${poNumber} is cancelled.`);
   const poItems = po.record?.payload?.items || po.record?.items || [];
   if (!Array.isArray(poItems) || !poItems.length) throw conflict(`Purchase Order ${poNumber} has no readable material lines.`);
-  const previous = await receiptRows(client, poNumber, excludeId);
+  const previous = (await receiptRows(client, poNumber, excludeId))
+    .filter((receipt) => !/cancel|void|deleted/i.test(String(receipt?.status || '')));
+  if (record.isReplacement && (record.replacementForQc || record.originalQcNumber)) {
+    await validateQCReplacement(client, poNumber, record, previous, poItems, excludeId);
+    return;
+  }
+  const poLineNumberFor = (line) => {
+    const explicit = Number(line?.poLineNumber || line?.purchaseOrderLineNumber) || 0;
+    if (explicit > 0) return explicit;
+    const matches = poItems
+      .map((item, index) => ({ item, poLineNumber: index + 1 }))
+      .filter(({ item }) => lineKey(item) === lineKey(line));
+    return matches.length === 1 ? matches[0].poLineNumber : 0;
+  };
+  const balanceKeyFor = (line) => {
+    const poLineNumber = poLineNumberFor(line);
+    return poLineNumber > 0 ? `po-line:${poLineNumber}` : `material:${lineKey(line)}`;
+  };
   const totals = new Map();
   for (const receipt of previous) {
     if (receipt.isReplacement) continue;
-    for (const line of receipt.items || []) totals.set(lineKey(line), (totals.get(lineKey(line)) || 0) + Number(line.receivedQty || 0));
+    for (const line of receipt.items || []) {
+      const key = balanceKeyFor(line);
+      totals.set(key, (totals.get(key) || 0) + Number(line.receivedQty || 0));
+    }
   }
   const submitted = new Map();
   for (const line of record.items) {
-    const key = lineKey(line);
+    const key = balanceKeyFor(line);
     submitted.set(key, (submitted.get(key) || 0) + Number(line.receivedQty));
   }
   for (const [key, received] of submitted) {
-    const line = record.items.find((item) => lineKey(item) === key);
-    const ordered = poItems.find((item) => lineKey(item) === key);
-    if (!ordered) throw conflict(`Material '${line.materialName || line.itemName || line.materialCode}' is not on PO ${poNumber}.`);
+    const line = record.items.find((item) => balanceKeyFor(item) === key);
+    const poLineNumber = poLineNumberFor(line);
+    const ordered = poLineNumber > 0
+      ? poItems[poLineNumber - 1]
+      : poItems.find((item) => lineKey(item) === lineKey(line));
+    if (!ordered || lineKey(ordered) !== lineKey(line)) {
+      throw conflict(`Material '${line.materialName || line.itemName || line.materialCode}' is not on PO line ${poLineNumber || ''} for ${poNumber}.`);
+    }
     const orderedQty = Number(ordered.quantity ?? ordered.orderedQty ?? ordered.qty ?? 0);
     const before = totals.get(key) || 0;
     if (record.isReplacement) {
@@ -240,12 +816,73 @@ router.get('/material-receipts/sequences/next', async (req, res) => {
 router.get('/material-receipts', async (req, res) => {
   authorize(req, 'receipt.view');
   const result = await getPool().query('SELECT * FROM material_receipts WHERE deleted_at IS NULL ORDER BY created_at DESC,receipt_number');
-  res.json({ records: result.rows.map(view) });
+  res.json({ records: await receiptViewsWithLines(result.rows) });
 });
 router.get('/material-receipt-quality-checks', async (req, res) => {
   authorizeAny(req, ['production.qc.view', 'receipt.view']);
   const result = await getPool().query('SELECT * FROM material_receipt_inspections ORDER BY updated_at DESC,qc_number');
-  res.json({ records: result.rows.map(inspectionView) });
+  const records = result.rows.map(inspectionView);
+  const qcNumbers = records.map((record) => record.qcNumber);
+  const itemRows = qcNumbers.length
+    ? await getPool().query(
+      `SELECT qi.qc_number,qi.receipt_number,qi.line_number AS qc_line_number,
+              qi.receipt_line_number,qi.material_code,qi.material_name,qi.unit,
+              qi.received_qty,qi.accepted_qty,qi.rejected_qty,qi.rework_qty,qi.payload,
+              mr.po_number,ri.payload AS receipt_line_payload
+       FROM material_receipt_inspection_items qi
+       JOIN material_receipts mr ON mr.receipt_number=qi.receipt_number
+       JOIN material_receipt_items ri
+         ON ri.receipt_number=qi.receipt_number AND ri.line_number=qi.receipt_line_number
+       WHERE qi.qc_number=ANY($1::text[])
+       ORDER BY qi.qc_number,qi.line_number`,
+      [qcNumbers]
+    )
+    : { rows: [] };
+  const itemsByQc = new Map();
+  for (const row of itemRows.rows) {
+    const qcItems = itemsByQc.get(row.qc_number) || [];
+    const linePayload = row.receipt_line_payload || {};
+    qcItems.push({
+      ...(row.payload || {}),
+      qcLineNumber: Number(row.qc_line_number),
+      qualityCheckLineId: `${row.qc_number}:${Number(row.qc_line_number)}`,
+      qualityCheckId: row.qc_number,
+      receiptNumber: row.receipt_number,
+      receiptLineNumber: Number(row.receipt_line_number),
+      originalReceiptNumber: row.receipt_number,
+      purchaseOrderId: row.po_number,
+      poNumber: row.po_number,
+      poLineNumber: Number(linePayload.poLineNumber || linePayload.purchaseOrderLineNumber) || 0,
+      purchaseOrderLineId: String(
+        linePayload.purchaseOrderLineId ||
+        linePayload.poLineId ||
+        linePayload.lineId ||
+        (Number(linePayload.poLineNumber || linePayload.purchaseOrderLineNumber) > 0
+          ? `${row.po_number}:${Number(linePayload.poLineNumber || linePayload.purchaseOrderLineNumber)}`
+          : '')
+      ),
+      materialId: String(firstPresent(
+        linePayload.materialId,
+        linePayload.material_id,
+        linePayload.itemId,
+        row.material_code
+      ) || ''),
+      materialCode: row.material_code || '',
+      materialName: row.material_name || '',
+      unit: row.unit || 'Nos',
+      receivedQty: Number(row.received_qty),
+      acceptedQty: Number(row.accepted_qty),
+      rejectedQty: Number(row.rejected_qty),
+      reworkQty: Number(row.rework_qty)
+    });
+    itemsByQc.set(row.qc_number, qcItems);
+  }
+  res.json({
+    records: records.map((record) => ({
+      ...record,
+      items: itemsByQc.get(record.qcNumber) || []
+    }))
+  });
 });
 router.put('/material-receipts/:id/quality-check', async (req, res) => {
   authorize(req, 'production.qc.manage');
@@ -267,6 +904,11 @@ router.put('/material-receipts/:id/quality-check', async (req, res) => {
     if (current && expected === 0 && current.qc_number === String(input.qcNumber) && current.create_token === token
       && inspectionSignature(current.payload) === inspectionSignature(input)) {
       const linkedReceipt = await client.query('SELECT * FROM material_receipts WHERE receipt_number=$1', [req.params.id]);
+      await reconcileDebitNoteNotifications(client, {
+        qcNumber: current.qc_number,
+        receiptNumber: req.params.id,
+        actorEmail: req.user.email
+      });
       await client.query('COMMIT');
       return res.json({ record: inspectionView(current), receipt: linkedReceipt.rowCount ? view(linkedReceipt.rows[0]) : null, duplicate: true });
     }
@@ -280,13 +922,57 @@ router.put('/material-receipts/:id/quality-check', async (req, res) => {
     for (const [index, line] of input.items.entries()) {
       const qty = Number(line.receivedQty); const accepted = Number(line.acceptedQty); const rejected = Number(line.rejectedQty); const rework = Number(line.reworkQty || 0);
       if (![qty, accepted, rejected, rework].every(Number.isFinite) || qty <= 0 || accepted < 0 || rejected < 0 || rework < 0 || accepted + rejected !== qty || rework > rejected) throw bad(`Invalid received, accepted, rejected, or rework quantity for ${line.materialName || line.materialCode || 'receipt line'}.`);
-      const matches = receiptItems.rows.filter((candidate) => lineKey(candidate.payload || candidate) === lineKey(line) && !usedLines.has(Number(candidate.line_number)));
-      let sourceLine = matches.find((candidate) => String(candidate.batch_number || '') === String(line.batchNumber || '') && String(candidate.lot_number || '') === String(line.lotNumber || ''));
-      if (!sourceLine && matches.length === 1) sourceLine = matches[0];
+      const hasReceiptLineNumber = line.receiptLineNumber != null && line.receiptLineNumber !== '';
+      const requestedLineNumber = hasReceiptLineNumber ? Number(line.receiptLineNumber) : 0;
+      if (hasReceiptLineNumber && (!Number.isInteger(requestedLineNumber) || requestedLineNumber < 1)) {
+        throw conflict(`Quality Check line ${line.materialName || line.materialCode} has an invalid receipt line reference.`);
+      }
+      const materialCode = String(line.materialCode || line.itemCode || '').trim().toLowerCase();
+      const candidateMaterialCode = (candidate) => String(
+        candidate.material_code || candidate.payload?.materialCode || candidate.payload?.itemCode || ''
+      ).trim().toLowerCase();
+      let sourceLine;
+      if (hasReceiptLineNumber) {
+        sourceLine = receiptItems.rows.find((candidate) =>
+          Number(candidate.line_number) === requestedLineNumber &&
+          !usedLines.has(Number(candidate.line_number))
+        );
+        if (sourceLine && materialCode && candidateMaterialCode(sourceLine) && candidateMaterialCode(sourceLine) !== materialCode) {
+          sourceLine = null;
+        }
+      } else if (materialCode) {
+        const matches = receiptItems.rows.filter((candidate) =>
+          candidateMaterialCode(candidate) === materialCode &&
+          !usedLines.has(Number(candidate.line_number)) &&
+          (!line.batchNumber || String(candidate.batch_number || candidate.payload?.batchNumber || '') === String(line.batchNumber)) &&
+          (!line.lotNumber || String(candidate.lot_number || candidate.payload?.lotNumber || '') === String(line.lotNumber))
+        );
+        if (matches.length === 1) sourceLine = matches[0];
+      }
+      if (sourceLine) {
+        const sourceBatch = String(sourceLine.batch_number || sourceLine.payload?.batchNumber || '');
+        const sourceLot = String(sourceLine.lot_number || sourceLine.payload?.lotNumber || '');
+        if ((line.batchNumber && String(line.batchNumber) !== sourceBatch) ||
+          (line.lotNumber && String(line.lotNumber) !== sourceLot)) sourceLine = null;
+      }
       if (!sourceLine) throw conflict(`Quality Check line ${line.materialName || line.materialCode} does not identify exactly one line on receipt ${req.params.id}.`);
       if (qty > Number(sourceLine.received_qty) + 1e-9) throw conflict(`Inspected quantity exceeds the received quantity for ${line.materialName || line.materialCode}.`);
       usedLines.add(Number(sourceLine.line_number));
-      qcItems.push({ ...line, receivedQty: qty, acceptedQty: accepted, rejectedQty: rejected, reworkQty: rework, receiptLineNumber: Number(sourceLine.line_number) });
+      qcItems.push({
+        ...line,
+        poLineNumber: Number(line.poLineNumber || sourceLine.payload?.poLineNumber) || 0,
+        materialCode: sourceLine.material_code || sourceLine.payload?.materialCode || sourceLine.payload?.itemCode || '',
+        materialName: sourceLine.material_name || sourceLine.payload?.materialName || sourceLine.payload?.itemName || '',
+        unit: sourceLine.unit || sourceLine.payload?.unit || 'Nos',
+        batchNumber: sourceLine.batch_number || sourceLine.payload?.batchNumber || '',
+        internalBatchId: sourceLine.internal_batch_id || sourceLine.payload?.internalBatchId || '',
+        lotNumber: sourceLine.lot_number || sourceLine.payload?.lotNumber || '',
+        receivedQty: qty,
+        acceptedQty: accepted,
+        rejectedQty: rejected,
+        reworkQty: rework,
+        receiptLineNumber: Number(sourceLine.line_number)
+      });
     }
     const totalReceived = qcItems.reduce((sum, line) => sum + line.receivedQty, 0);
     const totalAccepted = qcItems.reduce((sum, line) => sum + line.acceptedQty, 0);
@@ -294,7 +980,16 @@ router.put('/material-receipts/:id/quality-check', async (req, res) => {
     const status = totalAccepted === totalReceived ? 'Approved' : totalAccepted > 0 ? 'Partially Approved' : 'Rejected';
     if (String(input.status) !== status) throw bad(`Quality Check status must match inspected quantities (${status}).`);
     const now = new Date().toISOString();
-    const payload = { ...input, status, items: qcItems.map(({ receiptLineNumber, ...line }) => line), updatedAt: now, version: current ? Number(current.version) + 1 : 1 };
+    const payload = {
+      ...input,
+      status,
+      totalReceived,
+      totalAccepted,
+      totalRejected,
+      items: qcItems,
+      updatedAt: now,
+      version: current ? Number(current.version) + 1 : 1
+    };
     let saved;
     if (current) {
       const result = await client.query('UPDATE material_receipt_inspections SET status=$2,payload=$3::jsonb,version=version+1,updated_at=now(),updated_by=$4 WHERE qc_number=$1 RETURNING *', [current.qc_number, status, JSON.stringify(payload), req.user.email]);
@@ -314,6 +1009,11 @@ router.put('/material-receipts/:id/quality-check', async (req, res) => {
     await audit(client, req, req.params.id, 'QUALITY_INSPECTION_UPDATED', receipt.payload, receiptPayload);
     await inspectionAudit(client, req, input.qcNumber, req.params.id, current ? 'UPDATE' : 'CREATE', current?.payload || null, payload);
     await reconcilePurchaseOrderProgress(client, req, receipt.po_number, `Quality Check ${input.qcNumber}`);
+    await reconcileDebitNoteNotifications(client, {
+      qcNumber: input.qcNumber,
+      receiptNumber: req.params.id,
+      actorEmail: req.user.email
+    });
     await client.query('COMMIT');
     res.status(current ? 200 : 201).json({ record: inspectionView(saved), receipt: view(receiptUpdated.rows[0]), duplicate: false });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
@@ -482,7 +1182,7 @@ router.get('/material-receipts/:id', async (req, res) => {
   authorize(req, 'receipt.view');
   const result = await getPool().query('SELECT * FROM material_receipts WHERE receipt_number=$1 AND deleted_at IS NULL', [req.params.id]);
   if (!result.rowCount) return res.status(404).json({ error: 'Material Receipt not found.' });
-  res.json({ record: view(result.rows[0]) });
+  res.json({ record: (await receiptViewsWithLines(result.rows))[0] });
 });
 router.post('/material-receipts', async (req, res) => {
   authorize(req, 'receipt.create');
@@ -518,10 +1218,12 @@ router.post('/material-receipts', async (req, res) => {
       await writeLinkedRecord(client, req, 'qualityChecks', linkedQC.recordId, linkedQC.version, before, updatedQC);
       await auditLinkedRecord(client, req, 'qualityChecks', linkedQC.recordId, id, 'RECEIPT_LINKED', before, updatedQC);
     }
-    await applyReplacementReceipt(client, req, record);
-    await audit(client, req, id, 'CREATE', null, record);
+    const replacementUpdates = await applyReplacementReceipt(client, req, record);
+    const savedReceipt = await persistReplacementRelationships(client, id, record, replacementUpdates);
+    await audit(client, req, id, 'CREATE', null, savedReceipt.payload || record);
     await reconcilePurchaseOrderProgress(client, req, po, `Material Receipt ${id}`);
-    await client.query('COMMIT'); res.status(201).json({ record: view(inserted.rows[0]) });
+    const receiptView = savedReceipt.payload ? savedReceipt.record : view(inserted.rows[0]);
+    await client.query('COMMIT'); res.status(201).json({ record: receiptView, ...(replacementUpdates || {}) });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
 });
 router.post('/vendor-delivery-records', async (req, res) => {
@@ -663,10 +1365,17 @@ router.put('/material-receipts/:id', async (req, res) => {
     await validateQuantities(client, po, merged, req.params.id);
     const updated = await client.query('UPDATE material_receipts SET invoice_number=$2,status=$3,payload=$4::jsonb,version=version+1,updated_at=now(),updated_by=$5 WHERE receipt_number=$1 RETURNING *', [req.params.id, invoice, String(merged.status || old.status), JSON.stringify(merged), req.user.email]);
     await persistReceiptItems(client, req.params.id, merged.items);
-    await applyReplacementReceipt(client, req, { ...merged, receiptNumber: req.params.id, poNumber: old.po_number }, old.payload.items || [], 'Replacement receipt edited');
-    await audit(client, req, req.params.id, 'UPDATE', old.payload, merged);
+    const replacementRecord = { ...merged, receiptNumber: req.params.id, poNumber: old.po_number };
+    const replacementUpdates = await applyReplacementReceipt(client, req, replacementRecord, old.payload.items || [], 'Replacement receipt edited');
+    const savedReceipt = await persistReplacementRelationships(client, req.params.id, replacementRecord, replacementUpdates);
+    await audit(client, req, req.params.id, 'UPDATE', old.payload, savedReceipt.payload || merged);
     await reconcilePurchaseOrderProgress(client, req, po, `Material Receipt ${req.params.id} edited`);
-    await client.query('COMMIT'); res.json({ record: view(updated.rows[0]) });
+    await reconcileDebitNoteNotifications(client, {
+      receiptNumber: req.params.id,
+      actorEmail: req.user.email
+    });
+    const receiptView = savedReceipt.payload ? savedReceipt.record : view(updated.rows[0]);
+    await client.query('COMMIT'); res.json({ record: receiptView, ...(replacementUpdates || {}) });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
 });
 router.delete('/material-receipts/:id', async (req, res) => {
@@ -687,7 +1396,7 @@ router.delete('/material-receipts/:id', async (req, res) => {
     if (invoice.rowCount || old.payload.supplierInvoiceNumber) throw conflict('A Supplier Invoice is linked to this receipt; void it with Purchase first.');
     if (debitNote.rowCount) throw conflict('An active Debit Note depends on this receipt.');
     if (old.payload.postedToInventory || old.payload.inventoryPosted) throw conflict('Receipt is already posted to inventory.');
-    const linkedQC = await readLinkedRecord(client, 'qualityChecks', 'qcNumber', req.params.id, "data->>'receiptNumber'");
+    const linkedQC = await readLinkedRecord(client, 'qualityChecks', 'receiptNumber', req.params.id);
     if (linkedQC?.data?.postedToInventory) throw conflict(`Quality Check ${linkedQC.data.qcNumber} is posted to inventory; the receipt cannot be deleted.`);
     if (linkedQC) {
       const before = linkedQC.data;

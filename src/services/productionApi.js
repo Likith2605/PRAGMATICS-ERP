@@ -76,6 +76,8 @@ export const completeJobCard = async (number, version) => {
 };
 export const requestJobCardDispatch = (number, version) => mutation(`/job-cards/${encodeURIComponent(number)}/dispatch-request`, 'POST', { version });
 export const getJobCardItems = async (number) => (await request(`/job-cards/${encodeURIComponent(number)}/items`)).items || [];
+export const getJobCardMaterialInventory = async (number) =>
+  (await request(`/job-cards/${encodeURIComponent(number)}/material-inventory`)).records || [];
 export const getJobCardAudit = async (number) => (await request(`/job-cards/${encodeURIComponent(number)}/audit`)).entries || [];
 
 /* Production requirements */

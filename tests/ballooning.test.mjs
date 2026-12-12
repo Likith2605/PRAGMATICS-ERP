@@ -16,13 +16,25 @@ globalThis.localStorage = {
   key: (i) => [...mem.keys()][i] ?? null,
   get length() { return mem.size; }
 };
+globalThis.window = {
+  location: {
+    port: '5173',
+    hostname: '192.168.1.25',
+    origin: 'http://192.168.1.25:5173'
+  }
+};
 
 const AUTH_KEY = 'erp_auth';
 mem.set(AUTH_KEY, JSON.stringify({ token: 'test-token', activeDepartment: 'Production Department', isLoggedIn: true }));
 const storageAfterAuth = new Map(mem);
 
 const calls = [];
-let fetchImpl = async () => ({ ok: true, json: async () => ({ status: 'ok' }) });
+const response = (status, payload) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  text: async () => JSON.stringify(payload)
+});
+let fetchImpl = async () => response(200, { status: 'ok' });
 globalThis.fetch = async (url, options) => {
   calls.push({ url: String(url), options });
   return fetchImpl(url, options);
@@ -72,19 +84,41 @@ form.append('drawing', new Blob(['%PDF-1.4'], { type: 'application/pdf' }), 'DWG
 await api.upload('/projects/p1/drawing', form);
 check(calls[2]?.options?.body === form && !calls[2]?.options?.headers?.['Content-Type'], 'upload sends FormData without overriding its multipart boundary');
 
+fetchImpl = async () => ({
+  ...response(200, { filePath: '/api/ballooning/drawings/drawing-1/file' })
+});
+const drawing = await api.get('/projects/p1/drawings');
+check(calls[3]?.url === '/api/ballooning/projects/p1/drawings', 'browser API requests use the same-origin Vite proxy');
+check(
+  drawing.filePath === 'http://192.168.1.25:5173/api/ballooning/drawings/drawing-1/file',
+  'drawing file URLs use the active LAN host instead of localhost'
+);
+
 section('remote errors fail closed');
-fetchImpl = async () => ({ ok: false, status: 403, json: async () => ({ error: 'Forbidden for this department role' }) });
-const forbidden = await expectThrowsAsync(() => api.get('/projects'), /Forbidden for this department role/, 'HTTP authorization errors are thrown');
+fetchImpl = async () => response(401, { error: 'Session expired. Sign in again.' });
+const unauthenticated = await expectThrowsAsync(() => api.get('/projects'), /Session expired\. Sign in again\./, '401 responses explain authentication failure');
+check(unauthenticated?.status === 401 && unauthenticated?.code === 'BALLOONING_AUTH_REQUIRED', '401 status and error code are preserved');
+
+fetchImpl = async () => response(403, { error: 'Forbidden for this department role' });
+const forbidden = await expectThrowsAsync(() => api.get('/projects'), /Forbidden for this department role/, '403 responses explain permission failure');
 check(forbidden?.status === 403, 'HTTP status is preserved on authorization errors');
 
-fetchImpl = async () => ({ ok: false, status: 404, json: async () => ({ error: 'Project not found' }) });
-await expectThrowsAsync(() => api.get('/projects/missing'), /Project not found/, 'HTTP 404 errors are thrown');
+fetchImpl = async () => response(400, { error: 'Invalid drawing reference' });
+const invalidData = await expectThrowsAsync(() => api.post('/projects/p1/balloons', {}), /Invalid drawing reference/, '400 responses expose safe validation details');
+check(invalidData?.status === 400, 'HTTP 400 status is preserved');
+
+fetchImpl = async () => response(404, { error: 'Project not found' });
+await expectThrowsAsync(() => api.get('/projects/missing'), /Project not found/, '404 responses identify a missing project or record');
+
+fetchImpl = async () => response(500, { error: 'Internal server error' });
+const serverError = await expectThrowsAsync(() => api.put('/characteristics/c1', {}), /ERP server failed to save.*HTTP 500.*Internal server error/, '500 responses are distinguished from network failures');
+check(serverError?.status === 500, 'HTTP 500 status is preserved');
 
 section('transport failures never create business records');
 fetchImpl = async () => { throw new TypeError('Failed to fetch'); };
-const unavailable = await expectThrowsAsync(() => api.post('/projects', { drawingNumber: 'DWG-OFFLINE' }), /Ballooning server is unavailable\. The change was not saved\./, 'transport failure is explicit and user-readable');
-check(unavailable?.code === 'BALLOONING_API_UNAVAILABLE', 'transport failure exposes a stable error code');
-check(unavailable?.cause instanceof TypeError, 'original transport error is retained as cause');
+const unavailable = await expectThrowsAsync(() => api.post('/projects', { drawingNumber: 'DWG-OFFLINE' }), /Could not reach the ERP API through the current network or proxy/, 'network failure is distinguished from server responses');
+check(unavailable?.code === 'BALLOONING_API_NETWORK_ERROR', 'network failure exposes a stable error code');
+check(unavailable?.cause instanceof TypeError, 'original network error is retained as cause');
 check(mem.size === storageAfterAuth.size && [...mem].every(([key, value]) => storageAfterAuth.get(key) === value), 'no LocalStorage value is written by a failed remote request');
 check(![...mem.keys()].some((key) => String(key).startsWith('ballooning_')), 'no ballooning business key is created by the adapter');
 

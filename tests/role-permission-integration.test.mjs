@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import net from 'node:net';
 import { getPool, closeDatabase } from '../server/database.js';
@@ -50,6 +51,12 @@ const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 const department = { id: `permission-dept-${suffix}`, name: `Permission Test ${suffix}`, active: true };
 const storeFixtureItemCodes = [`AUTH-${suffix}-A`, `AUTH-${suffix}-B`];
 const storeFixtureRequestNumber = `MR-AUTH-${suffix}`;
+const productionFixtureRequestNumber = `MR-PROD-AUTH-${suffix}`;
+const adminFixtureRequestNumber = `MR-ADMIN-AUTH-${suffix}`;
+const detailFixtureRequestNumber = `MR-DETAIL-${suffix}`;
+const detailFixtureJobCardNumber = `JC-DETAIL-${suffix}`;
+const detailFixtureSalesOrderNumber = `SO-DETAIL-${suffix}`;
+const detailFixtureProjectId = `PE-DETAIL-${suffix}`;
 const storeFixtureAdjustmentKey = `adjust-auth-${suffix}`;
 const role = {
   id: `permission-role-${suffix}`, departmentId: department.id, department: department.name,
@@ -69,6 +76,14 @@ let employeeCreated = false;
 const additionalEmployees = [];
 const failures = [];
 let storeRequestCreated = false;
+const workflowRequestNumbers = [];
+let workflowInventoryCode = '';
+let workflowStockMovementId = '';
+const quantityRequestNumbers = [];
+const quantityInventoryCodes = [];
+const quantityStockMovementIds = [];
+let quantityRequirementNumber = '';
+let quantityIssueNumber = '';
 let testUomId = '';
 const testQualityCheckIds = [];
 const qualityCheckFileIds = [];
@@ -82,6 +97,9 @@ try {
   });
   assert.equal(adminLogin.status, 200, `Admin login works (${adminLogin.data.error || ''})`);
   adminToken = adminLogin.data.token;
+  assert.equal((await getPool().query(
+    "SELECT 1 FROM schema_migrations WHERE version='075_production_material_request_workflow_permissions'"
+  )).rowCount, 1, 'Production Material Request permission migration is applied in the isolated PostgreSQL test database');
 
   const anonList = await request('/api/organization-catalogs/departments');
   assert.equal(anonList.status, 401, 'catalog APIs require authentication');
@@ -178,6 +196,86 @@ try {
     ['rolePermissions', `${department.id}:${role.id}`]
   )).rows[0].count > 0, true);
 
+  const permissionMigration = await readFile(new URL('../migrations/074_production_job_card_read_permissions.sql', import.meta.url), 'utf8');
+  const migrationClient = await getPool().connect();
+  try {
+    await migrationClient.query('BEGIN');
+    const fixtures = [
+      { departmentId: `migration-prod-${suffix}`, roleId: `migration-prod-employee-${suffix}`, department: 'Production Department', roleKey: 'production_employee' },
+      { departmentId: `migration-prod-manager-${suffix}`, roleId: `migration-prod-manager-role-${suffix}`, department: 'Production Department', roleKey: 'production_manager' },
+      { departmentId: `migration-custom-${suffix}`, roleId: `migration-custom-role-${suffix}`, department: 'Production Department', roleKey: 'production_custom' },
+      { departmentId: `migration-store-${suffix}`, roleId: `migration-store-role-${suffix}`, department: 'Store Department', roleKey: 'store_manager' }
+    ];
+    for (const fixture of fixtures) {
+      await migrationClient.query(
+        `INSERT INTO role_catalog(id,department_id,department,name,role_key,created_by,updated_by)
+         VALUES($1,$2,$3,$4,$5,'test','test')`,
+        [fixture.roleId, fixture.departmentId, fixture.department, fixture.roleKey, fixture.roleKey]
+      );
+      await migrationClient.query(
+        `INSERT INTO role_permission_catalog(department_id,role_id,department,role_key,permissions,version,updated_by)
+         VALUES($1,$2,$3,$4,'["job_card.update_progress"]'::jsonb,1,'test')`,
+        [fixture.departmentId, fixture.roleId, 'Stale department label', 'stale_role_key']
+      );
+    }
+    await migrationClient.query(permissionMigration);
+    const migrated = await migrationClient.query(
+      `SELECT permission.department,permission.role_key,permission.permissions,permission.version,role.role_key AS catalog_role_key
+         FROM role_permission_catalog permission
+         JOIN role_catalog role ON role.id=permission.role_id AND role.department_id=permission.department_id
+        WHERE permission.department_id=ANY($1::text[])
+        ORDER BY permission.role_id`,
+      [fixtures.map((fixture) => fixture.departmentId)]
+    );
+    const byRole = new Map(migrated.rows.map((row) => [row.catalog_role_key, row]));
+    const requiredProductionReads = [
+      'production.view', 'job_card.view', 'material_request.view',
+      'material_issue.view', 'indent.view', 'inventory.item.lookup'
+    ];
+    for (const roleKey of ['production_employee', 'production_manager']) {
+      const row = byRole.get(roleKey);
+      assert.equal(row.department, 'Production Department', `${roleKey} permission row is reconciled to its canonical department`);
+      assert.equal(row.version, 2, `${roleKey} permission reconciliation advances the version`);
+      assert.ok(requiredProductionReads.every((key) => row.permissions.includes(key)), `${roleKey} gains only the required scoped read baseline`);
+      assert.ok(row.permissions.includes('job_card.update_progress'), `${roleKey} retains pre-existing role permissions`);
+      assert.equal(row.permissions.includes('inventory.view'), false, `${roleKey} does not gain unrestricted Inventory reads`);
+      assert.equal(row.permissions.includes('inventory.adjust'), false, `${roleKey} does not gain inventory write access`);
+    }
+    assert.deepEqual(byRole.get('production_custom').permissions, ['job_card.update_progress'], 'custom Production roles are not silently expanded');
+    assert.deepEqual(byRole.get('store_manager').permissions, ['job_card.update_progress'], 'Store role permissions are not changed');
+
+    const workflowPermissionMigration = await readFile(new URL('../migrations/075_production_material_request_workflow_permissions.sql', import.meta.url), 'utf8');
+    await migrationClient.query(workflowPermissionMigration);
+    const workflowMigrated = await migrationClient.query(
+      `SELECT permission.department,permission.role_key,permission.permissions,permission.version,role.role_key AS catalog_role_key
+         FROM role_permission_catalog permission
+         JOIN role_catalog role ON role.id=permission.role_id AND role.department_id=permission.department_id
+        WHERE permission.department_id=ANY($1::text[])
+        ORDER BY permission.role_id`,
+      [fixtures.map((fixture) => fixture.departmentId)]
+    );
+    const workflowByRole = new Map(workflowMigrated.rows.map((row) => [row.catalog_role_key, row]));
+    const productionWorkflowPermissions = [
+      'material_request.view', 'material_request.create', 'material_request.edit', 'material_request.submit'
+    ];
+    for (const roleKey of ['production_employee', 'production_manager']) {
+      const row = workflowByRole.get(roleKey);
+      assert.ok(productionWorkflowPermissions.every((permission) => row.permissions.includes(permission)),
+        `${roleKey} receives draft/edit/submit permissions`);
+      assert.equal(row.permissions.includes('material_request.approve'), false, `${roleKey} does not receive approval authority`);
+      assert.ok(row.permissions.includes('job_card.update_progress'), `${roleKey} retains other saved permissions`);
+    }
+    assert.ok(workflowByRole.get('store_manager').permissions.includes('material_request.submit'),
+      'Store Manager retains its existing submit workflow capability');
+    assert.ok(workflowByRole.get('store_manager').permissions.includes('material_request.approve'),
+      'Store Manager receives request approval authority');
+    assert.deepEqual(workflowByRole.get('production_custom').permissions, ['job_card.update_progress'],
+      'custom Production role remains unchanged by the workflow migration');
+  } finally {
+    await migrationClient.query('ROLLBACK');
+    migrationClient.release();
+  }
+
   const createBuiltinRoleUser = async (key, departmentName, roleName, roleKey) => {
     const user = {
       id: `${key}-employee-${suffix}`,
@@ -220,11 +318,59 @@ try {
 
   const productionToken = await createBuiltinRoleUser('production', 'Production Department', 'Production Manager', 'production_manager');
   assert.equal((await request('/api/masters/uoms', { token: productionToken })).status, 200, 'Production Manager can read UOMs through material_request.view');
+  assert.equal((await request('/api/production/job-cards', { token: productionToken })).status, 200, 'Production Manager can read authorized Job Cards');
   assert.equal((await request('/api/masters/uoms', {
     method: 'POST', token: productionToken,
     body: json({ data: { id: `PROD-UOM-${suffix}`, code: `PROD-${suffix}`, name: 'Production Test Unit' }, createToken: `prod-uom-${suffix}` })
   })).status, 403, 'Production Manager cannot write UOMs without inventory.adjust');
   console.log('PASS production manager UOM read allowed and write denied');
+
+  const multiDepartmentUser = {
+    id: `multi-department-employee-${suffix}`,
+    employeeId: `MULTI-${suffix}`.toUpperCase(),
+    name: `Multi Department Permission Test ${suffix}`,
+    email: `multi-department-${suffix}@example.invalid`,
+    password: `Multi-${suffix}!2`,
+    active: true,
+    department: 'Production Department',
+    role: 'Production Employee',
+    roleKey: 'production_employee',
+    departmentAssignments: [
+      { department: 'Production Department', role: 'Production Employee', roleKey: 'production_employee' },
+      { department: 'Store Department', role: 'Store Manager', roleKey: 'store_manager' }
+    ]
+  };
+  const multiDepartmentCreateToken = `multi-department-create-${suffix}`;
+  tokens.push(multiDepartmentCreateToken);
+  const multiDepartmentCreated = await request('/api/employees', {
+    method: 'POST', token: adminToken,
+    body: json({ data: multiDepartmentUser, createToken: multiDepartmentCreateToken })
+  });
+  assert.equal(multiDepartmentCreated.status, 201, `multi-department test employee is created (${multiDepartmentCreated.data.error || ''})`);
+  additionalEmployees.push(multiDepartmentUser);
+  const multiDepartmentLogin = await request('/api/auth/login', {
+    method: 'POST',
+    body: json({ email: multiDepartmentUser.email, password: multiDepartmentUser.password, portal: 'employee' })
+  });
+  assert.equal(multiDepartmentLogin.status, 200, 'multi-department employee signs in');
+  const multiDepartmentToken = multiDepartmentLogin.data.token;
+  const multiProductionIdentity = await request('/api/auth/me', {
+    token: multiDepartmentToken, headers: { 'x-erp-department': 'Production Department' }
+  });
+  assert.equal(multiProductionIdentity.data.user.roleKey, 'production_employee', 'Production department selection resolves its own role');
+  assert.equal((await request('/api/production/job-cards', {
+    token: multiDepartmentToken, headers: { 'x-erp-department': 'Production Department' }
+  })).status, 200, 'Production selection can read Job Cards');
+  assert.equal((await request('/api/inventory/items', {
+    token: multiDepartmentToken, headers: { 'x-erp-department': 'Production Department' }
+  })).status, 403, 'Production selection remains denied unrestricted Inventory reads');
+  const multiStoreIdentity = await request('/api/auth/me', {
+    token: multiDepartmentToken, headers: { 'x-erp-department': 'Store Department' }
+  });
+  assert.equal(multiStoreIdentity.data.user.roleKey, 'store_manager', 'department switch resolves the selected Store role');
+  assert.equal((await request('/api/inventory/items', {
+    token: multiDepartmentToken, headers: { 'x-erp-department': 'Store Department' }
+  })).status, 200, 'department switch updates backend authorization without reusing Production permissions');
 
   const salesEmployeeToken = await createBuiltinRoleUser('sales-employee', 'Sales Department', 'Sales Employee', 'sales_employee');
   assert.equal((await request('/api/masters/uoms', { token: salesEmployeeToken })).status, 403, 'Sales Employee cannot read UOMs without a listed UOM permission');
@@ -239,6 +385,172 @@ try {
   });
   assert.equal(storeIdentity.data.user.department, 'Store Department');
   assert.equal(storeIdentity.data.user.roleKey, 'store_manager', 'the active Store Department resolves to Store Manager');
+
+  workflowInventoryCode = `MR-WORKFLOW-ITEM-${suffix}`;
+  workflowStockMovementId = `mr-workflow-stock-${suffix}`;
+  const workflowInventoryItem = await request('/api/inventory/items', {
+    method: 'POST', token: storeToken,
+    body: json({ data: {
+      itemCode: workflowInventoryCode,
+      materialName: `Workflow fixture ${suffix}`,
+      category: 'Raw Material',
+      unit: 'Nos',
+      unitPrice: 1
+    } })
+  });
+  assert.equal(workflowInventoryItem.status, 201, 'Store creates an Item Master record for the Production request fixture');
+  const workflowStock = await request('/api/inventory/adjustments', {
+    method: 'POST', token: storeToken,
+    body: json({
+      idempotencyKey: workflowStockMovementId,
+      itemCode: workflowInventoryCode,
+      quantity: 3,
+      unit: 'Nos',
+      reason: 'Production request workflow integration fixture',
+      entryDate: new Date().toISOString().slice(0, 10)
+    })
+  });
+  assert.equal(workflowStock.status, 201, 'Store records eligible stock for the Production request fixture');
+
+  await getPool().query(
+    `INSERT INTO sales_orders (so_number,so_date,customer_name,project_id,payload,created_by,updated_by)
+     VALUES ($1,CURRENT_DATE,$2,$3,$4::jsonb,$5,$5)`,
+    [detailFixtureSalesOrderNumber, 'Fixture Contact', detailFixtureProjectId, JSON.stringify({
+      customerDetails: { customerName: 'Fixture Contact', companyName: 'Fixture Customer Ltd.' },
+      soDetails: { projectId: detailFixtureProjectId },
+      items: [{ itemCode: workflowInventoryCode, itemName: 'Fixture Part', quantity: 1, drawingNo: 'DRAW-DETAIL-01' }]
+    }), process.env.ERP_ADMIN_EMAIL]
+  );
+  await getPool().query(
+    `INSERT INTO sales_order_items (so_number,line_number,item_name,quantity,payload)
+     VALUES ($1,1,'Fixture Part',1,$2::jsonb)`,
+    [detailFixtureSalesOrderNumber, JSON.stringify({
+      itemCode: workflowInventoryCode, itemName: 'Fixture Part', quantity: 1, drawingNo: 'DRAW-DETAIL-01'
+    })]
+  );
+  await getPool().query(
+    `INSERT INTO job_cards
+       (job_card_number,job_card_date,so_number,project_id,customer_name,part_code,part_name,status,payload,created_by,updated_by)
+     VALUES ($1,CURRENT_DATE,$2,$3,'Fixture Customer Ltd.',$4,'Fixture Part','Active',$5::jsonb,$6,$6)`,
+    [detailFixtureJobCardNumber, detailFixtureSalesOrderNumber, detailFixtureProjectId, workflowInventoryCode,
+      JSON.stringify({ jobCardNumber: detailFixtureJobCardNumber, projectId: detailFixtureProjectId,
+        partName: 'Fixture Part', drawingNumber: 'DRAW-DETAIL-01' }), process.env.ERP_ADMIN_EMAIL]
+  );
+  await getPool().query(
+    `INSERT INTO module_records (storage_key,record_id,data,version,updated_at,updated_by)
+     VALUES ('projectRequests',$1,$2::jsonb,1,now(),$3)`,
+    [detailFixtureProjectId, JSON.stringify({ projectId: detailFixtureProjectId, projectName: 'Fixture Project' }),
+      process.env.ERP_ADMIN_EMAIL]
+  );
+  workflowRequestNumbers.push(detailFixtureRequestNumber);
+  const detailRequest = await request('/api/store/requests', {
+    method: 'POST', token: adminToken,
+    body: json({ data: {
+      mrNumber: detailFixtureRequestNumber,
+      status: 'Submitted',
+      jobCardNumber: detailFixtureJobCardNumber,
+      salesOrderRef: detailFixtureSalesOrderNumber,
+      projectId: '',
+      projectName: '',
+      customer: '',
+      partName: '',
+      drawingNumber: '',
+      requiredDate: '',
+      items: [{ materialId: workflowInventoryCode, materialName: 'Workflow fixture', requiredQty: 1, unit: 'Nos' }]
+    } })
+  });
+  assert.equal(detailRequest.status, 201, `Linked detail fixture request is created (${detailRequest.data.error || ''})`);
+  assert.equal(detailRequest.data.record.projectId, detailFixtureProjectId, 'Project ID resolves from the linked Job Card');
+  assert.equal(detailRequest.data.record.projectName, 'Fixture Project', 'Project Name resolves from its exact Project Request record');
+  assert.equal(detailRequest.data.record.customer, 'Fixture Customer Ltd.', 'Customer resolves from linked Sales Order details');
+  assert.equal(detailRequest.data.record.partName, 'Fixture Part', 'Part Name resolves from the linked Job Card');
+  assert.equal(detailRequest.data.record.drawingNumber, 'DRAW-DETAIL-01', 'Drawing Number resolves from the linked Job Card');
+  assert.equal(detailRequest.data.record.requestDate, detailRequest.data.record.createdAt.slice(0, 10),
+    'Request Date uses the creation audit timestamp when the record was created directly as Submitted');
+  assert.equal(detailRequest.data.record.requiredDate, '', 'Required Date remains empty when it was not saved');
+  assert.ok(detailRequest.data.record.createdAt, 'Created uses the original PostgreSQL creation timestamp');
+  const detailRequestList = await request('/api/store/requests', { token: adminToken });
+  const listedDetailRequest = detailRequestList.data.records?.find((record) => record.mrNumber === detailFixtureRequestNumber);
+  assert.equal(detailRequestList.status, 200, 'Material Request list endpoint returns enriched detail records');
+  assert.equal(listedDetailRequest?.projectName, 'Fixture Project', 'list response keeps linked project metadata for the detail view');
+  assert.equal(listedDetailRequest?.drawingNumber, 'DRAW-DETAIL-01', 'list response keeps linked Job Card drawing metadata');
+
+  const productionDraft = await request('/api/store/requests', {
+    method: 'POST', token: productionToken,
+    body: json({ data: {
+      mrNumber: productionFixtureRequestNumber, date: new Date().toISOString().slice(0, 10),
+      department: 'Production Department', requestedBy: 'Production Manager integration test', status: 'Draft',
+      projectId: `PROJECT-${suffix}`,
+      items: [{ materialId: workflowInventoryCode, materialName: `Workflow fixture ${suffix}`, requiredQty: 3, unit: 'Nos' }]
+    } })
+  });
+  assert.equal(productionDraft.status, 201, `Production creates a PostgreSQL Draft Material Request (${productionDraft.data.error || ''})`);
+  assert.equal(productionDraft.data.record.status, 'Draft', 'new Production Material Request persists as Draft');
+  assert.equal(productionDraft.data.record.department, 'Production Department', 'Production request is scoped to its department');
+  workflowRequestNumbers.push(productionFixtureRequestNumber);
+  const storeCannotEditDraft = await request(`/api/store/requests/${encodeURIComponent(productionFixtureRequestNumber)}`, {
+    method: 'PUT', token: storeToken,
+    body: json({ version: 1, data: { remarks: 'Unauthorized Store draft edit' } })
+  });
+  assert.equal(storeCannotEditDraft.status, 403, 'Store cannot edit an unsubmitted Production draft');
+  const forcedSubmission = await request('/api/store/requests', {
+    method: 'POST', token: productionToken,
+    body: json({ data: {
+      mrNumber: `MR-PROD-FORCED-${suffix}`, status: 'Submitted',
+      items: [{ materialId: storeFixtureItemCodes[0], requiredQty: 1 }]
+    } })
+  });
+  assert.equal(forcedSubmission.status, 403, 'Production cannot bypass the submit transition during request creation');
+  const productionDraftUpdate = await request(`/api/store/requests/${encodeURIComponent(productionFixtureRequestNumber)}`, {
+    method: 'PUT', token: productionToken,
+    body: json({ version: 1, data: { remarks: 'Production draft edit integration test', status: 'Draft' } })
+  });
+  assert.equal(productionDraftUpdate.status, 200, 'Production edits its own Draft request');
+  const submittedProductionRequest = await request(`/api/store/requests/${encodeURIComponent(productionFixtureRequestNumber)}/submit`, {
+    method: 'POST', token: productionToken, body: json({ version: 2 })
+  });
+  assert.equal(submittedProductionRequest.status, 200, `Production submits its Draft request (${submittedProductionRequest.data.error || ''})`);
+  assert.equal(submittedProductionRequest.data.record.status, 'Submitted', 'Production submit transition persists');
+  const deniedProductionApproval = await request(`/api/store/requests/${encodeURIComponent(productionFixtureRequestNumber)}/approve`, {
+    method: 'POST', token: productionToken, body: json({ version: 3 })
+  });
+  assert.equal(deniedProductionApproval.status, 403, 'Production cannot approve its own Store request');
+  const deniedProductionIssue = await request('/api/store/issue', {
+    method: 'POST', token: productionToken, body: json({})
+  });
+  assert.equal(deniedProductionIssue.status, 403, 'Production cannot issue stock');
+  const storeRequestList = await request('/api/store/requests', { token: storeToken });
+  assert.equal(storeRequestList.status, 200, 'Store can read submitted Production Material Requests');
+  assert.equal(storeRequestList.data.records.some((record) => record.mrNumber === productionFixtureRequestNumber && record.status === 'Submitted'),
+    true, 'submitted Production request appears in the Store review queue data');
+  const storeNotificationList = await request('/api/notifications', { token: storeToken });
+  const storeSubmitNotification = storeNotificationList.data.records?.find((record) => record.reference === productionFixtureRequestNumber);
+  assert.ok(storeSubmitNotification, 'Production submission creates a Store notification');
+  assert.equal(storeSubmitNotification.targetDept, 'Store Department', 'submission notification is scoped to Store');
+  assert.equal(storeSubmitNotification.link, '/store/issues?tab=pending', 'notification opens Store Pending Requests');
+  const storeApproval = await request(`/api/store/requests/${encodeURIComponent(productionFixtureRequestNumber)}/approve`, {
+    method: 'POST', token: storeToken, body: json({ version: 3 })
+  });
+  assert.equal(storeApproval.status, 200, `Store Manager can review and approve the request (${storeApproval.data.error || ''})`);
+  assert.equal(storeApproval.data.record.status, 'Approved', 'Store review transition persists');
+  const adminDraft = await request('/api/store/requests', {
+    method: 'POST', token: adminToken,
+    body: json({ data: {
+      mrNumber: adminFixtureRequestNumber, department: 'Production Department', status: 'Draft',
+      items: [{ materialId: workflowInventoryCode, requiredQty: 1 }]
+    } })
+  });
+  assert.equal(adminDraft.status, 201, 'Administrator retains Material Request creation access');
+  workflowRequestNumbers.push(adminFixtureRequestNumber);
+  const adminSubmit = await request(`/api/store/requests/${encodeURIComponent(adminFixtureRequestNumber)}/submit`, {
+    method: 'POST', token: adminToken, body: json({ version: 1 })
+  });
+  assert.equal(adminSubmit.status, 200, 'Administrator retains Material Request submit access');
+  const adminApproval = await request(`/api/store/requests/${encodeURIComponent(adminFixtureRequestNumber)}/approve`, {
+    method: 'POST', token: adminToken, body: json({ version: 2 })
+  });
+  assert.equal(adminApproval.status, 200, 'Administrator retains Material Request approval access');
+
   const qcImageId = `wf-qc-image-${suffix}`;
   const qcStoreUploadId = `wf-qc-image-store-${suffix}`;
   const qcReportId = `wf-qc-report-${suffix}`;
@@ -466,6 +778,262 @@ try {
   assert.equal(fixtureLedgerCount.rows[0]?.count, 1, 'stock adjustment retry does not duplicate the ledger movement');
   assert.equal((await request('/api/inventory/items', { token: storeToken })).data.records
     .filter((row) => row.item_code === firstCode).length, 1, 'newly persisted Inventory items remain available after refresh');
+  const lockedStockFixture = await getPool().query(
+    'SELECT item_code FROM inventory_items WHERE deleted_at IS NULL AND lower(item_code)=ANY($1::text[])',
+    [storeFixtureItemCodes.map((code) => code.toLowerCase())]
+  );
+  assert.equal(lockedStockFixture.rowCount, storeFixtureItemCodes.length,
+    'the stock validation query resolves the just-created PostgreSQL Item Master rows');
+
+  const quantitySalesOrder = `SO-QTY-${suffix}`;
+  const quantityJobCard = `JC-QTY-${suffix}`;
+  const quantityLineIds = Array.from({ length: 5 }, (_, index) => `MR-REQ-LINE-${suffix}-${index + 1}`);
+  const quantityMaterialNames = [
+    'Welding Electrode 3.15mm',
+    'Abrasive Grinding Wheel 7in',
+    'Brass Hex Rod 20mm',
+    'HSS Drill Bit 10mm',
+    'Mild Steel Plate 5mm'
+  ];
+  const quantityMaterialCodes = quantityMaterialNames.map((_, index) => `QTY-MATERIAL-${suffix}-${index + 1}`);
+  const quantityStockLimitCode = `QTY-MATERIAL-${suffix}-STOCK-LIMIT`;
+  for (const [index, itemCode] of [...quantityMaterialCodes, quantityStockLimitCode].entries()) {
+    quantityInventoryCodes.push(itemCode);
+    const materialName = index < quantityMaterialNames.length
+      ? quantityMaterialNames[index]
+      : `Stock cap fixture ${suffix}`;
+    const createdItem = await request('/api/inventory/items', {
+      method: 'POST', token: storeToken,
+      body: json({ data: {
+        itemCode,
+        materialName,
+        category: 'Raw Material',
+        unit: 'Nos',
+        unitPrice: 1
+      } })
+    });
+    assert.equal(createdItem.status, 201, `quantity fixture Inventory item ${itemCode} is created`);
+    const movementId = `qty-stock-${suffix}-${index + 1}`;
+    quantityStockMovementIds.push(movementId);
+    const stockAdded = await request('/api/inventory/adjustments', {
+      method: 'POST', token: storeToken,
+      body: json({
+        idempotencyKey: movementId,
+        itemCode,
+        quantity: index < quantityMaterialNames.length ? 12 : 5,
+        unit: 'Nos',
+        reason: 'Material request quantity integration fixture',
+        entryDate: new Date().toISOString().slice(0, 10)
+      })
+    });
+    assert.equal(stockAdded.status, 201, `eligible stock is established for ${itemCode}`);
+  }
+  const requirementToken = `material-request-quantity-${suffix}`;
+  tokens.push(requirementToken);
+  const quantityRequirement = await request('/api/production/requirements', {
+    method: 'POST', token: productionToken,
+    body: json({
+      createToken: requirementToken,
+      data: {
+        soNumber: quantitySalesOrder,
+        jobCardNumber: quantityJobCard,
+        projectId: `PROJECT-QTY-${suffix}`,
+        partName: 'Material Request Quantity Test',
+        requiredQty: 1,
+        status: 'Draft',
+        items: quantityMaterialNames.map((materialName, index) => ({
+          lineId: quantityLineIds[index],
+          materialCode: quantityMaterialCodes[index],
+          materialName,
+          requiredQty: 12,
+          unit: 'Nos'
+        }))
+      }
+    })
+  });
+  assert.equal(quantityRequirement.status, 201, `PostgreSQL requirement fixture is created (${quantityRequirement.data.error || ''})`);
+  quantityRequirementNumber = quantityRequirement.data.record.requirementNumber;
+  const storedQuantityRequirement = await getPool().query(
+    'SELECT so_number,payload FROM production_requirements WHERE requirement_number=$1',
+    [quantityRequirementNumber]
+  );
+  assert.equal(storedQuantityRequirement.rows[0]?.so_number, quantitySalesOrder,
+    'quantity fixture is linked to its Sales Order in PostgreSQL');
+  assert.equal(storedQuantityRequirement.rows[0]?.payload?.jobCardNumber, quantityJobCard,
+    'quantity fixture preserves its Job Card scope in PostgreSQL');
+  const storedRequirementItems = await getPool().query(
+    'SELECT material_code,payload FROM production_requirement_items WHERE requirement_number=$1 ORDER BY line_number',
+    [quantityRequirementNumber]
+  );
+  assert.equal(storedRequirementItems.rows[0]?.material_code, quantityMaterialCodes[0],
+    'the first requirement material code is stored relationally');
+  assert.equal(storedRequirementItems.rows[0]?.payload?.lineId, quantityLineIds[0],
+    'the requirement line has its stable source identifier');
+
+  const createQuantityRequest = async (label, lineIndex, requiredQty, token = productionToken) => {
+    const mrNumber = `MR-QTY-${suffix}-${label}`;
+    quantityRequestNumbers.push(mrNumber);
+    workflowRequestNumbers.push(mrNumber);
+    return request('/api/store/requests', {
+      method: 'POST', token,
+      body: json({ data: {
+        mrNumber,
+        date: new Date().toISOString().slice(0, 10),
+        department: 'Production Department',
+        requestedBy: 'Production quantity integration test',
+        status: 'Draft',
+        salesOrderRef: quantitySalesOrder,
+        jobCardNumber: quantityJobCard,
+        items: [{
+          materialId: quantityMaterialCodes[lineIndex],
+          materialName: quantityMaterialNames[lineIndex],
+          unit: 'Nos',
+          requiredQty,
+          termsRequiredQty: 12,
+          sourceType: 'TERMS_REQUIREMENT',
+          termsRequirementItemId: quantityLineIds[lineIndex],
+          termsRequirementItemIds: [quantityLineIds[lineIndex]]
+        }]
+      } })
+    });
+  };
+
+  const stockLimitedRequestNumber = `MR-QTY-${suffix}-STOCK-LIMIT`;
+  quantityRequestNumbers.push(stockLimitedRequestNumber);
+  workflowRequestNumbers.push(stockLimitedRequestNumber);
+  const stockLimitedRequest = await request('/api/store/requests', {
+    method: 'POST', token: productionToken,
+    body: json({ data: {
+      mrNumber: stockLimitedRequestNumber,
+      date: new Date().toISOString().slice(0, 10),
+      department: 'Production Department',
+      requestedBy: 'Production quantity integration test',
+      status: 'Draft',
+      salesOrderRef: quantitySalesOrder,
+      jobCardNumber: quantityJobCard,
+      items: [{
+        materialId: quantityStockLimitCode,
+        materialName: `Stock cap fixture ${suffix}`,
+        unit: 'Nos',
+        requiredQty: 6,
+        sourceType: 'ADDITIONAL',
+        reason: 'Stock cap validation test'
+      }]
+    } })
+  });
+  assert.equal(stockLimitedRequest.status, 409, 'the PostgreSQL API caps an additional request by eligible stock');
+  assert.match(stockLimitedRequest.data.error, /eligible Store stock 5/,
+    'the stock cap error reports the independently loaded PostgreSQL availability');
+
+  const fiveCommitted = await createQuantityRequest('A1', 0, 5);
+  assert.equal(fiveCommitted.status, 201, `request 5 of 12 is accepted (${fiveCommitted.data.error || ''})`);
+  const fiveCommittedEdit = await request(`/api/store/requests/${encodeURIComponent(fiveCommitted.data.record.mrNumber)}`, {
+    method: 'PUT', token: productionToken,
+    body: json({ version: fiveCommitted.data.record.recordVersion, data: {
+      salesOrderRef: quantitySalesOrder,
+      jobCardNumber: quantityJobCard,
+      items: fiveCommitted.data.record.items.map((item) => ({ ...item, requiredQty: 5 }))
+    } })
+  });
+  assert.equal(fiveCommittedEdit.status, 200, 'editing a draft excludes its own reservation');
+  const remainingSeven = await createQuantityRequest('A2', 0, 7);
+  assert.equal(remainingSeven.status, 201, `requesting the remaining 7 of 12 is accepted (${remainingSeven.data.error || ''})`);
+  const overRequest = await createQuantityRequest('A3', 0, 0.0001);
+  assert.equal(overRequest.status, 409, 'an additional request above a fully committed requirement is rejected');
+  const invalidPrecision = await createQuantityRequest('BAD-PRECISION', 1, 1.23456);
+  assert.equal(invalidPrecision.status, 400, 'quantities exceeding PostgreSQL four-decimal precision are rejected');
+  const negativeQuantity = await createQuantityRequest('NEGATIVE', 1, -1);
+  assert.equal(negativeQuantity.status, 400, 'negative request quantities are rejected');
+
+  const fullRequest = await createQuantityRequest('B1', 1, 12);
+  assert.equal(fullRequest.status, 201, 'the full required quantity is accepted when no prior request exists');
+  const fullRequestEdit = await request(`/api/store/requests/${encodeURIComponent(fullRequest.data.record.mrNumber)}`, {
+    method: 'PUT', token: productionToken,
+    body: json({ version: fullRequest.data.record.recordVersion, data: {
+      items: fullRequest.data.record.items.map((item) => ({ ...item, requiredQty: 12 }))
+    } })
+  });
+  assert.equal(fullRequestEdit.status, 200, 'editing an existing request of 12 does not count itself twice');
+
+  const cancelledRequest = await createQuantityRequest('CANCELLED', 2, 12);
+  assert.equal(cancelledRequest.status, 201, 'a new material can be fully requested before cancellation');
+  const cancelResult = await request(`/api/store/requests/${encodeURIComponent(cancelledRequest.data.record.mrNumber)}`, {
+    method: 'PUT', token: adminToken,
+    body: json({ version: cancelledRequest.data.record.recordVersion, data: { status: 'Cancelled' } })
+  });
+  assert.equal(cancelResult.status, 200, 'Administrator can cancel the request through the existing status workflow');
+  const concurrentRequests = await Promise.all([
+    createQuantityRequest('C1', 2, 7),
+    createQuantityRequest('C2', 2, 7)
+  ]);
+  assert.deepEqual(concurrentRequests.map((result) => result.status).sort(), [201, 409],
+    'serialized balance validation permits only one concurrent request for the remaining 7 units');
+
+  const rejectedRequest = await createQuantityRequest('REJECTED', 3, 12);
+  assert.equal(rejectedRequest.status, 201, 'a new material can be fully requested before rejection');
+  const rejectedSubmit = await request(`/api/store/requests/${encodeURIComponent(rejectedRequest.data.record.mrNumber)}/submit`, {
+    method: 'POST', token: productionToken,
+    body: json({ version: rejectedRequest.data.record.recordVersion })
+  });
+  assert.equal(rejectedSubmit.status, 200, 'the quantity test request can be submitted to Store');
+  const rejected = await request(`/api/store/requests/${encodeURIComponent(rejectedRequest.data.record.mrNumber)}/reject`, {
+    method: 'POST', token: storeToken,
+    body: json({ version: rejectedSubmit.data.record.recordVersion, reason: 'Quantity validation test' })
+  });
+  assert.equal(rejected.status, 200, 'Store rejection releases the request reservation');
+  const afterRejected = await createQuantityRequest('AFTER-REJECT', 3, 12);
+  assert.equal(afterRejected.status, 201, 'a rejected request does not reserve the requirement');
+
+  const partiallyIssued = await createQuantityRequest('PARTIAL-ISSUE', 4, 5);
+  assert.equal(partiallyIssued.status, 201, 'a partial request is accepted for the final material');
+  const partiallyIssuedSubmit = await request(`/api/store/requests/${encodeURIComponent(partiallyIssued.data.record.mrNumber)}/submit`, {
+    method: 'POST', token: productionToken,
+    body: json({ version: partiallyIssued.data.record.recordVersion })
+  });
+  assert.equal(partiallyIssuedSubmit.status, 200, 'partial-issue request is submitted');
+  quantityIssueNumber = `SI-QTY-${suffix}`;
+  await getPool().query(
+    `INSERT INTO store_issues (issue_number,issue_date,mr_number,job_card_number,sales_order_ref,project_id,
+       receiver_name,receiver_employee_id,acknowledged,issued_by,issued_by_dept,remarks,status,version,payload)
+     VALUES($1,$2,$3,$4,$5,$6,'Quantity Test Receiver','QTY-RECEIVER',true,'Quantity Test Store','Store Department',
+       'Partial issue quantity fixture','Issued',1,$7::jsonb)`,
+    [quantityIssueNumber, new Date().toISOString().slice(0, 10), partiallyIssued.data.record.mrNumber,
+      quantityJobCard, quantitySalesOrder, `PROJECT-QTY-${suffix}`,
+       json({ mrNumber: partiallyIssued.data.record.mrNumber, items: [{ materialId: quantityMaterialCodes[4], currentIssueQty: 2 }] })]
+  );
+  await getPool().query(
+    `INSERT INTO store_issue_items (issue_number,line_number,material_id,material_name,quantity,unit,payload)
+     VALUES($1,1,$2,$3,2,'Nos',$4::jsonb)`,
+    [quantityIssueNumber, quantityMaterialCodes[4], quantityMaterialNames[4], json({
+      lineNumber: 1, materialId: quantityMaterialCodes[4], materialName: quantityMaterialNames[4], currentIssueQty: 2
+    })]
+  );
+  await getPool().query(
+    `UPDATE material_request_items SET issued_qty=2 WHERE mr_number=$1 AND material_id=$2`,
+    [partiallyIssued.data.record.mrNumber, quantityMaterialCodes[4]]
+  );
+  await getPool().query(
+    `UPDATE material_requests SET status='Partially Issued',version=version+1 WHERE mr_number=$1`,
+    [partiallyIssued.data.record.mrNumber]
+  );
+  const protectedPartialEdit = await request(`/api/store/requests/${encodeURIComponent(partiallyIssued.data.record.mrNumber)}`, {
+    method: 'PUT', token: storeToken,
+    body: json({
+      version: Number(partiallyIssuedSubmit.data.record.recordVersion) + 1,
+      data: { items: partiallyIssued.data.record.items.map((item) => ({ ...item, requiredQty: 5 })) }
+    })
+  });
+  assert.equal(protectedPartialEdit.status, 409, 'request lines cannot be replaced after a partial issue');
+  const preservedIssueQty = await getPool().query(
+    'SELECT issued_qty FROM material_request_items WHERE mr_number=$1 AND material_id=$2',
+    [partiallyIssued.data.record.mrNumber, quantityMaterialCodes[4]]
+  );
+  assert.equal(Number(preservedIssueQty.rows[0].issued_qty), 2, 'a rejected line edit preserves the existing issued quantity');
+  const afterPartialIssue = await createQuantityRequest('AFTER-PARTIAL-ISSUE', 4, 7);
+  assert.equal(afterPartialIssue.status, 201,
+    `partial issue leaves 7 of the 12-unit requirement available without double subtraction (${afterPartialIssue.data.error || ''})`);
+  const afterPartialOverRequest = await createQuantityRequest('AFTER-PARTIAL-OVER', 4, 0.0001);
+  assert.equal(afterPartialOverRequest.status, 409, 'partial issue plus pending requests still cannot exceed the requirement');
 
   const createdRequest = await request('/api/store/requests', {
     method: 'POST', token: storeToken,
@@ -487,6 +1055,11 @@ try {
   });
   assert.equal(submittedRequest.status, 200, 'Store Manager submits the persisted Material Request');
   assert.equal(submittedRequest.data.record.status, 'Submitted', 'Material Request status transition persists');
+  const productionCannotEditStoreRequest = await request(`/api/store/requests/${encodeURIComponent(storeFixtureRequestNumber)}`, {
+    method: 'PUT', token: productionToken,
+    body: json({ version: 3, data: { remarks: 'Unauthorized cross-department edit' } })
+  });
+  assert.equal(productionCannotEditStoreRequest.status, 403, 'Production cannot edit another department request');
   assert.equal((await getPool().query(
     "SELECT count(*)::int AS count FROM material_issue_audit WHERE issue_number=$1", [storeFixtureRequestNumber]
   )).rows[0].count >= 3, true, 'Material Request create, update and submit are audited');
@@ -598,10 +1171,32 @@ try {
       await getPool().query('DELETE FROM erp_sessions WHERE lower(email)=lower($1)', [user.email]);
       await getPool().query('DELETE FROM employees WHERE id=$1', [user.id]);
     }
+    if (quantityIssueNumber) {
+      await getPool().query('DELETE FROM store_issue_items WHERE issue_number=$1', [quantityIssueNumber]);
+      await getPool().query('DELETE FROM store_issues WHERE issue_number=$1', [quantityIssueNumber]);
+    }
     if (storeRequestCreated) {
       await getPool().query('DELETE FROM material_issue_audit WHERE issue_number=$1', [storeFixtureRequestNumber]);
       await getPool().query('DELETE FROM material_request_items WHERE mr_number=$1', [storeFixtureRequestNumber]);
       await getPool().query('DELETE FROM material_requests WHERE mr_number=$1', [storeFixtureRequestNumber]);
+    }
+    if (workflowRequestNumbers.length) {
+      await getPool().query('DELETE FROM erp_notifications WHERE reference_id=ANY($1::text[])', [workflowRequestNumbers]);
+      await getPool().query('DELETE FROM material_issue_audit WHERE issue_number=ANY($1::text[])', [workflowRequestNumbers]);
+      await getPool().query('DELETE FROM material_request_items WHERE mr_number=ANY($1::text[])', [workflowRequestNumbers]);
+      await getPool().query('DELETE FROM material_requests WHERE mr_number=ANY($1::text[])', [workflowRequestNumbers]);
+    }
+    await getPool().query('DELETE FROM module_records WHERE storage_key=$1 AND record_id=$2', ['projectRequests', detailFixtureProjectId]);
+    await getPool().query('DELETE FROM job_cards WHERE job_card_number=$1', [detailFixtureJobCardNumber]);
+    await getPool().query('DELETE FROM sales_order_items WHERE so_number=$1', [detailFixtureSalesOrderNumber]);
+    await getPool().query('DELETE FROM sales_orders WHERE so_number=$1', [detailFixtureSalesOrderNumber]);
+    if (quantityRequirementNumber) {
+      await getPool().query(
+        "DELETE FROM erp_audit_log WHERE module='production_requirements' AND record_id=$1",
+        [quantityRequirementNumber]
+      );
+      await getPool().query('DELETE FROM production_requirement_items WHERE requirement_number=$1', [quantityRequirementNumber]);
+      await getPool().query('DELETE FROM production_requirements WHERE requirement_number=$1', [quantityRequirementNumber]);
     }
     if (testUomId) {
       await getPool().query('DELETE FROM uom_master WHERE id=$1', [testUomId]);
@@ -615,6 +1210,24 @@ try {
       await getPool().query('DELETE FROM file_blobs WHERE id=ANY($1::text[])', [qualityCheckFileIds]);
     }
     await getPool().query('DELETE FROM stock_ledger_entries WHERE id=$1', [storeFixtureAdjustmentKey]);
+    if (workflowStockMovementId) {
+      await getPool().query('DELETE FROM stock_ledger_entries WHERE id=$1', [workflowStockMovementId]);
+    }
+    if (quantityStockMovementIds.length) {
+      await getPool().query('DELETE FROM stock_ledger_entries WHERE id=ANY($1::text[])', [quantityStockMovementIds]);
+    }
+    if (quantityInventoryCodes.length) {
+      await getPool().query('DELETE FROM inventory_batches WHERE item_code=ANY($1::text[])', [quantityInventoryCodes]);
+      await getPool().query('DELETE FROM inventory_location_balances WHERE item_code=ANY($1::text[])', [quantityInventoryCodes]);
+      await getPool().query("DELETE FROM erp_audit_log WHERE module='inventoryItems' AND record_id=ANY($1::text[])", [quantityInventoryCodes]);
+      await getPool().query('DELETE FROM inventory_items WHERE item_code=ANY($1::text[])', [quantityInventoryCodes]);
+    }
+    if (workflowInventoryCode) {
+      await getPool().query('DELETE FROM inventory_batches WHERE item_code=$1', [workflowInventoryCode]);
+      await getPool().query('DELETE FROM inventory_location_balances WHERE item_code=$1', [workflowInventoryCode]);
+      await getPool().query("DELETE FROM erp_audit_log WHERE module='inventoryItems' AND record_id=$1", [workflowInventoryCode]);
+      await getPool().query('DELETE FROM inventory_items WHERE item_code=$1', [workflowInventoryCode]);
+    }
     await getPool().query('DELETE FROM inventory_batches WHERE item_code=ANY($1::text[])', [storeFixtureItemCodes]);
     await getPool().query('DELETE FROM inventory_location_balances WHERE item_code=ANY($1::text[])', [storeFixtureItemCodes]);
     await getPool().query("DELETE FROM erp_audit_log WHERE module='inventoryItems' AND record_id=ANY($1::text[])", [storeFixtureItemCodes]);

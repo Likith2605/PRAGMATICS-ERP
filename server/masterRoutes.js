@@ -6,6 +6,7 @@ import { DEPARTMENT_ROLE_OPTIONS, hasPermissionForRole, normalizeDepartment } fr
 import { validateContactField, validatePAN, findChangedContactValidationError } from '../shared/fieldValidation.js';
 import { employeeDirectoryReferences } from './employeeStore.js';
 import { readDepartmentRoleCatalogs } from './departmentRoleCatalogStore.js';
+import { stableDepartmentId } from '../shared/roleIdentity.js';
 
 /**
  * Business master data API. PostgreSQL is the only authority for these
@@ -883,12 +884,26 @@ router.get('/references', async (req, res) => {
     .filter((entry) => !entry.deletedAt && entry.active !== false)
     .map((entry) => entry.name)
     .filter(Boolean);
+  const departmentRecords = [
+    ...Object.keys(DEPARTMENT_ROLE_OPTIONS).map((name) => ({
+      id: stableDepartmentId(name, catalogs.departments), name, active: true
+    })),
+    ...catalogs.departments
+      .filter((entry) => !entry.deletedAt && entry.active !== false)
+      .map((entry) => ({ id: entry.id, name: entry.name, active: true }))
+  ];
+  const distinctDepartments = new Map();
+  for (const department of departmentRecords) {
+    const key = String(department.name || '').trim().toLowerCase();
+    if (key && !distinctDepartments.has(key)) distinctDepartments.set(key, department);
+  }
   const canSeeEmployees = req.user?.roleKey === 'admin' || req.user?.role === 'Administrator' ||
     hasEmployeeView(req);
   const employees = canSeeEmployees ? await employeeDirectoryReferences() : [];
   res.json({
     uoms: uoms.rows.map((row) => ({ id: row.id, code: row.code, name: row.name, symbol: row.symbol, status: row.status, version: Number(row.version) })),
     departments: [...new Set(['Admin', ...Object.keys(DEPARTMENT_ROLE_OPTIONS), ...customDepartments])].sort(),
+    departmentRecords: [...distinctDepartments.values()].sort((a, b) => a.name.localeCompare(b.name)),
     employees
   });
 });

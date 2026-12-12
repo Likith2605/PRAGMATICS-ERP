@@ -20,6 +20,9 @@
 import { safeAuditValues } from './auth.js';
 
 const num = (value) => Number(value) || 0;
+const isCancelled = (record) => /cancel|void|deleted/i.test(String(record?.status || ''));
+const isCompletedInspection = (record) =>
+  ['Approved', 'Partially Approved', 'Rejected'].includes(String(record?.status || ''));
 const canonical = (value) => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
   : value && typeof value === 'object' ? `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`
     : JSON.stringify(value);
@@ -40,9 +43,14 @@ const matchesLine = (item, line) => {
   return Boolean(key) && lineKey(line) === key;
 };
 
-const sumMatched = (rows, item, field, pickItems) => rows.reduce((total, row) => {
+const matchesPOLine = (item, line, poLineNumber) => {
+  const explicitLine = Number(line?.poLineNumber || line?.purchaseOrderLineNumber) || 0;
+  return explicitLine ? explicitLine === poLineNumber : matchesLine(item, line);
+};
+
+const sumMatched = (rows, item, field, pickItems, poLineNumber) => rows.reduce((total, row) => {
   const lines = pickItems(row) || [];
-  return total + lines.filter((line) => matchesLine(item, line)).reduce((lineTotal, line) => lineTotal + num(line[field]), 0);
+  return total + lines.filter((line) => matchesPOLine(item, line, poLineNumber)).reduce((lineTotal, line) => lineTotal + num(line[field]), 0);
 }, 0);
 
 const poAudit = (client, req, poNumber, action, before, after, reason = '') => client.query(
@@ -68,7 +76,9 @@ export const measurePurchaseOrder = async (client, po) => {
     'SELECT receipt_number,payload FROM material_receipts WHERE po_number=$1 AND deleted_at IS NULL ORDER BY receipt_number',
     [po.po_number]
   );
-  const receipts = receiptRows.rows.map((row) => ({ receiptNumber: row.receipt_number, ...(row.payload || {}) }));
+  const receipts = receiptRows.rows
+    .map((row) => ({ receiptNumber: row.receipt_number, ...(row.payload || {}) }))
+    .filter((row) => !isCancelled(row));
   const receiptIds = receipts.map((row) => String(row.receiptNumber));
   const inspectionRows = receiptIds.length
     ? await client.query(
@@ -76,7 +86,9 @@ export const measurePurchaseOrder = async (client, po) => {
       [receiptIds]
     )
     : { rows: [] };
-  const inspections = inspectionRows.rows;
+  const inspections = inspectionRows.rows.filter(
+    (row) => !isCancelled(row) && isCompletedInspection(row)
+  );
   const inspectionByReceipt = new Map(inspections.map((row) => [String(row.receipt_number), row]));
   const invoiceRows = await client.query(
     'SELECT invoice_number,payload FROM supplier_invoices WHERE po_number=$1 AND deleted_at IS NULL ORDER BY invoice_number',
@@ -89,13 +101,17 @@ export const measurePurchaseOrder = async (client, po) => {
   const originalIds = new Set(originalReceipts.map((row) => String(row.receiptNumber)));
   const replacementIds = new Set(replacementReceipts.map((row) => String(row.receiptNumber)));
   const inspectedIds = new Set(inspections.map((row) => String(row.receipt_number)));
-  const receiptItems = (row) => row.items || [];
+  const receiptItems = (row) => (row.items || []).map((line, index) => ({
+    ...line,
+    receiptLineNumber: Number(line.receiptLineNumber) || index + 1
+  }));
   const inspectionItems = (row) => row.payload?.items || [];
   const invoiceItems = (row) => row.payload?.payload?.items || row.payload?.items || [];
 
-  const lines = poItems.map((item) => {
-    const originalReceived = sumMatched(originalReceipts, item, 'receivedQty', receiptItems);
-    const replacementReceived = sumMatched(replacementReceipts, item, 'receivedQty', receiptItems);
+  const lines = poItems.map((item, index) => {
+    const poLineNumber = index + 1;
+    const originalReceived = sumMatched(originalReceipts, item, 'receivedQty', receiptItems, poLineNumber);
+    const replacementReceived = sumMatched(replacementReceipts, item, 'receivedQty', receiptItems, poLineNumber);
     const received = originalReceived + replacementReceived;
 
     const originalInspections = inspections.filter((row) => originalIds.has(String(row.receipt_number)));
@@ -103,26 +119,49 @@ export const measurePurchaseOrder = async (client, po) => {
     const uninspectedOriginal = originalReceipts.filter((row) => !inspectedIds.has(String(row.receiptNumber)));
     const uninspectedReplacement = replacementReceipts.filter((row) => !inspectedIds.has(String(row.receiptNumber)));
 
-    const inspected = sumMatched(inspections, item, 'receivedQty', inspectionItems);
-    const originalAccepted = sumMatched(originalInspections, item, 'acceptedQty', inspectionItems)
-      + sumMatched(uninspectedOriginal, item, 'acceptedQty', receiptItems);
-    const replacementAccepted = sumMatched(replacementInspections, item, 'acceptedQty', inspectionItems)
-      + sumMatched(uninspectedReplacement, item, 'acceptedQty', receiptItems);
+    const inspected = sumMatched(inspections, item, 'receivedQty', inspectionItems, poLineNumber);
+    const originalAccepted = sumMatched(originalInspections, item, 'acceptedQty', inspectionItems, poLineNumber)
+      + sumMatched(uninspectedOriginal, item, 'acceptedQty', receiptItems, poLineNumber);
+    const replacementAccepted = sumMatched(replacementInspections, item, 'acceptedQty', inspectionItems, poLineNumber);
     const accepted = originalAccepted + replacementAccepted;
-    const rejected = sumMatched(inspections, item, 'rejectedQty', inspectionItems)
-      + sumMatched(receipts.filter((row) => !inspectedIds.has(String(row.receiptNumber))), item, 'rejectedQty', receiptItems);
+    const rejected = sumMatched(inspections, item, 'rejectedQty', inspectionItems, poLineNumber)
+      + sumMatched(receipts.filter((row) => !inspectedIds.has(String(row.receiptNumber))), item, 'rejectedQty', receiptItems, poLineNumber);
     const postedInspections = inspections.filter((row) => row.posted_at);
-    const inventoryPosted = sumMatched(postedInspections, item, 'acceptedQty', inspectionItems);
-    const invoiced = sumMatched(invoices, item, 'quantity', invoiceItems);
+    const inventoryPosted = sumMatched(postedInspections, item, 'acceptedQty', inspectionItems, poLineNumber);
+    const invoiced = sumMatched(invoices, item, 'quantity', invoiceItems, poLineNumber);
 
     const orderedQty = num(item.quantity ?? item.orderedQty ?? item.qty);
     const pending = Math.max(0, orderedQty - originalReceived);
     const qcPending = Math.max(0, received - inspected);
     const creditedAccepted = orderedQty > 0 ? Math.min(orderedQty, accepted) : accepted;
     const openRejected = Math.max(0, rejected - replacementAccepted);
-    const pendingReplacement = Math.max(0, rejected - replacementReceived);
+    const replacementAwaitingQC = replacementReceipts.reduce((sum, receipt) => {
+      const linkedInspection = inspectionByReceipt.get(String(receipt.receiptNumber));
+      if (!linkedInspection) return sum + sumMatched([receipt], item, 'receivedQty', receiptItems);
+      const qcLines = inspectionItems(linkedInspection);
+      const unclassified = receiptItems(receipt)
+        .filter((line) => matchesPOLine(item, line, poLineNumber))
+        .reduce((lineSum, line) => {
+          const qcLine = qcLines.find(
+            (entry) => Number(entry.receiptLineNumber) === Number(line.receiptLineNumber)
+          );
+          if (!qcLine) return lineSum + num(line.receivedQty);
+          return lineSum + Math.max(
+            0,
+            num(line.receivedQty) - num(qcLine.acceptedQty) - num(qcLine.rejectedQty)
+          );
+        }, 0);
+      return sum + unclassified;
+    }, 0);
+    const pendingReplacement = Math.max(0, rejected - replacementAccepted - replacementAwaitingQC);
 
     return {
+      poLineNumber,
+      purchaseOrderLineId: String(
+        item.purchaseOrderLineId || item.poLineId || item.lineId || `${po.po_number}:${poLineNumber}`
+      ),
+      purchaseOrderId: String(po.po_number),
+      materialId: String(item.materialId || item.material_id || item.itemId || item.itemCode || item.materialCode || ''),
       materialCode: String(item.itemCode || item.materialCode || ''),
       materialName: String(item.itemName || item.materialName || '-'),
       unit: String(item.unit || 'Nos'),
@@ -142,6 +181,7 @@ export const measurePurchaseOrder = async (client, po) => {
       qcPendingQty: qcPending,
       openRejectedQty: openRejected,
       pendingReplacementQty: pendingReplacement,
+      replacementAwaitingQCQty: replacementAwaitingQC,
       pendingAcceptedQty: Math.max(0, accepted - inventoryPosted),
       pendingInvoiceQty: Math.max(0, inventoryPosted - invoiced)
     };
@@ -154,12 +194,14 @@ export const measurePurchaseOrder = async (client, po) => {
   const received = total('receivedQty');
   const inspected = total('inspectedQty');
   const accepted = total('acceptedQty');
+  const replacementAccepted = total('replacementAcceptedQty');
   const rejected = total('rejectedQty');
   const inventoryPosted = total('inventoryPostedQty');
   const invoiced = total('invoicedQty');
   const creditedAccepted = total('creditedAcceptedQty');
   const openRejected = total('openRejectedQty');
   const pendingReplacement = total('pendingReplacementQty');
+  const replacementAwaitingQC = total('replacementAwaitingQCQty');
   const pending = total('pendingQty');
   const qcPending = Math.max(0, received - inspected);
 
@@ -195,12 +237,14 @@ export const measurePurchaseOrder = async (client, po) => {
     inspected,
     qcPending,
     accepted,
+    replacementAccepted,
     creditedAccepted,
     rejected,
     inventoryPosted,
     invoiced,
     openRejected,
     pendingReplacement,
+    replacementAwaitingQC,
     pendingAccepted: Math.max(0, accepted - inventoryPosted),
     pendingInvoice: Math.max(0, inventoryPosted - invoiced),
     receiptCount: receipts.length,

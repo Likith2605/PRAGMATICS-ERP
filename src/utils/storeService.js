@@ -20,6 +20,13 @@ import {
 } from '../services/inventoryApi.js';
 import { appendStoreAudit, getStoreAudit } from '../services/storeApi.js';
 import { listInventoryLots } from '../services/inventoryApi.js';
+import {
+  calculateMaxMaterialRequestQty,
+  calculateMaterialRequestScopeQuantities,
+  calculateRemainingMaterialQty,
+  getMaterialRequestMapQuantity,
+  isValidMaterialRequestQuantity
+} from './materialRequestQuantity.js';
 
 const LS = {
   materialRequests: 'materialRequests',
@@ -735,75 +742,80 @@ export const getMaterialShortages = (mr) => {
 };
 
 /**
- * Quantities already committed for a Sales Order / Job Card:
- *   requested = Σ requiredQty of every in-scope Material Request line
- *   issued    = Σ issued qty from the Material Issue slips of those requests
- * Scope = the selected Job Card and/or Sales Order. Cancelled / Rejected
- * requests never count; `excludeMrNumber` skips the request being edited.
+ * Unissued commitments and actual issues for a Sales Order / Job Card.
+ * The shared calculator excludes sibling Job Cards unless their lines point
+ * to the same stable Terms & Requirement line.
  */
 export const getMRScopeQtyMaps = ({
   salesOrderRef = '',
   jobCardNumber = '',
   excludeMrNumber = '',
   requests,
-  issues
+  issues,
+  requirementLineIdsByMaterial = {}
 } = {}) => {
-  const so = String(salesOrderRef || '').trim();
-  const jc = String(jobCardNumber || '').trim();
-  if (!so && !jc) return { requested: {}, issued: {} };
-  const requestRows = Array.isArray(requests) ? requests : getMaterialRequests();
-  const issueRows = Array.isArray(issues) ? issues : getStoreIssues();
-  const inScope = requestRows.filter((m) =>
-    m &&
-    String(m.mrNumber || '') !== String(excludeMrNumber || '') &&
-    ![STATUS.CANCELLED, STATUS.REJECTED].includes(m.status) &&
-    ((jc && String(m.jobCardNumber || '') === jc) || (so && String(m.salesOrderRef || '') === so))
-  );
-  const requested = {};
-  inScope.forEach((m) => (m.items || []).forEach((it) => {
-    const k = String(it.materialId || '');
-    requested[k] = (requested[k] || 0) + (Number(it.requiredQty) || 0);
-  }));
-  const scopeNos = new Set(inScope.map((m) => m.mrNumber));
-  const issued = {};
-  issueRows.filter((i) => scopeNos.has(i.mrNumber)).forEach((i) => (i.items || []).forEach((it) => {
-    const k = String(it.materialId || '');
-    issued[k] = (issued[k] || 0) + (Number(it.currentIssueQty) || 0);
-  }));
-  return { requested, issued };
+  return calculateMaterialRequestScopeQuantities({
+    salesOrderRef,
+    jobCardNumber,
+    excludeMrNumber,
+    requests: Array.isArray(requests) ? requests : getMaterialRequests(),
+    issues: Array.isArray(issues) ? issues : getStoreIssues(),
+    requirementLineIdsByMaterial
+  });
 };
 
 /* Validation shared by create + update (spec §17). */
 const assertMRItemsValid = (items, { inv, salesOrderRef, jobCardNumber, excludeMrNumber }) => {
-  const progress = getMRScopeQtyMaps({ salesOrderRef, jobCardNumber, excludeMrNumber });
+  const requirementLineIdsByMaterial = {};
+  items.forEach((item) => {
+    const materialKey = String(item.materialId || '').trim().toLowerCase();
+    const ids = Array.isArray(item.termsRequirementItemIds)
+      ? item.termsRequirementItemIds
+      : [item.termsRequirementItemId];
+    if (materialKey) {
+      requirementLineIdsByMaterial[materialKey] = [
+        ...new Set([...(requirementLineIdsByMaterial[materialKey] || []), ...ids.filter(Boolean).map(String)])
+      ];
+    }
+  });
+  const progress = getMRScopeQtyMaps({
+    salesOrderRef,
+    jobCardNumber,
+    excludeMrNumber,
+    requirementLineIdsByMaterial
+  });
   const seen = new Set();
   items.forEach((it) => {
     const key = String(it.materialId || '').trim();
+    const normalizedKey = key.toLowerCase();
     const label = it.materialName || key;
-    if (!inv.find((i) => i.itemCode === key)) {
+    const inventoryItem = inv.find((i) => String(i.itemCode || '').trim().toLowerCase() === normalizedKey);
+    if (!inventoryItem) {
       throw new Error(`Invalid material "${label}" — it is not in the inventory master.`);
     }
-    if (!(Number(it.requiredQty) > 0)) {
+    if (!isValidMaterialRequestQuantity(it.requiredQty)) {
       throw new Error(`Invalid required quantity for "${label}".`);
     }
-    if (seen.has(key)) {
+    if (seen.has(normalizedKey)) {
       throw new Error(`"${label}" is already included in the Material Request. Please update the existing request quantity.`);
     }
-    seen.add(key);
+    seen.add(normalizedKey);
     if (it.sourceType === SOURCE_TYPE.ADDITIONAL && !String(it.reason || '').trim()) {
       throw new Error(`"${label}": an Additional Item needs a reason (why it was not in Terms & Requirement).`);
     }
+    const eligibleStock = Math.max(0,
+      (Number(inventoryItem.currentQty) || 0) - (Number(inventoryItem.reservedQty) || 0)
+    );
+    let maximum = eligibleStock;
     const termsRequired = Number(it.termsRequiredQty) || 0;
     if (termsRequired > 0) {
-      const alreadyReq = Number(progress.requested[key]) || 0;
-      const alreadyIss = Number(progress.issued[key]) || 0;
-      const balance = Math.max(0, termsRequired - alreadyReq - alreadyIss);
-      if (Number(it.requiredQty) > balance) {
-        throw new Error(
-          `"${label}": request quantity ${Number(it.requiredQty)} exceeds the remaining balance ${balance} ` +
-          `(Required ${termsRequired} − Requested ${alreadyReq} − Issued ${alreadyIss}).`
-        );
-      }
+      const alreadyReq = getMaterialRequestMapQuantity(progress.requested, key);
+      const alreadyIss = getMaterialRequestMapQuantity(progress.issued, key);
+      const balance = calculateRemainingMaterialQty(termsRequired, alreadyReq, alreadyIss);
+      maximum = calculateMaxMaterialRequestQty(balance, eligibleStock);
+    }
+    if (Number(it.requiredQty) > maximum) {
+      throw new Error(`"${label}": request quantity ${Number(it.requiredQty)} exceeds the maximum ${maximum} (eligible Store stock ${eligibleStock}).`);
     }
   });
 };
@@ -823,8 +835,13 @@ const mapMRItems = (items, inv, info) =>
       unit: it.unit || invItem?.unit || 'Nos',
       requiredQty: Number(it.requiredQty) || 0,
       termsRequiredQty: Number(it.termsRequiredQty) || 0,
-      sourceType: it.sourceType || (it.termsRequirementItemId ? SOURCE_TYPE.TERMS_REQUIREMENT : SOURCE_TYPE.ADDITIONAL),
+      sourceType: it.sourceType || (it.termsRequirementItemId || it.termsRequirementItemIds?.length
+        ? SOURCE_TYPE.TERMS_REQUIREMENT
+        : SOURCE_TYPE.ADDITIONAL),
       termsRequirementItemId: String(it.termsRequirementItemId || ''),
+      termsRequirementItemIds: Array.isArray(it.termsRequirementItemIds)
+        ? [...new Set(it.termsRequirementItemIds.map((id) => String(id || '').trim()).filter(Boolean))]
+        : (it.termsRequirementItemId ? [String(it.termsRequirementItemId)] : []),
       reason: String(it.reason || ''),
       addedBy: String(it.addedBy || ''),
       addedDate: String(it.addedDate || ''),
@@ -1245,7 +1262,7 @@ export const issueMaterial = ({ mrNumber, issueQtyById, receiver, remarks = '', 
     if (line) return { ...item, currentQty: Math.max(0, (Number(item.currentQty) || 0) - line.currentIssueQty) };
     return item;
   });
-  writeLS(LS.inventoryItems, updatedInv);
+  saveInventoryItems(updatedInv);
 
   const now = new Date();
   siItems.forEach((line) => {

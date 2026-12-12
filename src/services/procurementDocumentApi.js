@@ -10,7 +10,7 @@ const readError = async (response) => {
   return body;
 };
 
-const fileToBase64 = (file) => new Promise((resolve, reject) => {
+export const fileToBase64 = (file) => new Promise((resolve, reject) => {
   const reader = new FileReader();
   reader.onload = () => {
     const result = String(reader.result || '');

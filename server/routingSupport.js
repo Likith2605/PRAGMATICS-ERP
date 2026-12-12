@@ -8,22 +8,26 @@ import {
 
 const OPERATION_STATUSES = new Set(['Pending', 'In Progress', 'Completed', 'Sent to Vendor', 'Received', 'Failed / Rework']);
 
-export const viewOperation = (row) => ({
-  id: Number(row.id),
-  jobCardNumber: row.job_card_number,
-  sequenceNumber: Number(row.sequence_number),
-  operationName: row.operation_name,
-  machineName: row.machine_name || '',
-  machineId: String((row.payload || {}).machineId || ''),
-  operatorName: row.operator_name || '',
-  operatorId: String((row.payload || {}).operatorId || ''),
-  plannedHours: Number(row.planned_hours),
-  actualHours: Number(row.actual_hours),
-  status: row.status,
-  startedAt: row.started_at?.toISOString?.() || row.started_at || null,
-  completedAt: row.completed_at?.toISOString?.() || row.completed_at || null,
-  ...(row.payload || {})
-});
+export const viewOperation = (row) => {
+  const payload = row.payload || {};
+  return {
+    ...payload,
+    id: Number(row.id),
+    routeOperationId: String(payload.routeOperationId || (typeof payload.id === 'string' ? payload.id : '')),
+    jobCardNumber: row.job_card_number,
+    sequenceNumber: Number(row.sequence_number),
+    operationName: row.operation_name,
+    machineName: row.machine_name || '',
+    machineId: String(payload.machineId || ''),
+    operatorName: row.operator_name || '',
+    operatorId: String(payload.operatorId || ''),
+    plannedHours: Number(row.planned_hours),
+    actualHours: Number(row.actual_hours),
+    status: row.status,
+    startedAt: row.started_at?.toISOString?.() || row.started_at || null,
+    completedAt: row.completed_at?.toISOString?.() || row.completed_at || null
+  };
+};
 
 export const normalizeOperation = (raw, sequence) => {
   const operation = raw || {};
@@ -46,6 +50,7 @@ export const normalizeOperation = (raw, sequence) => {
     completedAt: status === 'Completed' ? (operation.completedAt || new Date().toISOString()) : (operation.completedAt || null),
     payload: {
       ...operation,
+      routeOperationId: text(operation.routeOperationId || (typeof operation.id === 'string' ? operation.id : '')),
       machineId: text(operation.machineId),
       operatorId: text(operation.operatorId || operation.inspectorId),
       inspectorId: text(operation.inspectorId),

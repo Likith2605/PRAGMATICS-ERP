@@ -376,6 +376,28 @@ const findMatchingReceiptLine = (rows = [], line = {}) => {
   return rows.find((candidate) => sameMaterialLine(candidate, line)) || null;
 };
 
+const findInspectionReceiptLine = (rows = [], line = {}) => {
+  const receiptLineNumber = Number(line.receiptLineNumber) || 0;
+  const materialCode = String(line.materialCode || line.itemCode || '').trim().toLowerCase();
+  if (receiptLineNumber) {
+    const matches = rows.filter((candidate) => Number(candidate.receiptLineNumber) === receiptLineNumber);
+    if (matches.length !== 1) return null;
+    const source = matches[0];
+    const sourceMaterialCode = String(source.materialCode || source.itemCode || '').trim().toLowerCase();
+    if (materialCode && sourceMaterialCode && sourceMaterialCode !== materialCode) return null;
+    if (line.batchNumber && String(source.batchNumber || '') !== String(line.batchNumber)) return null;
+    if (line.lotNumber && String(source.lotNumber || '') !== String(line.lotNumber)) return null;
+    return source;
+  }
+  if (!materialCode) return null;
+  const matches = rows.filter((candidate) =>
+    String(candidate.materialCode || candidate.itemCode || '').trim().toLowerCase() === materialCode &&
+    (!line.batchNumber || String(candidate.batchNumber || '') === String(line.batchNumber)) &&
+    (!line.lotNumber || String(candidate.lotNumber || '') === String(line.lotNumber))
+  );
+  return matches.length === 1 ? matches[0] : null;
+};
+
 const generateInternalReceiptBatchId = () => {
   const id = generateSequentialNumber({ prefix: 'IRB', sequenceKey: 'internalReceiptBatchSequence', historyKey: 'inventoryBatches', idField: 'internalBatchId' });
   saveSequenceCounter('internalReceiptBatchSequence', id);
@@ -2723,6 +2745,8 @@ export const createMaterialReceipt = ({
   documents = [],
   linkedQcNumber = '',
   replacementForRejection = '',
+  replacementForQc = '',
+  replacementSource = null,
   originalReceiptNumber = '',
   debitNoteNumber = ''
 }) => {
@@ -2733,22 +2757,99 @@ export const createMaterialReceipt = ({
   if (!po) deny(`Purchase Order ${poNumber} not found.`);
   if (po.status === 'Cancelled') deny(`PO ${poNumber} is Cancelled — receipts are not allowed.`);
 
-  /* Replacement material answers an open Rejection Report on this very PO. It
-   * never raises the ordered quantity: it is capped by the rejected balance that
-   * is still outstanding, and it may only be booked while that balance exists. */
+  /* Replacement material answers a completed QC rejection on this PO. It never
+   * raises the ordered quantity and is capped by the linked line's remaining
+   * replacement obligation. */
   let replacementReport = null;
+  let replacementReportFromServer = false;
   if (replacementForRejection) {
-    replacementReport = getRejectionReport(replacementForRejection);
+    const localReport = getRejectionReport(replacementForRejection);
+    replacementReport = localReport || (
+      String(replacementSource?.rejectionNumber || '') === String(replacementForRejection)
+        ? replacementSource
+        : null
+    );
+    replacementReportFromServer = Boolean(!localReport && replacementReport);
     if (!replacementReport) deny(`Rejection Report ${replacementForRejection} not found.`);
     if (String(replacementReport.poNumber) !== String(poNumber))
       deny(
         `Rejection Report ${replacementForRejection} belongs to PO ${replacementReport.poNumber}, not ${poNumber}. A replacement must be received against the original PO.`
       );
   }
+  if (replacementForQc) {
+    const qc = getQualityCheck(replacementForQc) || (
+      String(replacementSource?.qcNumber || '') === String(replacementForQc)
+        ? {
+          qcNumber: replacementForQc,
+          receiptNumber: replacementSource.receiptNumber,
+          poNumber: replacementSource.poNumber,
+          status: replacementSource.qualityCheckStatus,
+          items: replacementSource.items || [],
+          vendor: replacementSource.vendor
+        }
+        : null
+    );
+    if (!qc) deny(`Quality Check ${replacementForQc} not found.`);
+    const sourceReceipt = getReceipts().find(
+      (receipt) => String(receipt.receiptNumber) === String(qc.receiptNumber)
+    ) || (
+      replacementSource?.receiptNumber === qc.receiptNumber
+        ? {
+          receiptNumber: replacementSource.receiptNumber,
+          poNumber: replacementSource.poNumber,
+          vendor: replacementSource.vendor,
+          items: replacementSource.items || []
+        }
+        : null
+    );
+    if (!sourceReceipt || String(sourceReceipt.poNumber) !== String(poNumber))
+      deny(`Quality Check ${replacementForQc} is not linked to a Material Receipt on PO ${poNumber}.`);
+    if (![QC_STATUS.APPROVED, QC_STATUS.PARTIAL, QC_STATUS.REJECTED].includes(qc.status))
+      deny(`Quality Check ${replacementForQc} is not complete.`);
+    const sourceItems = (qc.items || []).filter((line) => num(line.rejectedQty) > 0).map((qcLine) => {
+      const receiptLine = (sourceReceipt.items || []).find(
+        (line) => Number(line.receiptLineNumber) === Number(qcLine.receiptLineNumber)
+      );
+      if (!receiptLine) deny(`Quality Check ${replacementForQc} line ${qcLine.receiptLineNumber} is not linked to its original receipt line.`);
+      const eligibilityLine = (replacementSource?.items || []).find(
+        (line) => Number(line.receiptLineNumber) === Number(qcLine.receiptLineNumber)
+      );
+      return {
+        ...receiptLine,
+        ...qcLine,
+        rejectedQty: num(qcLine.rejectedQty),
+        replacementQty: num(eligibilityLine?.replacementQty),
+        replacementReceivedQty: num(eligibilityLine?.replacementReceivedQty),
+        replacementAcceptedQty: num(eligibilityLine?.replacementAcceptedQty),
+        replacementAwaitingQCQty: num(eligibilityLine?.replacementAwaitingQCQty),
+        pendingReplacementQty: Math.max(
+          0,
+          num(eligibilityLine?.pendingReplacementQty)
+        )
+      };
+    });
+    if (!sourceItems.length) deny(`Quality Check ${replacementForQc} has no rejected quantity to replace.`);
+    replacementReport = {
+      ...(replacementSource || {}),
+      rejectionNumber: replacementSource?.rejectionNumber || qc.rejectionNumber || qc.rejectionReportNumber || `RRN-${qc.qcNumber}`,
+      qcNumber: qc.qcNumber,
+      receiptNumber: sourceReceipt.receiptNumber,
+      poNumber: sourceReceipt.poNumber,
+      vendor: sourceReceipt.vendor || qc.vendor || '',
+      readOnlyProjection: Boolean(replacementSource?.readOnlyProjection),
+      items: sourceItems,
+      pendingReplacementQty: sourceItems.reduce((sum, line) => sum + line.pendingReplacementQty, 0)
+    };
+    replacementReportFromServer = true;
+  }
 
   if (po.status === PO_STATUS.CLOSED || po.status === 'Received') {
     const closedProgress = getPOProgress(poNumber);
-    const replacementAllowed = Boolean(replacementReport) && closedProgress.pendingReplacement > 0;
+    const replacementAllowed = Boolean(replacementReport) && (
+      (replacementReport.readOnlyProjection || replacementReportFromServer)
+        ? num(replacementReport.pendingReplacementQty) > 0
+        : closedProgress.pendingReplacement > 0
+    );
     if (!replacementAllowed)
       deny(
         `PO ${poNumber} is already ${po.status} — Ordered ${closedProgress.ordered} | Arrived ${closedProgress.received} | Pending ${closedProgress.pending}. Rejected quantity is replaced by booking a replacement Material Receipt against the same PO.`
@@ -2779,7 +2880,7 @@ export const createMaterialReceipt = ({
       `Duplicate invoice number "${normalizedInvoice}" — already recorded on receipt ${duplicate.receiptNumber} for PO ${duplicate.poNumber}.`
     );
 
-  const isReplacement = Boolean(replacementForRejection);
+  const isReplacement = Boolean(replacementReport);
   const lines = items.filter((l) => num(l.receivedQty) > 0);
   if (lines.length === 0) deny('Enter a received quantity for at least one material.');
   if (isReplacement && linkedQc)
@@ -2803,6 +2904,16 @@ export const createMaterialReceipt = ({
     lines.forEach((line) => {
       const qty = num(line.receivedQty);
       if (qty <= 0) return;
+      if (replacementReport.readOnlyProjection || replacementReportFromServer) {
+        const sourceLine = replacementReport.items.find(
+          (item) => Number(item.receiptLineNumber) === Number(line.replacementForReceiptLineNumber)
+        );
+        if (!sourceLine) deny(`"${line.materialName || line.materialCode}" is not linked to a rejected line on ${replacementReport.qcNumber}.`);
+        const balance = num(sourceLine.pendingReplacementQty);
+        if (qty > balance + 1e-9)
+          deny(`Replacement quantity ${qty} exceeds the ${balance} rejected units still outstanding on ${replacementReport.qcNumber} for "${line.materialName}".`);
+        return;
+      }
       const key = String(line.materialCode || line.materialName || '').toLowerCase();
       const progressLine = replacementProgress.lines.find(
         (l) =>
@@ -2853,6 +2964,7 @@ export const createMaterialReceipt = ({
     receiptNumber,
     receiptDate: todayStr(),
     poNumber,
+    purchaseOrderId: poNumber,
     projectId: linkedQc?.projectId || resolveProjectId({ poNumber, soNumber: po.payload?.poDetails?.salesOrderRef }),
     soNumber: po.payload?.poDetails?.salesOrderRef || linkedQc?.soNumber || '',
     indentNumber: po.payload?.poDetails?.indentRef || linkedQc?.indentNumber || '',
@@ -2879,7 +2991,13 @@ export const createMaterialReceipt = ({
     receiptType: isReplacement ? 'Replacement Receipt' : 'Original Receipt',
     rejectionNumber: replacementReport?.rejectionNumber || '',
     replacementForQc: replacementReport?.qcNumber || '',
-    originalReceiptNumber: replacementReport?.receiptNumber || originalReceiptNumber || '',
+    replacementForReceiptNumber: replacementReport?.receiptNumber || '',
+    replacementReportProjected: Boolean(replacementReport?.readOnlyProjection),
+    originalReceiptNumber: replacementReport
+      ? replacementReport.originalReceiptNumber ||
+        getReceipts().find((receipt) => String(receipt.receiptNumber) === String(replacementReport.receiptNumber))?.originalReceiptNumber ||
+        replacementReport.receiptNumber
+      : originalReceiptNumber || '',
     originalQcNumber: replacementReport?.qcNumber || '',
     debitNoteNumber: linkedDebitNote,
     postedToInventory: Boolean(linkedQc?.postedToInventory),
@@ -2892,6 +3010,13 @@ export const createMaterialReceipt = ({
     invoiceSharedWith: ['Quality Department', 'Purchase Department'],
     supplierInvoiceNumber: '',
     items: lines.map((l) => ({
+      purchaseOrderId: poNumber,
+      poLineNumber: Number(l.poLineNumber) || 0,
+      purchaseOrderLineId: String(
+        l.purchaseOrderLineId ||
+        (Number(l.poLineNumber) > 0 ? `${poNumber}:${Number(l.poLineNumber)}` : '')
+      ),
+      materialId: String(l.materialId || l.itemId || l.materialCode || ''),
       materialCode: l.materialCode || '',
       materialName: l.materialName || '',
       unit: l.unit || 'Nos',
@@ -2904,6 +3029,12 @@ export const createMaterialReceipt = ({
       lotNumber: l.lotNumber || '',
       mfgDate: l.mfgDate || '',
       expiryDate: l.expiryDate || '',
+      replacementForReceiptLineNumber: isReplacement ? Number(l.replacementForReceiptLineNumber) || 0 : 0,
+      originalReceiptNumber: isReplacement ? replacementReport?.receiptNumber || '' : '',
+      originalReceiptLineNumber: isReplacement ? Number(l.originalReceiptLineNumber || l.replacementForReceiptLineNumber) || 0 : 0,
+      originalReceiptLineId: isReplacement ? String(l.originalReceiptLineId || '') : '',
+      replacementForQcLineNumber: isReplacement ? Number(l.replacementForQcLineNumber) || 0 : 0,
+      qualityCheckLineId: isReplacement ? String(l.qualityCheckMaterialLineId || '') : '',
       remarks: l.remarks || ''
     })),
     createdBy: user.name,
@@ -2933,7 +3064,7 @@ export const createMaterialReceipt = ({
   // The replacement consumes the rejected balance on the Rejection Report. The
   // rejected quantity itself is never written off here — it only retires when the
   // replacement material passes its own Quality Check.
-  if (isReplacement && replacementReport) {
+  if (isReplacement && replacementReport && !replacementReport.readOnlyProjection && !replacementReportFromServer) {
     const keyOf = (l) => String(l.materialCode || l.materialName || '').trim().toLowerCase();
     const receivedByKey = new Map(lines.map((l) => [keyOf(l), num(l.receivedQty)]));
     replacementReport.items = (replacementReport.items || []).map((l) => {
@@ -3084,9 +3215,12 @@ export const createMaterialReceipt = ({
       receiptNumber = reservedNumber;
       receipt.receiptNumber = reservedNumber;
       const token = `material-receipt:${String(poNumber).trim()}:${normalizedInvoice.toLowerCase()}`;
-      return createMaterialReceiptApi(receipt, token).then(({ record }) => {
-        Object.assign(receipt, record);
-        return finishReceiptSave();
+      return createMaterialReceiptApi(receipt, token).then((serverResponse) => {
+        Object.assign(receipt, serverResponse.record);
+        return {
+          ...finishReceiptSave(),
+          serverResponse
+        };
       });
     });
   }
@@ -3297,9 +3431,12 @@ export const updateMaterialReceipt = (receiptNumber, patch = {}) => {
   return { receipt: updated, progress: progressAfter };
   };
   if (typeof window !== 'undefined' && window.document) {
-    return updateMaterialReceiptApi(receiptNumber, updated, receipt.version || receipt.recordVersion || 1).then(({ record }) => {
-      Object.assign(updated, record);
-      return finishReceiptUpdate();
+    return updateMaterialReceiptApi(receiptNumber, updated, receipt.version || receipt.recordVersion || 1).then((serverResponse) => {
+      Object.assign(updated, serverResponse.record);
+      return {
+        ...finishReceiptUpdate(),
+        serverResponse
+      };
     });
   }
   return finishReceiptUpdate();
@@ -3686,7 +3823,9 @@ export const saveQualityCheck = ({
   const vendor = arrival?.vendor || receipt?.vendor || '';
   const progress = getPOProgress(poNumber);
 
-  const lines = items.filter((i) => num(i.receivedQty) > 0 || num(i.acceptedQty) > 0 || num(i.rejectedQty) > 0);
+  const lines = items
+    .filter((i) => num(i.receivedQty) > 0 || num(i.acceptedQty) > 0 || num(i.rejectedQty) > 0)
+    .map((line) => ({ ...line }));
   if (lines.length === 0) deny('Enter inspection results for at least one material.');
 
   lines.forEach((l) => {
@@ -3715,9 +3854,18 @@ export const saveQualityCheck = ({
           `Inspected quantity ${received} exceeds the ${num(arrivalLine.arrivalQty)} ${arrivalLine.unit} that arrived on ${arrivalNumber} for "${arrivalLine.materialName}".`
         );
     } else if (receipt) {
-      const receiptLine = findMatchingReceiptLine(receipt.items || [], l);
-      if (receiptLine && received > num(receiptLine.receivedQty))
+      const receiptLine = findInspectionReceiptLine(receipt.items || [], l);
+      if (!receiptLine)
+        deny(`"${l.materialName || l.materialCode}" does not identify a unique material line on receipt ${receiptNumber}.`);
+      if (received > num(receiptLine.receivedQty))
         deny(`Inspected received quantity exceeds receipt quantity for "${l.materialName}".`);
+      l.receiptLineNumber = Number(receiptLine.receiptLineNumber) || undefined;
+      l.materialCode = receiptLine.materialCode || l.materialCode || '';
+      l.materialName = receiptLine.materialName || l.materialName || '';
+      l.unit = receiptLine.unit || l.unit || 'Nos';
+      l.batchNumber = receiptLine.batchNumber || '';
+      l.internalBatchId = receiptLine.internalBatchId || '';
+      l.lotNumber = receiptLine.lotNumber || '';
     } else {
       const progressLine = progress.lines.find(
         (p) =>
@@ -3786,6 +3934,7 @@ export const saveQualityCheck = ({
       receivedQty: num(l.receivedQty),
       acceptedQty: num(l.acceptedQty),
       rejectedQty: num(l.rejectedQty),
+      receiptLineNumber: Number(l.receiptLineNumber) || undefined,
       batchNumber: l.batchNumber || '',
       internalBatchId: l.internalBatchId || (!String(l.batchNumber || '').trim() ? generateInternalReceiptBatchId() : ''),
       lotNumber: l.lotNumber || '',
@@ -4102,6 +4251,7 @@ export const createRejectionReportFromQC = (qc) => {
     replacementIndentNumber: '',
     replacementPoNumber: '',
     items: rejectedLines.map((l) => ({
+      receiptLineNumber: Number(l.receiptLineNumber) || null,
       materialCode: l.materialCode || '',
       materialName: l.materialName || '',
       unit: l.unit || 'Nos',

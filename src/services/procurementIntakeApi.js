@@ -1,5 +1,6 @@
 import { authHeaders } from '../utils/auth.js';
 import { cacheConfirmedMaterialReceipt } from './materialReceiptApi.js';
+import { fileToBase64 } from './procurementDocumentApi.js';
 
 const base = () => typeof window !== 'undefined' && window.location
   ? (window.location.port === '5173' ? `http://${window.location.hostname || 'localhost'}:3001/api` : '/api')
@@ -66,13 +67,27 @@ export const createVendorEnquiriesFromIndent = async (data, createToken) => {
 };
 export const getVendorQuotationRevisionHistory = async (quotationNumber) =>
   request(`/vendor-quotations/${encodeURIComponent(quotationNumber)}/revisions`);
-export const requestVendorQuotationRevision = async (quotationNumber, reason) =>
+export const requestVendorQuotationRevision = async (quotationNumber, markAsSent) =>
   request(`/vendor-quotations/${encodeURIComponent(quotationNumber)}/revision-requests`, {
-    method: 'POST', body: JSON.stringify({ reason })
+    method: 'POST', body: JSON.stringify(markAsSent)
   });
-export const submitVendorQuotationRevision = async (quotationNumber, data, version, submissionToken) =>
+export const sendVendorEnquiryEmail = async (enquiryNumber, email) =>
+  request(`/vendor-enquiries/${encodeURIComponent(enquiryNumber)}/emails`, {
+    method: 'POST', body: JSON.stringify(email)
+  });
+export const submitVendorQuotationRevision = async (quotationNumber, data, version, submissionToken, revisedPdf) =>
   request(`/vendor-quotations/${encodeURIComponent(quotationNumber)}/revisions`, {
-    method: 'POST', body: JSON.stringify({ data, version, submissionToken })
+    method: 'POST',
+    body: JSON.stringify({
+      data,
+      version,
+      submissionToken,
+      revisedPdf: {
+        fileName: revisedPdf.name,
+        mimeType: 'application/pdf',
+        contentBase64: await fileToBase64(revisedPdf)
+      }
+    })
   });
 export const createVendorEnquiryFollowup = async (parentEnquiryNumber, sourceQuotationNumber, reason, vendorId, allocations, createToken) => {
   const result = await request(`/vendor-enquiries/${encodeURIComponent(parentEnquiryNumber)}/follow-ups`, {

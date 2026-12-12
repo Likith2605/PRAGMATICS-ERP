@@ -79,9 +79,14 @@ let bomNumber = '';
 let revisedBomNumber = '';
 let inventoryId = '';
 let itemCode = '';
+let unrelatedItemCode = '';
 let itemName = '';
+let materialRequestNumber = '';
+let unrelatedMaterialRequestNumber = '';
 let sequenceBefore = new Map();
 let productionToken = '';
+let productionManagerToken = '';
+let salesToken = '';
 let storeToken = '';
 let storePeerToken = '';
 const testEmployees = [];
@@ -138,6 +143,12 @@ try {
     productionToken = (await createEmployeeAndLogin(
         'production', 'Production Department', 'Production Employee', 'production_employee'
     )).token;
+    productionManagerToken = (await createEmployeeAndLogin(
+        'production-manager', 'Production Department', 'Production Manager', 'production_manager'
+    )).token;
+    salesToken = (await createEmployeeAndLogin(
+        'sales', 'Sales Department', 'Sales Employee', 'sales_employee'
+    )).token;
     storeToken = (await createEmployeeAndLogin(
         'store', 'Store Department', 'Store Manager', 'store_manager'
     )).token;
@@ -149,11 +160,16 @@ try {
     inventoryId = `HTINV-${randomUUID()}`;
     itemCode = `HTTEST-${randomUUID().slice(0, 8)}`;
     itemName = `Isolated HT component ${itemCode}`;
+    unrelatedItemCode = `HTOTHER-${randomUUID().slice(0, 8)}`;
     await pool.query(
         "INSERT INTO module_records(storage_key,record_id,data,version,updated_at,updated_by) VALUES('inventoryItems',$1,$2::jsonb,1,now(),'integration-test')", [inventoryId, JSON.stringify({ id: inventoryId, itemCode, itemName, currentQty: 20, reservedQty: 0 })]
     );
     await pool.query(
-        "INSERT INTO inventory_items(item_code,material_name,category,unit,current_qty,unit_price,payload) VALUES($1,$2,'Raw Material','Nos',20,10,$3::jsonb)", [itemCode, itemName, JSON.stringify({ integrationFixture: true })]
+        "INSERT INTO inventory_items(item_code,material_name,category,unit,current_qty,unit_price,payload) VALUES($1,$2,'Raw Material','Nos',20,10,$3::jsonb)", [itemCode, itemName, JSON.stringify({ integrationFixture: true, description: 'Isolated material description' })]
+    );
+    await pool.query(
+        "INSERT INTO inventory_items(item_code,material_name,category,unit,current_qty,unit_price,payload) VALUES($1,'Unrelated inventory fixture','Raw Material','Nos',50,10,'{}'::jsonb)",
+        [unrelatedItemCode]
     );
 
     /* ---------------- Production requirements ---------------- */
@@ -377,7 +393,14 @@ try {
             machineProcess: { status: 'Completed' }
         },
         qualityControl: { finalQC: { disposition: 'Pass', acceptedQty: 15, reworkQty: 0, scrapQty: 0 } },
-        processes: [{ process: 'Turning', status: 'Completed', machineId: 'M-TEST', machineName: 'CNC-TEST', operatorId: 'E-TEST', operatorName: 'Test Operator', plannedQty: 20, outputQty: 20, required: true }]
+        processes: [
+            { id: 'route-op-10', process: 'Turning / Facing (CNC / Lathe)', operationKey: 'turning', status: 'Completed', machineId: 'M-ROUTE-10', machineName: 'CNC Turning Machine 10', machineSnapshot: { id: 'M-ROUTE-10', machineId: 'M-ROUTE-10', name: 'CNC Turning Machine 10', type: 'CNC', workCenter: 'Turning', location: 'Production', status: 'Active' }, operatorId: 'E-10', operator: 'Operator 10', inputQty: '20', outputQty: '18', notes: 'Turning notes', required: false },
+            { id: 'route-op-20', process: 'Milling / Grinding', operationKey: 'millingGrinding', status: 'Completed', machineId: 'M-ROUTE-20', machineName: 'CNC Turning Machine 20', machineSnapshot: { id: 'M-ROUTE-20', machineId: 'M-ROUTE-20', name: 'CNC Turning Machine 20', type: 'CNC', workCenter: 'Milling', location: 'Production', status: 'Active' }, operatorId: 'E-20', operator: 'Operator 20', inputQty: '18', outputQty: '17', notes: 'Milling notes', required: false },
+            { id: 'route-op-30', process: 'Drilling / Reaming / Tapping', status: 'Completed', machineId: 'M-ROUTE-30', machineName: 'Drill 30', machineSnapshot: { id: 'M-ROUTE-30', machineId: 'M-ROUTE-30', name: 'Drill 30', type: 'Drill', workCenter: 'Drilling', location: 'Production', status: 'Active' }, operatorId: 'E-30', operator: 'Operator 30', inputQty: '17', outputQty: '16', required: false },
+            { id: 'route-op-40', process: 'Wire Cutting / Sparking (EDM)', status: 'Completed', machineId: 'M-ROUTE-40', machineName: 'EDM 40', machineSnapshot: { id: 'M-ROUTE-40', machineId: 'M-ROUTE-40', name: 'EDM 40', type: 'EDM', workCenter: 'Wire Cut', location: 'Production', status: 'Active' }, operatorId: 'E-40', operator: 'Operator 40', inputQty: '16', outputQty: '15', required: false },
+            { id: 'route-op-50', process: 'Deburring / Chamfering', status: 'Completed', machineId: 'M-ROUTE-50', machineName: 'Deburring 50', machineSnapshot: { id: 'M-ROUTE-50', machineId: 'M-ROUTE-50', name: 'Deburring 50', type: 'Deburring', workCenter: 'Finishing', location: 'Production', status: 'Active' }, operatorId: 'E-50', operator: 'Operator 50', inputQty: '15', outputQty: '14', required: false },
+            { id: 'route-op-60', process: 'Heat Treatment', status: 'Completed', machineId: '', machineName: '', machineSnapshot: null, operatorId: 'E-60', operator: 'Operator 60', inputQty: '14', outputQty: '14', required: false }
+        ]
     };
     const cardToken = randomUUID();
     const cardCreate = await api('/api/production/job-cards', {
@@ -403,11 +426,132 @@ try {
     assert(snapshotItems.body.items.length === 1 && Number(snapshotItems.body.items[0].required_qty) === 2 &&
         snapshotItems.body.items[0].bom_number === bomNumber,
         'Job Card material requirements are copied into PostgreSQL snapshot rows');
+    const productionSnapshot = await api(`/api/production/job-cards/${encodeURIComponent(jobCardNumber)}/items`, {}, productionToken, 'Production Department');
+    assert(productionSnapshot.status === 200 &&
+        productionSnapshot.body.items[0].inventoryItemFound === true &&
+        productionSnapshot.body.items[0].inventoryDescription === 'Isolated material description' &&
+        productionSnapshot.body.items[0].availableQty === 20,
+        'Production can read linked Job Card material descriptions and availability through the scoped snapshot');
+    const managerSnapshot = await api(`/api/production/job-cards/${encodeURIComponent(jobCardNumber)}/items`, {}, productionManagerToken, 'Production Department');
+    assert(managerSnapshot.status === 200 && managerSnapshot.body.items[0].inventoryDescription === 'Isolated material description',
+        'Production Manager can read the Job Card BOM and material snapshot');
+
+    materialRequestNumber = `MR-PROD-${randomUUID()}`;
+    unrelatedMaterialRequestNumber = `MR-OTHER-${randomUUID()}`;
+    await pool.query(
+        `INSERT INTO material_requests(mr_number,mr_date,department,requested_by,status,job_card_number,project_id,payload)
+         VALUES($1,$2,'Production','Integration Test','Pending Store',$3,$4,$5::jsonb)`,
+        [materialRequestNumber, today, jobCardNumber, cardData.projectId.toUpperCase(), JSON.stringify({
+            mrNumber: materialRequestNumber, jobCardNumber, projectId: cardData.projectId.toUpperCase(),
+            status: 'Pending Store', items: []
+        })]
+    );
+    await pool.query(
+        `INSERT INTO material_request_items(mr_number,line_number,material_id,material_name,required_qty,unit)
+         VALUES($1,1,$2,$3,3,'Nos')`,
+        [materialRequestNumber, itemCode, itemName]
+    );
+    await pool.query(
+        `INSERT INTO material_requests(mr_number,mr_date,department,requested_by,status,job_card_number,project_id,payload)
+         VALUES($1,$2,'Production','Integration Test','Pending Store',$3,'UNRELATED-PROJECT',$4::jsonb)`,
+        [unrelatedMaterialRequestNumber, today, `JC-UNRELATED-${randomUUID()}`, JSON.stringify({
+            mrNumber: unrelatedMaterialRequestNumber, projectId: 'UNRELATED-PROJECT', status: 'Pending Store'
+        })]
+    );
+    await pool.query(
+        `INSERT INTO material_request_items(mr_number,line_number,material_id,material_name,required_qty,unit)
+         VALUES($1,1,$2,'Unrelated inventory fixture',9,'Nos')`,
+        [unrelatedMaterialRequestNumber, unrelatedItemCode]
+    );
+    const scopedInventory = await api(
+        `/api/production/job-cards/${encodeURIComponent(jobCardNumber)}/material-inventory`,
+        {}, productionToken, 'Production Department'
+    );
+    assert(scopedInventory.status === 200 && scopedInventory.body.records.length === 1 &&
+        scopedInventory.body.records[0].itemCode === itemCode &&
+        scopedInventory.body.records[0].currentQty === 20,
+        'Production material inventory read is limited to material linked to this Job Card and project',
+        JSON.stringify(scopedInventory));
+    const managerScopedInventory = await api(
+        `/api/production/job-cards/${encodeURIComponent(jobCardNumber)}/material-inventory`,
+        {}, productionManagerToken, 'Production Department'
+    );
+    assert(managerScopedInventory.status === 200 && managerScopedInventory.body.records.length === 1 &&
+        managerScopedInventory.body.records[0].itemCode === itemCode,
+        'Production Manager receives only inventory records linked to the Job Card');
+    const storeSnapshot = await api(`/api/production/job-cards/${encodeURIComponent(jobCardNumber)}/items`, {}, storeToken, 'Store Department');
+    assert(storeSnapshot.status === 200 && storeSnapshot.body.items.length === 1,
+        'Store retains authorized read access to Job Card material requirements');
+    const adminSnapshot = await api(`/api/production/job-cards/${encodeURIComponent(jobCardNumber)}/items`, {}, token, 'Admin');
+    assert(adminSnapshot.status === 200 && adminSnapshot.body.items.length === 1,
+        'Admin retains authorized read access to Job Card material requirements');
+    const fullInventoryDenied = await api('/api/inventory/items', {}, productionToken, 'Production Department');
+    assert(fullInventoryDenied.status === 403 &&
+        fullInventoryDenied.body.error === 'Your department role does not allow Inventory reads.',
+        'Production still cannot read the unrestricted Inventory list');
+    const productionInventoryWriteDenied = await api('/api/inventory/adjustments', {
+        method: 'POST',
+        body: JSON.stringify({ itemCode, quantity: 1, reason: 'permission regression test' })
+    }, productionManagerToken, 'Production Department');
+    assert(productionInventoryWriteDenied.status === 403,
+        'Production cannot modify Inventory quantities without the separate inventory.adjust permission');
+    const storeInventoryAllowed = await api('/api/inventory/items', {}, storeToken, 'Store Department');
+    assert(storeInventoryAllowed.status === 200, 'Store retains its existing Inventory read permission');
+    const adminInventoryAllowed = await api('/api/inventory/items', {}, token, 'Admin');
+    assert(adminInventoryAllowed.status === 200, 'Admin retains Inventory read access');
+    const unauthorizedMaterialInventory = await api(
+        `/api/production/job-cards/${encodeURIComponent(jobCardNumber)}/material-inventory`,
+        {}, salesToken, 'Sales Department'
+    );
+    assert(unauthorizedMaterialInventory.status === 403,
+        'Roles without Job Card read permission cannot access Job Card material inventory');
     const detailRead = await api(`/api/production/job-cards/${encodeURIComponent(jobCardNumber)}`);
     assert(detailRead.status === 200 && detailRead.body.record.jobCardNumber === jobCardNumber &&
         detailRead.body.record.projectId === cardData.projectId.toUpperCase() && detailRead.body.record.salesOrderRef === cardData.soNumber &&
         detailRead.body.record.bomNumber === bomNumber && detailRead.body.record.qualityControl.finalQC.disposition === 'Pass',
         'Detail lookup returns the exact PostgreSQL Job Card identity, links, BOM and QC data');
+    assert(detailRead.body.record.processes.length === 6 &&
+        detailRead.body.record.processes.slice(0, 5).every((operation, index) =>
+            operation.id === `route-op-${(index + 1) * 10}` &&
+            Number.isInteger(operation.operationId) &&
+            operation.machineId === `M-ROUTE-${(index + 1) * 10}` &&
+            operation.machineSnapshot?.machineId === operation.machineId
+        ) &&
+        detailRead.body.record.processes[5].machineId === '',
+    'Reload restores five separate machine IDs and one explicit unassigned operation from PostgreSQL');
+    const operationRowsBefore = await pool.query(
+        "SELECT id,payload->>'id' AS route_id FROM job_card_operations WHERE job_card_number=$1 ORDER BY sequence_number",
+        [jobCardNumber]
+    );
+    const changedProcesses = detailRead.body.record.processes.map((operation) => operation.id === 'route-op-20'
+        ? {
+            ...operation,
+            machineId: 'M-ROUTE-20B',
+            machineName: 'Replacement Milling Machine 20',
+            machineSnapshot: { id: 'M-ROUTE-20B', machineId: 'M-ROUTE-20B', name: 'Replacement Milling Machine 20', type: 'CNC', workCenter: 'Milling', location: 'Production', status: 'Active' }
+        }
+        : operation);
+    const machineUpdate = await api(`/api/production/job-cards/${encodeURIComponent(jobCardNumber)}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+            version: detailRead.body.record.version,
+            data: { ...detailRead.body.record, processes: changedProcesses }
+        })
+    });
+    assert(machineUpdate.status === 200, 'A machine change is accepted for the exact stable routing operation', JSON.stringify(machineUpdate));
+    const afterMachineReload = await getCard(jobCardNumber);
+    const operationRowsAfter = await pool.query(
+        "SELECT id,payload->>'id' AS route_id FROM job_card_operations WHERE job_card_number=$1 ORDER BY sequence_number",
+        [jobCardNumber]
+    );
+    assert(afterMachineReload.processes.find((operation) => operation.id === 'route-op-20')?.machineId === 'M-ROUTE-20B' &&
+        afterMachineReload.processes.filter((operation) => operation.id !== 'route-op-20')
+            .every((operation, index) => operation.machineId === detailRead.body.record.processes.filter((original) => original.id !== 'route-op-20')[index].machineId) &&
+        afterMachineReload.processes.find((operation) => operation.id === 'route-op-20')?.operatorId === 'E-20' &&
+        afterMachineReload.processes.find((operation) => operation.id === 'route-op-20')?.notes === 'Milling notes' &&
+        operationRowsAfter.rows.length === operationRowsBefore.rows.length &&
+        operationRowsAfter.rows.every((row, index) => row.id === operationRowsBefore.rows[index].id && row.route_id === operationRowsBefore.rows[index].route_id),
+    'Changing one machine persists after reload, preserves other operation data, and updates existing PostgreSQL rows without duplicates');
     const missingDetail = await api(`/api/production/job-cards/${encodeURIComponent(`${jobCardNumber}-missing`)}`);
   assert(missingDetail.status === 404 && !missingDetail.body.record,
     'Missing Job Card detail lookup does not substitute another record');
@@ -596,6 +740,11 @@ try {
       await pool.query('DELETE FROM purchase_indents WHERE indent_number=$1', [linkedIndentNumber]);
     }
     if (numbers.length) {
+      if (materialRequestNumber || unrelatedMaterialRequestNumber) {
+        const requestNumbers = [materialRequestNumber, unrelatedMaterialRequestNumber].filter(Boolean);
+        await pool.query('DELETE FROM material_request_items WHERE mr_number=ANY($1::text[])', [requestNumbers]);
+        await pool.query('DELETE FROM material_requests WHERE mr_number=ANY($1::text[])', [requestNumbers]);
+      }
       await pool.query('DELETE FROM job_card_items WHERE job_card_number = ANY($1)', [numbers]);
       await pool.query('DELETE FROM production_operation_entries WHERE job_card_number = ANY($1)', [numbers]);
       await pool.query('DELETE FROM production_entries WHERE job_card_number = ANY($1)', [numbers]);
@@ -621,6 +770,7 @@ try {
         [itemCode]);
     }
     if (itemCode) await pool.query('DELETE FROM inventory_items WHERE item_code=$1', [itemCode]);
+    if (unrelatedItemCode) await pool.query('DELETE FROM inventory_items WHERE item_code=$1', [unrelatedItemCode]);
     if (inventoryId) await pool.query("DELETE FROM module_records WHERE storage_key='inventoryItems' AND record_id=$1", [inventoryId]);
     if (testEmployees.length) {
       await pool.query('DELETE FROM erp_sessions WHERE lower(email)=ANY($1::text[])', [testEmployees.map((employee) => employee.email.toLowerCase())]);

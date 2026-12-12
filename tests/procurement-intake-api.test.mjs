@@ -25,6 +25,9 @@ let stockFixtureMaterialCode = '';
 let stockFixtureItemRecordId = '';
 let primaryReceiptNumber = '';
 let primarySupplierInvoiceId = '';
+const replacementReceiptIds = [];
+let replacementPOState = null;
+let replacementPOAuditMax = 0;
 let phase4POIds = [];
 let phase4ReceiptIds = [];
 let phase4InvoiceIds = [];
@@ -160,13 +163,19 @@ try {
   const receiptNumber = (await call('/api/material-receipts/sequences/next')).body.number;
   primaryReceiptNumber = receiptNumber;
   const receiptInvoiceNo = `TAX-T${Date.now()}`;
-  const materialReceipt = { receiptNumber, poNumber, invoiceNumber: receiptInvoiceNo, invoiceDate: '2026-11-25', vendor: 'Test Supplier', status: 'Received / Awaiting Quality Check', items: [{ materialCode: stockFixtureMaterialCode, materialName: 'Alloy Bar', unit: 'kg', orderedQty: 5, receivedQty: 5, batchNumber: 'LOT-T-01' }], history: [] };
+  const materialReceipt = { receiptNumber, poNumber, invoiceNumber: receiptInvoiceNo, invoiceDate: '2026-11-25', vendor: 'Test Supplier', status: 'Received / Awaiting Quality Check', items: [
+    { materialCode: stockFixtureMaterialCode, materialName: 'Alloy Bar', unit: 'kg', orderedQty: 5, receivedQty: 2, batchNumber: 'BATCH-T-01A', lotNumber: 'LOT-T-01A' },
+    { materialCode: stockFixtureMaterialCode, materialName: 'Alloy Bar', unit: 'kg', orderedQty: 5, receivedQty: 3, batchNumber: 'BATCH-T-01B', lotNumber: 'LOT-T-01B' }
+  ], history: [] };
   const receiptToken = `receipt:${Date.now()}:token`;
   const receiptCreates = await Promise.all([1, 2].map(() => call('/api/material-receipts', { method: 'POST', body: JSON.stringify({ data: materialReceipt, createToken: receiptToken }) })));
-  const receiptLineDb = await pool.query('SELECT material_code,received_qty FROM material_receipt_items WHERE receipt_number=$1 ORDER BY line_number', [receiptNumber]);
+  const receiptLineDb = await pool.query('SELECT material_code,received_qty,batch_number,lot_number,line_number FROM material_receipt_items WHERE receipt_number=$1 ORDER BY line_number', [receiptNumber]);
   check(/^REC-\d+$/.test(receiptNumber) && receiptCreates.some((result) => result.status === 201 && result.body.record.version === 1), 'reserves the existing REC numbering format and creates the confirmed PostgreSQL Material Receipt');
   check(receiptCreates.length === 2 && receiptCreates.every((result) => [200, 201].includes(result.status)) && receiptCreates.filter((result) => result.status === 200 && result.body.duplicate).length === 1, 'concurrent Material Receipt retries create one PostgreSQL record and return the same record idempotently');
-  check(receiptLineDb.rowCount === 1 && receiptLineDb.rows[0].material_code === stockFixtureMaterialCode && Number(receiptLineDb.rows[0].received_qty) === 5, 'stores receipt material lines as normalized PostgreSQL rows');
+  check(receiptLineDb.rowCount === 2 && receiptLineDb.rows.every((row) => row.material_code === stockFixtureMaterialCode) &&
+    Number(receiptLineDb.rows[0].received_qty) === 2 && receiptLineDb.rows[0].lot_number === 'LOT-T-01A' &&
+    Number(receiptLineDb.rows[1].received_qty) === 3 && receiptLineDb.rows[1].lot_number === 'LOT-T-01B',
+  'stores each received lot and its quantity as a separate normalized PostgreSQL line');
   const excessReceipt = await call('/api/material-receipts', { method: 'POST', body: JSON.stringify({ data: { ...materialReceipt, receiptNumber: `REC-EXCESS-${Date.now()}`, invoiceNumber: `TAX-EXCESS-${Date.now()}`, items: [{ ...materialReceipt.items[0], receivedQty: 1 }] }, createToken: `receipt-excess:${Date.now()}` }) });
   check(excessReceipt.status === 409, 'rejects receipt quantities that exceed the Purchase Order quantity');
   const editReceipt = await call(`/api/material-receipts/${receiptNumber}`, { method: 'PUT', body: JSON.stringify({ version: 1, data: { ...materialReceipt, remarks: 'Edited in PostgreSQL' } }) });
@@ -175,27 +184,66 @@ try {
   check(editReceipt.status === 200 && editReceipt.body.record.version === 2 && staleReceipt.status === 409 && readReceipt.status === 200 && readReceipt.body.record.remarks === 'Edited in PostgreSQL', 'versions Material Receipt updates and rejects stale edits');
   const receiptList = await call('/api/material-receipts');
   check(receiptList.status === 200 && receiptList.body.records.some((item) => item.receiptNumber === receiptNumber && item.version === 2), 'lists the authoritative PostgreSQL Material Receipts');
+  await pool.query(
+    "UPDATE material_receipts SET payload=jsonb_set(payload,'{items,0}',(payload->'items'->0)-'lotNumber') WHERE receipt_number=$1",
+    [receiptNumber]
+  );
+  const receiptWithNormalizedLot = await call(`/api/material-receipts/${receiptNumber}`);
+  const hydratedReceiptLine = receiptWithNormalizedLot.body.record?.items?.[0];
+  const hydratedReceiptLine2 = receiptWithNormalizedLot.body.record?.items?.[1];
+  const receiptListWithNormalizedLot = await call('/api/material-receipts');
+  const qualityQueueReceipt = receiptListWithNormalizedLot.body.records?.find((item) => item.receiptNumber === receiptNumber);
+  const qualityQueueLine = qualityQueueReceipt?.items?.[0];
+  check(receiptWithNormalizedLot.status === 200 && hydratedReceiptLine?.lotNumber === 'LOT-T-01A' && hydratedReceiptLine?.receiptLineNumber === 1 &&
+    hydratedReceiptLine2?.lotNumber === 'LOT-T-01B' && hydratedReceiptLine2?.receiptLineNumber === 2 &&
+    Number(hydratedReceiptLine.receivedQty) === 2 && hydratedReceiptLine.poNumber === poNumber,
+  'receipt detail hydrates each Store-entered Lot No, quantity and line reference from normalized PostgreSQL rows');
+  check(receiptListWithNormalizedLot.status === 200 && qualityQueueLine?.lotNumber === 'LOT-T-01A' &&
+    qualityQueueLine?.receiptNumber === receiptNumber && qualityQueueLine?.poNumber === poNumber &&
+    qualityQueueLine?.receiptLineNumber === 1 && qualityQueueLine?.materialCode === stockFixtureMaterialCode &&
+    Number(qualityQueueLine?.receivedQty) === 2 && qualityQueueReceipt.items[1]?.lotNumber === 'LOT-T-01B',
+  'the Quality Checks list endpoint returns authoritative receipt metadata and a distinct Lot No for each line');
   const existingStockCode = await pool.query("SELECT record_id FROM module_records WHERE storage_key='inventoryItems' AND lower(data->>'itemCode')=lower($1)", [stockFixtureMaterialCode]);
   if (existingStockCode.rowCount) throw new Error('Refusing to mutate a pre-existing inventory code fixture.');
   stockQCNumber = `QC-RECEIPT-T${Date.now()}`;
-  const qcRecord = { qcNumber: stockQCNumber, source: 'Material Receipt', inspectionType: 'Material Receipt Inspection', receiptNumber, poNumber, vendor: 'Test Supplier', status: 'Partially Approved', inspectionDate: '2026-11-25', inspector: 'Test Quality', items: [{ materialCode: stockFixtureMaterialCode, materialName: 'Alloy Bar', unit: 'kg', receivedQty: 5, acceptedQty: 3, rejectedQty: 2, reworkQty: 0, batchNumber: 'LOT-T-01', result: 'Partially Accepted' }], history: [] };
+  const qcLine = { ...hydratedReceiptLine, acceptedQty: 1, rejectedQty: 1, reworkQty: 0, result: 'Partially Accepted' };
+  const qcLine2 = { ...hydratedReceiptLine2, acceptedQty: 2, rejectedQty: 1, reworkQty: 0, result: 'Partially Accepted' };
+  const qcRecord = { qcNumber: stockQCNumber, source: 'Material Receipt', inspectionType: 'Material Receipt Inspection', receiptNumber, poNumber, vendor: 'Test Supplier', status: 'Partially Approved', inspectionDate: '2026-11-25', inspector: 'Test Quality', items: [qcLine, qcLine2], history: [] };
   const invalidQC = await call(`/api/material-receipts/${receiptNumber}/quality-check`, { method: 'PUT', body: JSON.stringify({ version: 0, data: { ...qcRecord, items: [{ ...qcRecord.items[0], receivedQty: 6, acceptedQty: 4, rejectedQty: 2 }] } }) });
   check(invalidQC.status === 409, 'rejects inspection quantity greater than the normalized received receipt line');
+  const wrongLotQC = await call(`/api/material-receipts/${receiptNumber}/quality-check`, { method: 'PUT', body: JSON.stringify({ version: 0, data: { ...qcRecord, items: [{ ...qcLine, lotNumber: 'WRONG-LOT' }] } }) });
+  check(wrongLotQC.status === 409, 'rejects a Quality Check line whose lot does not match its referenced receipt line');
   const saveReceiptQC = await call(`/api/material-receipts/${receiptNumber}/quality-check`, { method: 'PUT', body: JSON.stringify({ version: 0, data: qcRecord }) });
-  const receiptQCItems = await pool.query('SELECT material_code,received_qty,accepted_qty,rejected_qty FROM material_receipt_inspection_items WHERE qc_number=$1', [stockQCNumber]);
+  const receiptQCItems = await pool.query("SELECT material_code,received_qty,accepted_qty,rejected_qty,receipt_line_number,payload->>'lotNumber' AS lot_number FROM material_receipt_inspection_items WHERE qc_number=$1 ORDER BY receipt_line_number", [stockQCNumber]);
   const receiptAfterQC = await pool.query('SELECT payload->>\'qcNumber\' AS qc,payload->>\'qcStatus\' AS status,version FROM material_receipts WHERE receipt_number=$1', [receiptNumber]);
-  check(saveReceiptQC.status === 201 && saveReceiptQC.body.record.version === 1 && receiptQCItems.rowCount === 1 && Number(receiptQCItems.rows[0].accepted_qty) === 3 && Number(receiptQCItems.rows[0].rejected_qty) === 2 && receiptAfterQC.rows[0]?.qc === stockQCNumber && receiptAfterQC.rows[0]?.status === 'Partially Approved', 'persists receipt inspection and accepted/rejected quantities transactionally');
+  check(saveReceiptQC.status === 201 && saveReceiptQC.body.record.version === 1 && receiptQCItems.rowCount === 2 &&
+    Number(receiptQCItems.rows[0].accepted_qty) === 1 && Number(receiptQCItems.rows[0].rejected_qty) === 1 &&
+    Number(receiptQCItems.rows[0].receipt_line_number) === 1 && receiptQCItems.rows[0].lot_number === 'LOT-T-01A' &&
+    Number(receiptQCItems.rows[1].accepted_qty) === 2 && Number(receiptQCItems.rows[1].rejected_qty) === 1 &&
+    Number(receiptQCItems.rows[1].receipt_line_number) === 2 && receiptQCItems.rows[1].lot_number === 'LOT-T-01B' &&
+    receiptAfterQC.rows[0]?.qc === stockQCNumber && receiptAfterQC.rows[0]?.status === 'Partially Approved',
+  'persists separate inspection results against each receipt line and Store Lot No');
   const retryReceiptQC = await call(`/api/material-receipts/${receiptNumber}/quality-check`, { method: 'PUT', body: JSON.stringify({ version: 0, data: qcRecord }) });
   const staleReceiptQC = await call(`/api/material-receipts/${receiptNumber}/quality-check`, { method: 'PUT', body: JSON.stringify({ version: 0, data: { ...qcRecord, remarks: 'stale update' } }) });
   const receiptQCList = await call('/api/material-receipt-quality-checks');
-  if (!(retryReceiptQC.status === 200 && retryReceiptQC.body.duplicate && staleReceiptQC.status === 409 && receiptQCList.status === 200 && receiptQCList.body.records.some((row) => row.qcNumber === stockQCNumber && row.version === 1))) console.log('Receipt QC diagnostic:', JSON.stringify({ retryReceiptQC, staleReceiptQC, receiptQCList }));
-  check(retryReceiptQC.status === 200 && retryReceiptQC.body.duplicate && staleReceiptQC.status === 409 && receiptQCList.status === 200 && receiptQCList.body.records.some((row) => row.qcNumber === stockQCNumber && row.version === 1), 'makes initial receipt inspection retry idempotent, rejects stale edit, and lists PostgreSQL inspections');
+  const listedReceiptQC = receiptQCList.body.records?.find((row) => row.qcNumber === stockQCNumber);
+  if (!(retryReceiptQC.status === 200 && retryReceiptQC.body.duplicate && staleReceiptQC.status === 409 && receiptQCList.status === 200 &&
+    listedReceiptQC?.version === 1 && listedReceiptQC?.items?.[0]?.receiptLineNumber === 1 && listedReceiptQC?.items?.[0]?.lotNumber === 'LOT-T-01A' &&
+    listedReceiptQC?.items?.[1]?.receiptLineNumber === 2 && listedReceiptQC?.items?.[1]?.lotNumber === 'LOT-T-01B')) console.log('Receipt QC diagnostic:', JSON.stringify({ retryReceiptQC, staleReceiptQC, receiptQCList }));
+  check(retryReceiptQC.status === 200 && retryReceiptQC.body.duplicate && staleReceiptQC.status === 409 && receiptQCList.status === 200 &&
+    listedReceiptQC?.version === 1 && listedReceiptQC?.items?.[0]?.receiptLineNumber === 1 && listedReceiptQC?.items?.[0]?.lotNumber === 'LOT-T-01A' &&
+    listedReceiptQC?.items?.[1]?.receiptLineNumber === 2 && listedReceiptQC?.items?.[1]?.lotNumber === 'LOT-T-01B',
+  'refresh lists PostgreSQL inspection with both original receipt lines and Lot Nos');
   const stockBefore = await pool.query("SELECT data->>'currentQty' AS qty FROM module_records WHERE storage_key='inventoryItems' AND lower(data->>'itemCode')=lower($1)", [stockFixtureMaterialCode]);
   const stockPosts = await Promise.all([1, 2].map(() => call(`/api/material-receipt-quality-checks/${stockQCNumber}/post-stock`, { method: 'POST', body: '{}' })));
-  const stockMovementRows = await pool.query('SELECT receipt_number,qc_number,quantity,balance_before,balance_after FROM receipt_stock_movements WHERE qc_number=$1', [stockQCNumber]);
+  const stockMovementRows = await pool.query('SELECT receipt_number,qc_number,line_number,lot_number,quantity,balance_before,balance_after FROM receipt_stock_movements WHERE qc_number=$1 ORDER BY line_number', [stockQCNumber]);
   const stockAfter = await pool.query("SELECT data->>'currentQty' AS qty FROM module_records WHERE storage_key='inventoryItems' AND lower(data->>'itemCode')=lower($1)", [stockFixtureMaterialCode]);
   const stockAudit = await pool.query("SELECT count(*)::int AS n FROM receipt_stock_movement_audit a JOIN receipt_stock_movements m ON m.id=a.movement_id WHERE m.qc_number=$1", [stockQCNumber]);
-  const stockPostOk = stockPosts.every((result) => [200, 201].includes(result.status)) && stockPosts.filter((result) => result.body.duplicate).length === 1 && stockMovementRows.rowCount === 1 && Number(stockMovementRows.rows[0].quantity) === 3 && Number(stockAfter.rows[0]?.qty) - Number(stockBefore.rows[0]?.qty || 0) === 3 && stockAudit.rows[0].n === 1;
+  const stockPostOk = stockPosts.every((result) => [200, 201].includes(result.status)) &&
+    stockPosts.filter((result) => result.body.duplicate).length === 1 && stockMovementRows.rowCount === 2 &&
+    Number(stockMovementRows.rows[0].line_number) === 1 && stockMovementRows.rows[0].lot_number === 'LOT-T-01A' && Number(stockMovementRows.rows[0].quantity) === 1 &&
+    Number(stockMovementRows.rows[1].line_number) === 2 && stockMovementRows.rows[1].lot_number === 'LOT-T-01B' && Number(stockMovementRows.rows[1].quantity) === 2 &&
+    Number(stockAfter.rows[0]?.qty) - Number(stockBefore.rows[0]?.qty || 0) === 3 && stockAudit.rows[0].n === 2;
   if (!stockPostOk) console.log('Receipt stock diagnostic:', JSON.stringify({ stockPosts, stockMovementRows: stockMovementRows.rows, stockBefore: stockBefore.rows, stockAfter: stockAfter.rows, stockAudit: stockAudit.rows }));
   check(stockPostOk, 'posts only accepted quantity once under concurrent retries with a linked ledger and audit');
   const receiptPreview = await call('/api/material-receipts/migration-preview');
@@ -389,8 +437,81 @@ try {
   const repeatShortClose = await call(`/api/procurement/purchase-orders/${shortClosePOId}/short-close`, { method: 'POST', body: JSON.stringify({ version: Number(afterShortClose.version), reason: 'Vendor unable to supply', remarks: 'Duplicate short close' }) });
   check(importShortClosePO.status === 200 && Number(beforeShortClose.progress?.pending) === 3 && shortClose.status === 200 && afterShortClose.status === 'Closed' && afterShortClose.detail_status === 'Closed' && Number(afterShortClose.progress?.ordered) === 3 && Number(afterShortClose.progress?.pending) === 3 && Number(afterShortClose.closure?.shortClosedQty) === 3 && afterShortClose.closure?.lines?.length === 1 && shortCloseAudit.rows[0].n === 1 && repeatShortClose.status === 409, 'short-closes unreceived balance transactionally, preserves ordered/receipt quantities, audits the approval and rejects an already closed order');
   console.log(`\n${checks} checks passed; 0 failed. Database verified before writes: vyavastha_test.`);
+  const replacementState = await pool.query(
+    'SELECT payload,status,version,updated_at,updated_by FROM purchase_orders WHERE po_number=$1',
+    [poNumber]
+  );
+  replacementPOState = replacementState.rows[0] || null;
+  replacementPOAuditMax = Number((await pool.query(
+    'SELECT COALESCE(max(id),0) AS id FROM purchase_order_audit WHERE po_number=$1',
+    [poNumber]
+  )).rows[0]?.id || 0);
+  const replacementRecord = async (sourceLineNumber, quantity, tag) => {
+    const receiptId = (await call('/api/material-receipts/sequences/next?replacement=true')).body.number;
+    const record = {
+      receiptNumber: receiptId,
+      poNumber,
+      invoiceNumber: `TAX-REPLACEMENT-${tag}-${Date.now()}`,
+      invoiceDate: '2026-11-25',
+      vendor: 'Test Supplier',
+      status: 'Received / Awaiting Quality Check',
+      isReplacement: true,
+      receiptType: 'Replacement Receipt',
+      rejectionNumber: `RRN-${stockQCNumber}`,
+      replacementForQc: stockQCNumber,
+      originalQcNumber: stockQCNumber,
+      originalReceiptNumber: primaryReceiptNumber,
+      replacementReportProjected: true,
+      items: [{
+        materialCode: stockFixtureMaterialCode,
+        materialName: 'Alloy Bar',
+        unit: 'kg',
+        orderedQty: 5,
+        receivedQty: quantity,
+        replacementForReceiptLineNumber: sourceLineNumber
+      }]
+    };
+    const result = await call('/api/material-receipts', {
+      method: 'POST',
+      body: JSON.stringify({ data: record, createToken: `replacement:${tag}:${Date.now()}` })
+    });
+    if (result.status === 201) replacementReceiptIds.push(receiptId);
+    return { result, receiptId };
+  };
+  const overFirstRejectedLine = await replacementRecord(1, 2, 'OVER-LINE-1');
+  check(overFirstRejectedLine.result.status === 409 && /outstanding rejected quantity 1/.test(overFirstRejectedLine.result.body.error || ''),
+    'PostgreSQL replacement validation caps each QC receipt line independently');
+  const firstReplacementLine = await replacementRecord(1, 1, 'LINE-1');
+  const firstReplacementItems = await pool.query(
+    'SELECT payload->>\'replacementForReceiptLineNumber\' AS source_line FROM material_receipt_items WHERE receipt_number=$1',
+    [firstReplacementLine.receiptId]
+  );
+  check(firstReplacementLine.result.status === 201 && firstReplacementItems.rows[0]?.source_line === '1',
+    'creates a QC-projected replacement linked to the exact original receipt line');
+  const duplicateFirstReplacementLine = await replacementRecord(1, 1, 'DUP-LINE-1');
+  check(duplicateFirstReplacementLine.result.status === 409 && /outstanding rejected quantity 0/.test(duplicateFirstReplacementLine.result.body.error || ''),
+    'prevents a second replacement from claiming an already replaced QC receipt line');
+  const secondReplacementLine = await replacementRecord(2, 1, 'LINE-2');
+  check(secondReplacementLine.result.status === 201,
+    'allows a different QC receipt line with its own independent rejected balance');
+  console.log(`\n${checks} checks completed, including QC-line replacement cap regressions.`);
 } finally {
   if (server) { server.kill(); await new Promise((resolve) => server.once('exit', resolve)); }
+  if (replacementReceiptIds.length) {
+    await pool.query('DELETE FROM material_receipt_audit WHERE receipt_number = ANY($1::text[])', [replacementReceiptIds]);
+    await pool.query('DELETE FROM material_receipt_items WHERE receipt_number = ANY($1::text[])', [replacementReceiptIds]);
+    await pool.query('DELETE FROM material_receipts WHERE receipt_number = ANY($1::text[])', [replacementReceiptIds]);
+    if (replacementPOState) {
+      await pool.query(
+        'UPDATE purchase_orders SET payload=$2::jsonb,status=$3,version=$4,updated_at=$5,updated_by=$6 WHERE po_number=$1',
+        [poNumber, JSON.stringify(replacementPOState.payload), replacementPOState.status, replacementPOState.version, replacementPOState.updated_at, replacementPOState.updated_by]
+      );
+      await pool.query(
+        'DELETE FROM purchase_order_audit WHERE po_number=$1 AND id>$2',
+        [poNumber, replacementPOAuditMax]
+      );
+    }
+  }
   if (primaryReceiptNumber && stockQCNumber && stockFixtureMaterialCode) {
     /* Remove only the uniquely prefixed rows created by this isolated run. */
     await pool.query('DELETE FROM receipt_stock_movement_audit WHERE movement_id IN (SELECT id FROM receipt_stock_movements WHERE qc_number=$1)', [stockQCNumber]);

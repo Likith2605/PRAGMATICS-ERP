@@ -167,6 +167,26 @@
   overflow-wrap: anywhere;
 }
 
+.vendor-quotation-page .vq-email-document-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 8px 0;
+  overflow-wrap: anywhere;
+}
+
+.vendor-quotation-page .vq-email-document-option input {
+  flex: 0 0 auto;
+  margin-top: 3px;
+}
+
+.vq-review-email-body {
+  margin: 8px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+}
+
 .vendor-quotation-page .vq-enquiry-table {
   min-width: 920px !important;
 }

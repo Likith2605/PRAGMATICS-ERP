@@ -273,7 +273,14 @@ export const pullRecordsFromServer = async(keys = MODULE_KEYS) => {
         for (const key of requested) {
             if (!canReadModule(key)) {
                 failedPulls.delete(key);
-                setStatus(key, { permissionDenied: true, connected: null, lastError: 'Not synchronized for the selected department role.', pending: 0 });
+                permissionDeniedKeys.delete(key);
+                setStatus(key, {
+                    accessSkipped: true,
+                    permissionDenied: false,
+                    connected: true,
+                    lastError: null,
+                    pending: 0
+                });
                 continue;
             }
             try {
@@ -282,6 +289,7 @@ export const pullRecordsFromServer = async(keys = MODULE_KEYS) => {
                 failedPulls.delete(key);
                 setStatus(key, {
                     connected: true,
+                    accessSkipped: false,
                     permissionDenied: false,
                     lastSyncAt: new Date().toISOString(),
                     pending: 0,
@@ -342,8 +350,14 @@ const computeDiff = (key, local) => {
             if (!seen.has(id)) deletes.push({ id, version: Number(versionMap[id] || 0) });
         }
     }
-    return { records, deletes };
+    const syncableRecords = key === 'qualityChecks'
+        ? filterReceiptQualityCheckResultsFromModuleSync(records)
+        : records;
+    return { records: syncableRecords, deletes };
 };
+
+export const filterReceiptQualityCheckResultsFromModuleSync = (records) =>
+    records.filter(({ data }) => !data?.receiptNumber || isPendingQualityCheckData(data));
 
 const deletionReasonsFor = (key) => {
     try {

@@ -109,7 +109,17 @@ const MachineSearchSelect = ({ value = null, onChange, placeholder = 'Search mac
   }, [value]);
 
   const choose = (m) => {
-    onChange({ machineId: m.machineId, name: m.name, type: m.type, workCenter: m.workCenter, location: m.location, department: m.department });
+    onChange({
+      id: m.id || m.machineId,
+      machineId: m.machineId,
+      name: m.name,
+      type: m.type,
+      workCenter: m.workCenter,
+      location: m.location,
+      department: m.department,
+      status: m.status || (m.active === false ? 'Inactive' : 'Active'),
+      active: m.active
+    });
     setQuery('');
     setOpen(false);
     if (inputRef.current) inputRef.current.focus();
@@ -212,6 +222,11 @@ const MachineSearchSelect = ({ value = null, onChange, placeholder = 'Search mac
             {!compact && (
               <span className="employee-selected-meta">
                 {value.type || ''} {value.workCenter ? `• ${value.workCenter}` : ''} {value.location ? `• ${value.location}` : ''}
+              </span>
+            )}
+            {value.status && value.status !== 'Active' && (
+              <span className="employee-selected-meta" role="status" style={{ color: '#b45309', fontWeight: 600 }}>
+                {value.status}
               </span>
             )}
           </div>

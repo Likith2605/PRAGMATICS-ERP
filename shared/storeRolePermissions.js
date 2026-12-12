@@ -3,6 +3,8 @@ export const STORE_MANAGER_PERMISSION_MATRIX = Object.freeze([
   'material_request.view',
   'material_request.create',
   'material_request.edit',
+  'material_request.submit',
+  'material_request.approve',
   'material_issue.view',
   'material_issue.create',
   'material_issue.confirm',

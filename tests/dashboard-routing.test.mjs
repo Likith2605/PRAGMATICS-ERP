@@ -22,6 +22,7 @@ const {
 const { getPermissionSet } = await import('../src/utils/permissions.js');
 const sidebarSource = await readFile(new URL('../src/components/Sidebar.jsx', import.meta.url), 'utf8');
 const appSource = await readFile(new URL('../src/App.jsx', import.meta.url), 'utf8');
+const salesDashboardCss = await readFile(new URL('../src/pages/sales-dashboard.css', import.meta.url), 'utf8');
 
 assert.doesNotMatch(sidebarSource, /Store Home/, 'Store Home is absent from sidebar labels and icon mapping');
 for (const storeEntry of ['Inventory', 'Items to Review', 'Purchase Indents', 'Material Receipts', 'Vendor Supplier Record', 'Debit Notes', 'Store Issues', 'HT Outsource', 'Material Returns', 'Inventory Transactions', 'Shelf Life / Expiry', 'Workflow Dashboard']) {
@@ -48,6 +49,44 @@ assert.equal(PURCHASE_DASHBOARD_LINK.path, '/workflow');
 assert.equal(PURCHASE_DASHBOARD_LINK.perm, 'purchase.order');
 assert.deepEqual(dashboardNavigationItemFor('Sales Department'), SALES_DASHBOARD_LINK);
 assert.deepEqual(dashboardNavigationItemFor('Admin'), ADMIN_DASHBOARD_LINK);
+const salesGroupStart = sidebarSource.indexOf("{ label: 'Sales',");
+const storeGroupStart = sidebarSource.indexOf("{ label: 'Store',", salesGroupStart);
+const salesGroupSource = sidebarSource.slice(salesGroupStart, storeGroupStart);
+assert.match(salesGroupSource, /items:\s*\[\s*SALES_DASHBOARD_LINK,\s*\{\s*label: 'Enquiry'/,
+  'Sales Dashboard is the first Sales submenu item');
+assert.match(sidebarSource, /\.filter\(\(item\) => item\.path !== SALES_DASHBOARD_LINK\.path\)/,
+  'Sales Dashboard standalone sidebar item is filtered out');
+assert.match(sidebarSource, /onClick=\{onToggle\}/);
+assert.match(sidebarSource, /aria-expanded=\{isOpen\}/,
+  'Sales group retains its expand/collapse control');
+assert.match(sidebarSource, /group\.items\.some\(\(item\) => location\.pathname === item\.path/,
+  'an active Sales route initializes and expands its group');
+assert.match(sidebarSource, /<NavLink to=\{path\} end=\{end\} className=\{\(\{ isActive \}\)/,
+  'active submenu links use exact NavLink matching');
+assert.match(sidebarSource, /group\.label === 'Sales' && !isSalesDept && !userAdmin && item\.path === SALES_DASHBOARD_LINK\.path/,
+  'Sales Dashboard submenu is available to Sales Department and Admin users only');
+assert.match(appSource, /<Route path="\/sales-dashboard" element=\{<Guard perm=\{\['sales\.enquiry', 'sales\.quotation', 'sales\.customer_order', 'sales_order\.view'\]\}><SalesDashboardPage \/><\/Guard>\} \/>/,
+  'Sales Dashboard route continues to reuse its existing page and role guard');
+for (const [roleKey, department] of [['admin', 'Admin'], ['sales_employee', 'Sales Department']]) {
+  localStorage.setItem('erp_auth', JSON.stringify({ isLoggedIn: true, roleKey, department }));
+  const permissions = getPermissionSet();
+  assert.ok(
+    ['sales.enquiry', 'sales.quotation', 'sales.customer_order', 'sales_order.view']
+      .some((permission) => permissions.includes('*') || permissions.includes(permission)),
+    `${roleKey} retains permission to open the Sales Dashboard`
+  );
+}
+const summaryCardStyles = [
+  ['1', '#eff6ff', '#d7e5f5'], ['2', '#fff9e9', '#efe3bd'],
+  ['3', '#eff8f1', '#d8e9dc'], ['4', '#f6f1fb', '#e5dcf0'],
+  ['5', '#fff5eb', '#f0dfcc'], ['6', '#fff1f4', '#efdce2']
+];
+for (const [position, background, border] of summaryCardStyles) {
+  assert.ok(salesDashboardCss.includes(`sales-summary-item:nth-child(${position}) { background: ${background}; border-color: ${border};`),
+    `summary card ${position} has its assigned pastel background and border`);
+}
+assert.match(salesDashboardCss, /@media \(max-width: 760px\)[\s\S]*sales-summary-grid/,
+  'summary cards retain responsive layout rules');
 
 const dashboardLinks = [
   ['admin', ADMIN_DASHBOARD_LINK],

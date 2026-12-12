@@ -292,7 +292,12 @@ const viewRequirement = async (client, row) => {
     remarks: row.remarks || '',
     version: Number(row.version),
     updatedAt: row.updated_at?.toISOString?.() || row.updated_at,
-    items: items.rows.map((item) => ({ ...(item.payload || {}), ...item, lineNumber: Number(item.line_number) }))
+    items: items.rows.map((item, index) => ({
+      ...(item.payload || {}),
+      ...item,
+      lineId: String(item.payload?.lineId || item.payload?.line_id || `REQ:${row.requirement_number}#${Number(item.line_number) || index + 1}`),
+      lineNumber: Number(item.line_number) || index + 1
+    }))
   };
 };
 
@@ -563,6 +568,18 @@ const normalizeJobCard = (data, fallbackNumber = '') => {
   const status = text(data?.status, 'In Production');
   if (!['Draft', 'Ready for Production', 'In Production', 'QC Inspection', 'Completed', 'Cancelled'].includes(status))
     throw bad(`Unsupported Job Card status "${status}".`);
+  const processIds = new Set();
+  const processes = Array.isArray(data?.processes)
+    ? data.processes.map((process) => {
+        if (!process || typeof process !== 'object' || Array.isArray(process)) {
+          throw bad('Each Job Card process must be a valid operation record.');
+        }
+        const id = text(process.id) || `route-${randomUUID()}`;
+        if (processIds.has(id)) throw bad(`Duplicate routing operation ID "${id}".`);
+        processIds.add(id);
+        return { ...process, id };
+      })
+    : [];
   return {
     ...data,
     jobCardNumber,
@@ -585,7 +602,7 @@ const normalizeJobCard = (data, fallbackNumber = '') => {
     startDate: dateOnly(data?.startDate) || null,
     dueDate: dateOnly(data?.targetDate || data?.dueDate) || null,
     completionDate: dateOnly(data?.completionDate) || null,
-    processes: Array.isArray(data?.processes) ? data.processes : []
+    processes
   };
 };
 
@@ -593,7 +610,14 @@ const cardView = (row, operations = null) => {
   const payload = { ...(row.payload || {}) };
   const ops = operations || [];
   const legacyProcesses = ops.length
-    ? ops.map((op) => ({ ...op, process: op.operationName, machine: op.machineName, operator: op.operatorName }))
+    ? ops.map((op) => ({
+        ...op,
+        id: op.routeOperationId || op.id,
+        operationId: Number(op.id),
+        process: op.operationName,
+        machine: op.machineName,
+        operator: op.operatorName
+      }))
     : (Array.isArray(payload.processes) ? payload.processes : []);
   return {
     ...payload,
@@ -639,7 +663,7 @@ const syncCardOperations = async (client, number, processes) => {
   const desiredIds = new Set();
   for (const [index, raw] of processes.entries()) {
     const operation = normalizeOperation(raw, index + 1);
-    const rawId = Number(raw?.id);
+    const rawId = Number(raw?.operationId ?? (typeof raw?.id === 'number' ? raw.id : 0));
     let saved;
     if (Number.isInteger(rawId) && rawId > 0) {
       const existing = await client.query('SELECT id FROM job_card_operations WHERE id=$1 AND job_card_number=$2', [rawId, number]);
@@ -650,6 +674,23 @@ const syncCardOperations = async (client, number, processes) => {
             operation.plannedHours, operation.actualHours, operation.status, operation.startedAt, operation.completedAt, JSON.stringify(operation.payload)]
         );
         saved = result.rows[0];
+      }
+    }
+    if (!saved) {
+      const routeOperationId = text(raw?.routeOperationId || (typeof raw?.id === 'string' ? raw.id : ''));
+      if (routeOperationId) {
+        const existing = await client.query(
+          "SELECT id FROM job_card_operations WHERE job_card_number=$1 AND COALESCE(payload->>'routeOperationId',payload->>'id')=$2 FOR UPDATE",
+          [number, routeOperationId]
+        );
+        if (existing.rowCount) {
+          const result = await client.query(
+            `UPDATE job_card_operations SET sequence_number=$2,operation_name=$3,machine_name=$4,operator_name=$5,planned_hours=$6,actual_hours=$7,status=$8,started_at=$9,completed_at=$10,payload=$11::jsonb WHERE id=$1 RETURNING *`,
+            [existing.rows[0].id, operation.sequenceNumber, operation.operationName, operation.machineName, operation.operatorName,
+              operation.plannedHours, operation.actualHours, operation.status, operation.startedAt, operation.completedAt, JSON.stringify(operation.payload)]
+          );
+          saved = result.rows[0];
+        }
       }
     }
     if (!saved) {
@@ -756,8 +797,92 @@ router.get('/job-cards/:number/items', async (req, res) => {
   const number = requireNumber(req.params.number, 'job card number');
   const card = await getPool().query('SELECT * FROM job_cards WHERE job_card_number=$1 AND deleted_at IS NULL', [number]);
   if (!card.rowCount) throw notFound('Job Card not found.');
-  const result = await getPool().query('SELECT * FROM job_card_items WHERE job_card_number=$1 ORDER BY line_number', [number]);
-  res.json({ items: result.rows.map((row) => ({ ...(row.payload || {}), ...row, lineNumber: Number(row.line_number) })) });
+  const result = await getPool().query(
+    `SELECT snapshot.*,item.item_code AS inventory_item_code,
+            COALESCE(NULLIF(item.payload->>'description',''),NULLIF(item.payload->>'itemDescription',''),
+              NULLIF(snapshot.payload->>'description',''),NULLIF(snapshot.payload->>'itemDescription',''),'') AS inventory_description,
+            COALESCE(item.current_qty,0) AS current_qty,
+            CASE
+              WHEN COALESCE(NULLIF(item.payload->>'reservedQty',''),NULLIF(item.payload->>'reserved_qty',''),'') ~ '^-?[0-9]+([.][0-9]+)?$'
+              THEN GREATEST(COALESCE(NULLIF(item.payload->>'reservedQty',''),NULLIF(item.payload->>'reserved_qty',''))::numeric,0)
+              ELSE 0
+            END AS reserved_qty
+       FROM job_card_items snapshot
+       LEFT JOIN inventory_items item
+         ON item.item_code=snapshot.item_code AND item.deleted_at IS NULL
+      WHERE snapshot.job_card_number=$1
+      ORDER BY snapshot.line_number`,
+    [number]
+  );
+  res.json({
+    items: result.rows.map((row) => ({
+      ...(row.payload || {}),
+      ...row,
+      lineNumber: Number(row.line_number),
+      inventoryDescription: row.inventory_description,
+      inventoryItemFound: Boolean(row.inventory_item_code),
+      currentQty: num(row.current_qty),
+      reservedQty: num(row.reserved_qty),
+      availableQty: Math.max(0, num(row.current_qty) - num(row.reserved_qty))
+    }))
+  });
+});
+
+router.get('/job-cards/:number/material-inventory', async (req, res) => {
+  requirePermissions(req, 'job_card.view');
+  const number = requireNumber(req.params.number, 'job card number');
+  const card = await getPool().query(
+    'SELECT project_id FROM job_cards WHERE job_card_number=$1 AND deleted_at IS NULL',
+    [number]
+  );
+  if (!card.rowCount) throw notFound('Job Card not found.');
+
+  const linkedCodes = await getPool().query(
+    `SELECT DISTINCT linked.item_code
+       FROM (
+         SELECT item_code
+           FROM job_card_items
+          WHERE job_card_number=$1 AND item_code<>''
+         UNION
+         SELECT line.material_id AS item_code
+           FROM material_requests request
+           JOIN material_request_items line ON line.mr_number=request.mr_number
+          WHERE request.job_card_number=$1 AND request.deleted_at IS NULL
+            AND (COALESCE(request.project_id,'')='' OR lower(request.project_id)=lower($2))
+            AND line.material_id<>''
+       ) linked`,
+    [number, card.rows[0].project_id || '']
+  );
+  const codes = linkedCodes.rows.map((row) => row.item_code);
+  const result = codes.length
+    ? await getPool().query(
+      `SELECT item_code,material_name,category,unit,
+              COALESCE(NULLIF(payload->>'description',''),NULLIF(payload->>'itemDescription',''),'') AS description,
+              COALESCE(NULLIF(payload->>'specification',''),NULLIF(payload->>'spec',''),'') AS specification,
+              current_qty,
+              CASE
+                WHEN COALESCE(NULLIF(payload->>'reservedQty',''),NULLIF(payload->>'reserved_qty',''),'') ~ '^-?[0-9]+([.][0-9]+)?$'
+                THEN GREATEST(COALESCE(NULLIF(payload->>'reservedQty',''),NULLIF(payload->>'reserved_qty',''))::numeric,0)
+                ELSE 0
+              END AS reserved_qty
+         FROM inventory_items
+        WHERE item_code=ANY($1::text[]) AND deleted_at IS NULL
+        ORDER BY material_name,item_code`,
+      [codes]
+    )
+    : { rows: [] };
+  res.json({
+    records: result.rows.map((row) => ({
+      itemCode: row.item_code,
+      itemName: row.material_name,
+      category: row.category,
+      unit: row.unit,
+      description: row.description,
+      specification: row.specification,
+      currentQty: num(row.current_qty),
+      reservedQty: num(row.reserved_qty)
+    }))
+  });
 });
 
 router.get('/job-cards/:number', async (req, res) => {

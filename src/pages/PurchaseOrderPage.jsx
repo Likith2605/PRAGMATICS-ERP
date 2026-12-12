@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useMemo } from 'react';
-import { FileText, ReceiptText, Upload } from 'lucide-react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { FileText, Mail, MessageCircle, ReceiptText, Share2, Upload } from 'lucide-react';
 import ExcelImportDialog from '../components/ExcelImportDialog.jsx';
 import { loadVendorMaster } from '../utils/vendorMaster.js';
 import AddableSelect from '../components/AddableSelect.jsx';
@@ -10,7 +10,7 @@ import { useCompanyBranding, getCompanyProfile } from '../utils/companyBranding.
 import { calculateLineAmount, calculateGSTAmount, calculateTotals } from '../utils/calculations.js';
 import { numberToWords } from '../utils/numberToWords.js';
 import { generatePurchaseOrderPDF } from '../services/pdfGenerator.js';
-import { saveWorkflowDocument, deleteWorkflowDocument, openWorkflowDocument } from '../utils/workflowFiles.js';
+import { saveWorkflowDocument, deleteWorkflowDocument, getWorkflowDocument } from '../utils/workflowFiles.js';
 import { computePOTotals, poAmountInWords } from '../utils/poTemplate.js';
 import { getNextSequentialNumber, saveDocSequence } from '../utils/sequenceGenerator.js';
 import { pushNotification, appendAuditLog, dateOnly } from '../utils/storeService.js';
@@ -33,6 +33,13 @@ import TermsTemplateEditor from '../components/TermsTemplateEditor.jsx';
 import { listPurchaseOrders, getPurchaseOrder, updatePurchaseOrderApi, listProcurementRecords, getSupplierInvoiceApi, importPurchaseOrdersApi } from '../services/procurementIntakeApi.js';
 import { listPurchaseRequestsApi } from '../services/purchaseRequestApi.js';
 import { listInventoryItems } from '../services/inventoryApi.js';
+import {
+  findPurchaseOrderVendor,
+  getPurchaseOrderShareMessage,
+  isValidShareEmail,
+  normalizeWhatsAppPhone
+} from '../utils/purchaseOrderSharing.js';
+import { saveBlob } from '../utils/ballooning/shareExport.js';
 
 const parseINR = (v) => Number(String(v || '').replace(/[^0-9.-]/g, '')) || 0;
 
@@ -156,9 +163,17 @@ const PurchaseOrderPage = () => {
   const [inventoryLoading, setInventoryLoading] = useState(true);
   const [inventoryLoadError, setInventoryLoadError] = useState('');
   const [selectedPO, setSelectedPO] = useState(null);
+  const purchaseOrderPreviewRef = useRef(null);
   const [reportTab, setReportTab] = useState('orders'); // 'orders' | 'open'
   const [poSearch, setPoSearch] = useState('');
   const [showExcelImport, setShowExcelImport] = useState(false);
+  const [shareMenuOpen, setShareMenuOpen] = useState(false);
+  const [shareDialog, setShareDialog] = useState(null);
+  const [shareContact, setShareContact] = useState('');
+  const [shareError, setShareError] = useState('');
+  const [shareStatus, setShareStatus] = useState('');
+  const [shareBusy, setShareBusy] = useState(false);
+  const [storePdfBusy, setStorePdfBusy] = useState(false);
   const poImportColumns = ['PO Number','PO Date','Vendor Name','Vendor Code','Project ID','Item Code','Item Description','Quantity','Unit','Rate','GST','Tax Amount','Total Amount','Delivery Date','Payment Terms','Remarks'];
   const validatePOImportRow = (row) => {
     const errors = [];
@@ -483,25 +498,44 @@ const PurchaseOrderPage = () => {
    * Returns the payload with the attachment stamped on it.
    */
   const sendPODocumentToStore = async (poNumber, payload) => {
+    setStorePdfBusy(true);
     try {
-      const previousDocs = payload.poDocuments || [];
-      const blob = await generatePurchaseOrderPDF(payload, { blob: true });
-      if (!blob) throw new Error('Purchase Order PDF could not be generated.');
+      const current = await getPurchaseOrder(poNumber);
+      if (!current || !current.version) throw new Error(`Purchase Order ${poNumber} has no confirmed PostgreSQL version.`);
+      const documentPayload = current.payload || payload;
+      const previousDocs = documentPayload.poDocuments || [];
+
+      setHistory((prev) => prev.some((row) => String(row.reference) === String(poNumber))
+        ? prev.map((row) => String(row.reference) === String(poNumber) ? { ...row, ...current } : row)
+        : [current, ...prev]);
+      setSelectedPO(documentPayload);
+      setMode('view');
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const previewElement = purchaseOrderPreviewRef.current;
+      if (!previewElement || previewElement.dataset.poNumber !== String(poNumber)) {
+        throw new Error(`The Purchase Order preview for ${poNumber} is not ready.`);
+      }
+
+      const blob = await generatePurchaseOrderPDF(documentPayload, { blob: true, element: previewElement });
+      if (!(blob instanceof Blob) || blob.size === 0) throw new Error('Purchase Order PDF could not be generated.');
       const meta = await saveWorkflowDocument(
         new File([blob], `PurchaseOrder-${poNumber}.pdf`, { type: 'application/pdf' })
       );
       meta.kind = 'Purchase Order';
-      const stamped = { ...payload, poDocuments: [meta] };
-      const current = await getPurchaseOrder(poNumber).catch(() => null);
-      if (!current || !current.version) throw new Error(`Purchase Order ${poNumber} has no confirmed PostgreSQL version.`);
+      const stamped = { ...documentPayload, poDocuments: [meta] };
       const confirmed = await updatePurchaseOrderApi(poNumber, { ...current, payload: stamped }, Number(current.version));
+      const persistedRecord = confirmed.record || { ...current, payload: stamped };
       previousDocs.forEach((old) => {
         if (old?.id && old.id !== meta.id) deleteWorkflowDocument(old.id);
       });
-      const indentRef = payload.poDetails?.indentRef || '';
+      setHistory((prev) => prev.some((row) => String(row.reference) === String(poNumber))
+        ? prev.map((row) => String(row.reference) === String(poNumber) ? { ...row, ...persistedRecord } : row)
+        : [persistedRecord, ...prev]);
+      const persistedPayload = persistedRecord.payload || stamped;
+      const indentRef = persistedPayload.poDetails?.indentRef || '';
       pushNotification({
         title: 'Purchase Order PDF sent to Store',
-        message: `The Purchase Order document for ${poNumber}${indentRef ? ` raised from Purchase Indent ${indentRef}` : ''} is attached for ${payload.vendorDetails?.companyName || payload.vendorDetails?.vendorName || 'the vendor'} — open it from the Tax Invoice / Material Receipt screen.`,
+        message: `The Purchase Order document for ${poNumber}${indentRef ? ` raised from Purchase Indent ${indentRef}` : ''} is attached for ${persistedPayload.vendorDetails?.companyName || persistedPayload.vendorDetails?.vendorName || 'the vendor'} — open it from the Tax Invoice / Material Receipt screen.`,
         type: 'info',
         reference: poNumber,
         targetDept: 'Store Department',
@@ -509,10 +543,12 @@ const PurchaseOrderPage = () => {
         docId: meta.id,
         docName: meta.name
       });
-      return stamped;
+      return persistedPayload;
     } catch (err) {
       console.error('Failed to send the Purchase Order PDF to Store', err);
-      throw new Error(`Purchase Order was saved, but its Store PDF was not confirmed in PostgreSQL: ${err.message}`);
+      throw new Error(`The current Purchase Order PDF was not confirmed in PostgreSQL: ${err.message}`);
+    } finally {
+      setStorePdfBusy(false);
     }
   };
 
@@ -673,18 +709,149 @@ const PurchaseOrderPage = () => {
   const handlePrintPDF = async () => {
     if (!selectedPO) return;
     try {
-      await generatePurchaseOrderPDF(selectedPO, { print: true });
-    } catch {
-      window.print();
+      await generatePurchaseOrderPDF(selectedPO, { print: true, element: purchaseOrderPreviewRef.current });
+    } catch (error) {
+      alert(error.message || 'Unable to open the Purchase Order PDF for printing.');
     }
   };
 
   const handleDownloadPDF = async () => {
     if (!selectedPO) return;
     try {
-      await generatePurchaseOrderPDF(selectedPO);
-    } catch {
-      alert('Error generating PDF.');
+      await generatePurchaseOrderPDF(selectedPO, { element: purchaseOrderPreviewRef.current });
+    } catch (error) {
+      alert(error.message || 'Error generating PDF.');
+    }
+  };
+
+  const handleRefreshAndOpenStorePDF = async () => {
+    if (!selectedPO || storePdfBusy) return;
+    const poNumber = selectedPO.poDetails?.poNumber;
+    if (!poNumber) return;
+    const pdfWindow = window.open('about:blank', '_blank');
+    try {
+      const updatedPO = await sendPODocumentToStore(poNumber, selectedPO);
+      setSelectedPO(updatedPO);
+      const pdfDocument = updatedPO.poDocuments?.[0];
+      if (!pdfDocument) throw new Error(`The updated Purchase Order PDF for ${poNumber} has no document reference.`);
+      const blob = await getWorkflowDocument(pdfDocument.id);
+      if (!blob) throw new Error(`The updated Purchase Order PDF for ${poNumber} could not be retrieved from PostgreSQL.`);
+      const url = URL.createObjectURL(blob);
+      if (pdfWindow) {
+        pdfWindow.location.href = url;
+      } else {
+        saveBlob(blob, pdfDocument.name || `PurchaseOrder-${poNumber}.pdf`);
+        alert('The updated PDF was sent to Store and downloaded because the browser blocked the new tab.');
+      }
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch (error) {
+      if (pdfWindow && !pdfWindow.closed) pdfWindow.close();
+      alert(error.message || `The Purchase Order PDF for ${poNumber} could not be refreshed.`);
+    }
+  };
+
+  const openShareDialog = (channel) => {
+    if (!selectedPO || !hasPermission('purchase.order')) return;
+    const masterVendor = findPurchaseOrderVendor(selectedPO.vendorDetails, vendorMasterList);
+    const contact = channel === 'email'
+      ? masterVendor?.email || selectedPO.vendorDetails?.email || ''
+      : masterVendor?.phone || selectedPO.vendorDetails?.contactNumber || '';
+    setShareContact(contact);
+    setShareError('');
+    setShareStatus('');
+    setShareMenuOpen(false);
+    setShareDialog(channel);
+  };
+
+  const handleShareSubmit = async (event) => {
+    event.preventDefault();
+    if (!selectedPO || !shareDialog || shareBusy) return;
+    if (!hasPermission('purchase.order')) {
+      setShareError('You are not authorised to share Purchase Orders.');
+      return;
+    }
+
+    const channel = shareDialog;
+    const phone = channel === 'whatsapp' ? normalizeWhatsAppPhone(shareContact) : '';
+    const email = String(shareContact || '').trim();
+    if (channel === 'whatsapp' && !phone) {
+      setShareError('Enter a valid mobile number with country code (or a 10-digit Indian mobile number).');
+      return;
+    }
+    if (channel === 'email' && !isValidShareEmail(email)) {
+      setShareError('Enter a valid recipient email address.');
+      return;
+    }
+
+    const recipientName = selectedPO.vendorDetails?.companyName || selectedPO.vendorDetails?.vendorName || 'Vendor';
+    const poNumber = selectedPO.poDetails?.poNumber || 'N/A';
+    const fileName = `PurchaseOrder-${String(poNumber).replace(/[\\/:*?"<>|]+/g, '-')}.pdf`;
+    const message = getPurchaseOrderShareMessage(recipientName, poNumber, channel);
+    const fallbackTab = window.open('about:blank', '_blank');
+    setShareError('');
+    setShareStatus('');
+    setShareBusy(true);
+
+    try {
+      const pdfBlob = await generatePurchaseOrderPDF(selectedPO, { blob: true, element: purchaseOrderPreviewRef.current });
+      if (!(pdfBlob instanceof Blob) || pdfBlob.size === 0) {
+        throw new Error('The Purchase Order PDF could not be generated.');
+      }
+
+      if (channel === 'email') {
+        saveBlob(pdfBlob, fileName);
+        const subject = `Purchase Order ${poNumber} - Pragmatic Engineers`;
+        const mailto = `mailto:${email}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(message)}`;
+        if (fallbackTab) {
+          fallbackTab.location.href = mailto;
+        } else {
+          window.location.href = mailto;
+        }
+        setShareStatus('The PDF was downloaded and your default email app is opening. Attach the downloaded PDF manually; mailto cannot attach files automatically.');
+        return;
+      }
+
+      const shareFile = typeof File === 'function'
+        ? new File([pdfBlob], fileName, { type: 'application/pdf' })
+        : null;
+      let supportsFileSharing = false;
+      if (shareFile && navigator.share && navigator.canShare) {
+        try {
+          supportsFileSharing = navigator.canShare({ files: [shareFile] });
+        } catch {
+          supportsFileSharing = false;
+        }
+      }
+      const title = `Purchase Order ${poNumber}`;
+      if (supportsFileSharing) {
+        try {
+          await navigator.share({ files: [shareFile], title, text: message });
+          fallbackTab?.close();
+          setShareStatus('The device share sheet was opened. Choose WhatsApp and confirm sending the message and PDF there.');
+          return;
+        } catch (error) {
+          if (error?.name === 'AbortError') {
+            fallbackTab?.close();
+            setShareStatus('Sharing was cancelled. No message was sent.');
+            return;
+          }
+        }
+      }
+
+      saveBlob(pdfBlob, fileName);
+      const whatsappUrl = `https://wa.me/${phone}?text=${encodeURIComponent(message)}`;
+      if (fallbackTab) {
+        fallbackTab.opener = null;
+        fallbackTab.location.href = whatsappUrl;
+      } else {
+        window.open(whatsappUrl, '_blank', 'noopener');
+      }
+      setShareStatus('The PDF was downloaded and WhatsApp opened with the message. Attach the downloaded PDF manually before sending.');
+    } catch (error) {
+      fallbackTab?.close();
+      setShareError(error.message || 'Unable to prepare the Purchase Order for sharing.');
+    } finally {
+      setShareBusy(false);
     }
   };
 
@@ -1626,7 +1793,7 @@ const PurchaseOrderPage = () => {
 
         {mode === 'view' && selectedPO && (
           <div>
-            <div className="no-print" style={{ display: 'flex', gap: '10px', marginBottom: '20px', justifyContent: 'flex-end' }}>
+            <div className="no-print" style={{ display: 'flex', flexWrap: 'wrap', gap: '10px', marginBottom: '20px', justifyContent: 'flex-end' }}>
               {/* "Record Delivery (Tax Invoice / Receipt)" and "Enter Tax Invoice /
                   Material Receipt" both opened the same /material-receipts form for the
                   same PO — one action offered twice, and it is a Store action that a
@@ -1638,14 +1805,47 @@ const PurchaseOrderPage = () => {
               <button className="button-secondary" onClick={handlePrintPDF}>
                 Print PO
               </button>
+              {hasPermission('purchase.order') && (
+                <div style={{ position: 'relative' }}>
+                  <button
+                    type="button"
+                    className="button-secondary"
+                    aria-haspopup="menu"
+                    aria-expanded={shareMenuOpen}
+                    onClick={() => setShareMenuOpen((open) => !open)}
+                  >
+                    <Share2 size={14} aria-hidden="true" /> Share PO
+                  </button>
+                  {shareMenuOpen && (
+                    <div
+                      role="menu"
+                      aria-label="Share Purchase Order"
+                      style={{
+                        position: 'absolute', top: '100%', right: 0, marginTop: '8px', zIndex: 100,
+                        display: 'flex', flexDirection: 'column', gap: '6px', minWidth: '190px',
+                        padding: '10px', background: '#fff', border: '1px solid #e5e7eb',
+                        borderRadius: '10px', boxShadow: '0 4px 16px rgba(0,0,0,0.12)'
+                      }}
+                    >
+                      <button type="button" role="menuitem" className="button-secondary" onClick={() => openShareDialog('whatsapp')}>
+                        <MessageCircle size={14} aria-hidden="true" /> Share via WhatsApp
+                      </button>
+                      <button type="button" role="menuitem" className="button-secondary" onClick={() => openShareDialog('email')}>
+                        <Mail size={14} aria-hidden="true" /> Share via Email
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
               {(selectedPO.poDocuments || []).map((d) => (
                 <button
                   key={d.id}
                   className="button-secondary"
-                  onClick={() => openWorkflowDocument(d)}
-                  title={`Sent to the Store Department on save — ${d.name}`}
+                  disabled={storePdfBusy}
+                  onClick={handleRefreshAndOpenStorePDF}
+                  title="Regenerate from the current Purchase Order preview, send the updated PDF to Store, and open it"
                 >
-                  <FileText size={14} aria-hidden="true" /> PO PDF sent to Store
+                  <FileText size={14} aria-hidden="true" /> {storePdfBusy ? 'Updating Store PDF…' : 'PO PDF sent to Store'}
                 </button>
               ))}
               <button
@@ -1684,7 +1884,11 @@ const PurchaseOrderPage = () => {
             </div>
 
             <div className="doc-page-container">
-              <div className="quotation-doc-sheet printable">
+              <div
+                ref={purchaseOrderPreviewRef}
+                className="quotation-doc-sheet printable"
+                data-po-number={selectedPO.poDetails?.poNumber || ''}
+              >
                 <h1 className="doc-main-title">PURCHASE ORDER</h1>
 
                 {/* Company Header Box */}
@@ -1960,6 +2164,57 @@ const PurchaseOrderPage = () => {
                 </div>
               </div>
             </div>
+          </div>
+        )}
+        {shareDialog && (
+          <div className="template-modal-backdrop" onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !shareBusy) setShareDialog(null);
+          }}>
+            <form
+              className="template-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="po-share-title"
+              onSubmit={handleShareSubmit}
+            >
+              <div className="template-modal-header">
+                <div>
+                  <h3 id="po-share-title">{shareDialog === 'whatsapp' ? 'Share PO via WhatsApp' : 'Share PO via Email'}</h3>
+                  <p>Verify the vendor contact before sharing PO {selectedPO?.poDetails?.poNumber || ''}.</p>
+                </div>
+                <button type="button" className="template-modal-close" aria-label="Close" disabled={shareBusy} onClick={() => setShareDialog(null)}>×</button>
+              </div>
+              <div className="form-field">
+                <span>{shareDialog === 'whatsapp' ? 'Vendor mobile number' : 'Recipient email address'}</span>
+                <input
+                  autoFocus
+                  type={shareDialog === 'whatsapp' ? 'tel' : 'email'}
+                  autoComplete={shareDialog === 'whatsapp' ? 'tel' : 'email'}
+                  value={shareContact}
+                  onChange={(event) => setShareContact(event.target.value)}
+                  placeholder={shareDialog === 'whatsapp' ? '+91 9876543210' : 'vendor@example.com'}
+                  required
+                />
+              </div>
+              {shareDialog === 'email' && (
+                <p className="section-description" style={{ marginTop: '10px' }}>
+                  The PDF will download separately. Attach it manually in your email app; it cannot be attached automatically.
+                </p>
+              )}
+              {shareDialog === 'whatsapp' && (
+                <p className="section-description" style={{ marginTop: '10px' }}>
+                  File sharing attaches the PDF when supported. Choose the verified vendor chat in the share sheet; browsers cannot preselect a WhatsApp recipient. Otherwise, the PDF downloads and must be attached manually in WhatsApp.
+                </p>
+              )}
+              {shareError && <div role="alert" className="form-error">{shareError}</div>}
+              {shareStatus && <div role="status" className="section-description" style={{ marginTop: '12px' }}>{shareStatus}</div>}
+              <div className="template-modal-actions">
+                <button type="button" className="button-secondary" disabled={shareBusy} onClick={() => setShareDialog(null)}>Cancel</button>
+                <button type="submit" className="button-primary" disabled={shareBusy}>
+                  {shareBusy ? 'Preparing PDF…' : shareDialog === 'whatsapp' ? 'Continue to WhatsApp' : 'Open Email App'}
+                </button>
+              </div>
+            </form>
           </div>
         )}
       </div>

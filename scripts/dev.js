@@ -14,6 +14,10 @@ const requiredCapabilities = [
   'inventoryCategoriesMaster',
   'productionInventoryAvailability',
   'productionSalesOrderReferences',
+  'vendorQuotationRevisionRequests',
+  'procurementEmailHistory',
+  'employeeProfiles',
+  'vyavasthaSkillMatrices',
   'ballooningDrawingFilesPostgres'
 ];
 const viteArgs = ['node_modules/vite/bin/vite.js', ...process.argv.slice(2)];

@@ -1,11 +1,10 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  Activity, ArrowLeftRight, Boxes, ClipboardCheck, ClipboardList,
-  FilePlus2, FileText, Gauge, HardHat, PackageCheck, PackageOpen, ReceiptText,
-  ShoppingCart, Truck, Users, Wrench, Trash2
+  Activity, ArrowLeftRight, Boxes, ClipboardCheck,
+  FileText, ReceiptText, ShoppingCart, Truck, Trash2
 } from 'lucide-react';
-import { hasPermission, isAdmin } from '../utils/permissions.js';
+import { getCurrentDepartment, hasPermission, isAdmin } from '../utils/permissions.js';
 import { INDENT_STATUS } from '../utils/workflowService.js';
 import { convertToINR } from '../utils/currency.js';
 import { invReceivableINR } from '../utils/invoiceValues.js';
@@ -15,9 +14,8 @@ import { getCustomerPurchaseOrders } from '../services/customerPurchaseOrderApi.
 import { listSalesOrders } from '../services/salesOrderApi.js';
 import { listDeliveryChallans } from '../services/deliveryChallanApi.js';
 import { listCustomerInvoices } from '../services/customerInvoiceApi.js';
-import { listInventoryItems, listAllStockLedger } from '../services/inventoryApi.js';
-import { getMaterialRequests, getStoreIssues, getMaterialReturns } from '../services/storeApi.js';
-import { getEmployeeCount } from '../services/authApi.js';
+import { listInventoryItems } from '../services/inventoryApi.js';
+import { listDebitNotesAwaitingAdminApproval } from '../services/debitNoteApi.js';
 import './dashboard.css';
 
 const payloadINR = (payload) => {
@@ -31,6 +29,17 @@ const payloadINR = (payload) => {
 };
 
 const formatINR = (amount) => `₹ ${Number(amount || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+const debitNoteApprovalSummary = (note) => {
+  const items = Array.isArray(note?.items) ? note.items : [];
+  return {
+    materials: items.map((item) => {
+      const name = item.materialName || item.materialCode || 'Material';
+      const quantity = Number(item.debitQty) || 0;
+      return `${name} (${quantity.toLocaleString('en-IN')})`;
+    }).join(', ') || '—',
+    quantity: items.reduce((total, item) => total + (Number(item.debitQty) || 0), 0)
+  };
+};
 
 const DashboardMetric = ({ icon: Icon, label, value, note, tone = 'default', onClick }) => {
   const handleKeyDown = (event) => {
@@ -110,18 +119,17 @@ const DashboardPage = () => {
   const [supplierInvoices, setSupplierInvoices] = useState([]);
   const [deliveryChallans, setDeliveryChallans] = useState([]);
   const [customerInvoices, setCustomerInvoices] = useState([]);
-  const [materialRequests, setMaterialRequests] = useState([]);
-  const [storeIssues, setStoreIssues] = useState([]);
-  const [materialReturns, setMaterialReturns] = useState([]);
-  const [stockTransactions, setStockTransactions] = useState([]);
   const [purchaseIndents, setPurchaseIndents] = useState([]);
   const [pendingVendorQuotations, setPendingVendorQuotations] = useState([]);
   const [pendingVendorQuotationsLoading, setPendingVendorQuotationsLoading] = useState(true);
   const [pendingVendorQuotationsError, setPendingVendorQuotationsError] = useState('');
-  const [employees, setEmployees] = useState(0);
+  const [pendingDebitNotes, setPendingDebitNotes] = useState([]);
+  const [pendingDebitNotesLoading, setPendingDebitNotesLoading] = useState(true);
+  const [pendingDebitNotesError, setPendingDebitNotesError] = useState('');
   const [dashboardError, setDashboardError] = useState('');
   const [dashboardLoading, setDashboardLoading] = useState(true);
   const canApproveVendorQuotations = isAdmin();
+  const canApproveDebitNotes = getCurrentDepartment() === 'Admin' && hasPermission('debitnote.admin_approve');
 
   useEffect(() => {
     if (!canApproveVendorQuotations) return undefined;
@@ -149,6 +157,32 @@ const DashboardPage = () => {
     };
   }, [canApproveVendorQuotations]);
 
+  useEffect(() => {
+    if (!canApproveDebitNotes) return undefined;
+    let active = true;
+    const refresh = async () => {
+      try {
+        const rows = await listDebitNotesAwaitingAdminApproval();
+        if (active) {
+          setPendingDebitNotes(rows);
+          setPendingDebitNotesError('');
+        }
+      } catch (error) {
+        if (active) setPendingDebitNotesError(error.message || 'Debit Note approvals could not be loaded from PostgreSQL.');
+      } finally {
+        if (active) setPendingDebitNotesLoading(false);
+      }
+    };
+    void refresh();
+    const interval = window.setInterval(() => { void refresh(); }, 30000);
+    window.addEventListener('focus', refresh);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [canApproveDebitNotes]);
+
   // Keep the dashboard hidden until every authoritative source has loaded.
   useEffect(() => {
     let active = true;
@@ -157,8 +191,8 @@ const DashboardPage = () => {
       setDashboardError('');
       try {
         const [
-          qList, poList, soList, dcList, invList, invRows, ledgerRows,
-          mrRows, issueRows, returnRows, employeeCount, indents, supplierInvoices
+          qList, poList, soList, dcList, invList, invRows,
+          indents, supplierInvoices
         ] = await Promise.all([
           listQuotations(),
           getCustomerPurchaseOrders(),
@@ -166,11 +200,6 @@ const DashboardPage = () => {
           listDeliveryChallans(),
           listCustomerInvoices(),
           listInventoryItems(),
-          listAllStockLedger(),
-          getMaterialRequests(),
-          getStoreIssues(),
-          getMaterialReturns(),
-          getEmployeeCount(),
           listProcurementRecords('purchaseIndent'),
           listSupplierInvoicesApi()
         ]);
@@ -181,11 +210,6 @@ const DashboardPage = () => {
         setDeliveryChallans(dcList);
         setCustomerInvoices(invList);
         setInventoryItems(invRows.map(mapInventoryItem));
-        setStockTransactions(ledgerRows);
-        setMaterialRequests(mrRows);
-        setStoreIssues(issueRows);
-        setMaterialReturns(returnRows);
-        setEmployees(employeeCount);
         setPurchaseIndents(indents);
         setSupplierInvoices(supplierInvoices);
       } catch (error) {
@@ -256,19 +280,6 @@ const DashboardPage = () => {
     };
   }, [quotations, customerInvoices, salesOrders, inventoryItems, supplierInvoices, deliveryChallans]);
 
-  // Store & Materials Control KPIs (Material Requests / Issues / Returns)
-  const storeKPIs = useMemo(() => {
-    const pending = materialRequests.filter((m) => m.status === 'Pending Store' || m.status === 'Submitted').length;
-    const partial = materialRequests.filter((m) => m.status === 'Partially Issued').length;
-    const today = new Date().toISOString().slice(0, 10);
-    const issuesToday = storeIssues.filter((i) => i.issueDate === today).length;
-    const returnsToday = materialReturns.filter((r) => r.returnDate === today).length;
-    const totalIssuedTodayUnits = stockTransactions
-      .filter((t) => t.entry_date === today && t.source_doc_type === 'Store Issue' && ['OUT', 'ISSUE'].includes(t.movement_type))
-      .reduce((a, t) => a + (Number(t.quantity) || 0), 0);
-    return { pending, partial, issuesToday, returnsToday, totalIssuedTodayUnits };
-  }, [materialRequests, storeIssues, materialReturns, stockTransactions]);
-
   // Recent Activity Pipeline (Latest 5 quotations / orders)
   const recentOrders = useMemo(() => {
     const list = [];
@@ -321,6 +332,20 @@ const DashboardPage = () => {
       {dashboardLoading ? <div role="status" className="content-block">Loading dashboard data from PostgreSQL...</div>
         : dashboardError ? <div role="alert" className="form-error">Dashboard data could not be loaded from PostgreSQL: {dashboardError}</div>
           : <>
+      <section className="dashboard-metric-section" aria-labelledby="dashboard-financial-title">
+        <div className="dashboard-section-heading"><div><h2 id="dashboard-financial-title">Financial and order position</h2><p>Current totals across recorded transactions</p></div></div>
+        <div className="dashboard-metric-grid">
+          <DashboardMetric icon={ReceiptText} label="Invoiced sales" value={formatINR(kpis.totalInvoicedRevenue)} note={`${customerInvoices.length} tax invoices billed`} tone="sales-blue" />
+          <DashboardMetric icon={ArrowLeftRight} label="Accounts receivable" value={formatINR(kpis.customerPendingDues)} note="Unsettled customer payments" tone="receivable-amber" />
+          <DashboardMetric icon={ClipboardCheck} label="Orders in progress" value={`${kpis.inProgressOrders} orders`} note={`${kpis.totalSalesOrders} total confirmed orders`} tone="orders-purple" />
+          <DashboardMetric icon={Boxes} label="Inventory valuation" value={formatINR(kpis.totalInventoryValue)} note={`${inventoryItems.length} materials and assemblies`} tone="inventory-teal" />
+          <DashboardMetric icon={FileText} label="Quotation pipeline" value={formatINR(kpis.activeQuotationValue)} note={`${kpis.totalQuotations} active quotations`} tone="quotation-violet" onClick={() => setShowActiveQuotations((value) => !value)} />
+          <DashboardMetric icon={ShoppingCart} label="Accounts payable" value={formatINR(kpis.accountsPayable)} note="Due to material suppliers" tone="payable-rose" />
+          <DashboardMetric icon={Activity} label="Low stock alerts" value={`${kpis.lowStockCount} items`} note="Below safety reorder level" tone="stock-orange" onClick={() => navigate('/inventory')} />
+          <DashboardMetric icon={Truck} label="Completed dispatches" value={`${kpis.totalDispatches} shipments`} note="Delivery challans issued" tone="dispatch-green" />
+        </div>
+      </section>
+
       {canApproveIndent && <section className="content-block dashboard-approval" aria-labelledby="dashboard-approval-title">
         <div className="block-header dashboard-section-header"><div className="dashboard-section-title"><ClipboardCheck size={18} strokeWidth={1.75} aria-hidden="true" /><h2 id="dashboard-approval-title">Purchase indents awaiting approval</h2></div><span className="dashboard-count">{indentsAwaitingApproval.length} pending</span></div>
         {indentsAwaitingApproval.length === 0 ? <p className="dashboard-empty">No purchase indents are waiting for your approval.</p> : <div className="history-table-wrapper"><table className="history-table">
@@ -359,47 +384,33 @@ const DashboardPage = () => {
               </table></div>}
       </section>}
 
-      <section className="dashboard-metric-section" aria-labelledby="dashboard-financial-title">
-        <div className="dashboard-section-heading"><div><h2 id="dashboard-financial-title">Financial and order position</h2><p>Current totals across recorded transactions</p></div></div>
-        <div className="dashboard-metric-grid">
-          <DashboardMetric icon={ReceiptText} label="Invoiced sales" value={formatINR(kpis.totalInvoicedRevenue)} note={`${customerInvoices.length} tax invoices billed`} tone="sales-blue" />
-          <DashboardMetric icon={ArrowLeftRight} label="Accounts receivable" value={formatINR(kpis.customerPendingDues)} note="Unsettled customer payments" tone="receivable-amber" />
-          <DashboardMetric icon={ClipboardCheck} label="Orders in progress" value={`${kpis.inProgressOrders} orders`} note={`${kpis.totalSalesOrders} total confirmed orders`} tone="orders-purple" />
-          <DashboardMetric icon={Boxes} label="Inventory valuation" value={formatINR(kpis.totalInventoryValue)} note={`${inventoryItems.length} materials and assemblies`} tone="inventory-teal" />
-          <DashboardMetric icon={FileText} label="Quotation pipeline" value={formatINR(kpis.activeQuotationValue)} note={`${kpis.totalQuotations} active quotations`} tone="quotation-violet" onClick={() => setShowActiveQuotations((value) => !value)} />
-          <DashboardMetric icon={ShoppingCart} label="Accounts payable" value={formatINR(kpis.accountsPayable)} note="Due to material suppliers" tone="payable-rose" />
-          <DashboardMetric icon={Activity} label="Low stock alerts" value={`${kpis.lowStockCount} items`} note="Below safety reorder level" tone="stock-orange" onClick={() => navigate('/inventory')} />
-          <DashboardMetric icon={Truck} label="Completed dispatches" value={`${kpis.totalDispatches} shipments`} note="Delivery challans issued" tone="dispatch-green" />
-        </div>
-      </section>
+      {canApproveDebitNotes && <section className="content-block dashboard-approval" aria-labelledby="dashboard-debit-note-approval-title">
+        <div className="block-header dashboard-section-header"><div className="dashboard-section-title"><ClipboardCheck size={18} strokeWidth={1.75} aria-hidden="true" /><h2 id="dashboard-debit-note-approval-title">Debit Notes Awaiting Approval</h2></div><span className="dashboard-count">{pendingDebitNotesLoading ? 'Loading…' : pendingDebitNotesError ? 'Unavailable' : `${pendingDebitNotes.length} pending`}</span></div>
+        {pendingDebitNotesError ? <p className="form-error" role="alert">{pendingDebitNotesError}</p>
+          : pendingDebitNotesLoading ? <p className="dashboard-empty" role="status">Loading Debit Notes from PostgreSQL...</p>
+            : pendingDebitNotes.length === 0 ? <p className="dashboard-empty">No Debit Notes are waiting for your approval.</p>
+              : <div className="history-table-wrapper"><table className="history-table dashboard-debit-notes-table">
+                <thead><tr><th>Debit Note</th><th>Date</th><th>Vendor</th><th>Supplier Invoice</th><th>Purchase Order</th><th>Quality Check</th><th>Rejected Material</th><th>Rejected Qty</th><th>Amount</th><th>Status</th><th>Action</th></tr></thead>
+                <tbody>{pendingDebitNotes.map((note) => {
+                  const summary = debitNoteApprovalSummary(note);
+                  return <tr key={note.debitNoteNumber}>
+                    <td><strong>{note.debitNoteNumber}</strong></td>
+                    <td>{String(note.debitNoteDate || '').slice(0, 10) || '—'}</td>
+                    <td>{note.vendor || note.vendorName || '—'}</td>
+                    <td>{note.invoiceNumber || '—'}</td>
+                    <td>{note.poNumber || '—'}</td>
+                    <td>{note.qcNumber || '—'}</td>
+                    <td>{summary.materials}</td>
+                    <td>{summary.quantity.toLocaleString('en-IN')}</td>
+                    <td>{formatINR(note.grandTotal)}</td>
+                    <td><span className="status-badge st-admin-approval">{note.status}</span></td>
+                    <td><button className="button-primary button-small" onClick={() => navigate('/debit-notes', { state: { openDebitNote: note.debitNoteNumber } })}>View Debit Note</button></td>
+                  </tr>;
+                })}</tbody>
+              </table></div>}
+      </section>}
 
       <InvoiceMonthlySummary invoices={customerInvoices} />
-
-      <section className="dashboard-metric-section" aria-labelledby="dashboard-store-title">
-        <div className="dashboard-section-heading"><div><h2 id="dashboard-store-title">Store and materials</h2><p>Requests, issues, returns, and active staff</p></div></div>
-        <div className="dashboard-metric-grid dashboard-metric-grid--store">
-          <DashboardMetric icon={PackageOpen} label="Material requests pending" value={`${storeKPIs.pending} requests`} note={`${storeKPIs.partial} partially issued`} tone={storeKPIs.pending > 0 ? 'attention' : 'default'} onClick={() => navigate('/store/material-requests')} />
-          <DashboardMetric icon={PackageCheck} label="Store issues today" value={`${storeKPIs.issuesToday} slips`} note={`${storeKPIs.totalIssuedTodayUnits} units issued today`} onClick={() => navigate('/store/issues')} />
-          <DashboardMetric icon={ArrowLeftRight} label="Material returns today" value={`${storeKPIs.returnsToday} returns`} note="Auto re-added to stock" onClick={() => navigate('/store/returns')} />
-          <DashboardMetric icon={Users} label="Employees on roll" value={`${employees} people`} note="Verified issue recipients" onClick={() => navigate('/employees')} />
-        </div>
-      </section>
-
-      <section className="content-block dashboard-actions" aria-labelledby="dashboard-actions-title">
-        <div className="block-header dashboard-section-header"><div className="dashboard-section-title"><Gauge size={18} strokeWidth={1.75} aria-hidden="true" /><h2 id="dashboard-actions-title">Quick actions</h2></div></div>
-        <div className="dashboard-action-grid">{[
-          { label: 'New quotation', icon: FilePlus2, path: '/quotation', primary: true },
-          { label: 'Record customer PO', icon: ReceiptText, path: '/customer-purchase-order' },
-          { label: 'Create sales order', icon: ClipboardCheck, path: '/sales-order' },
-          { label: 'Adjust inventory', icon: Boxes, path: '/inventory' },
-          { label: 'Issue purchase order', icon: ShoppingCart, path: '/purchase-order' },
-          { label: 'Dispatch challan', icon: Truck, path: '/delivery-challan' },
-          { label: 'Create tax invoice', icon: ReceiptText, path: '/customer-invoice' },
-          { label: 'New material request', icon: HardHat, path: '/production/material-requests' },
-          { label: 'Process MR queue', icon: ClipboardList, path: '/store/material-requests' },
-          { label: 'Record material return', icon: Wrench, path: '/store/returns' }
-        ].map(({ label, icon: Icon, path, primary }) => <button key={label} className={`${primary ? 'button-primary' : 'button-secondary'} dashboard-action`} onClick={() => navigate(path)}><Icon size={16} strokeWidth={1.75} aria-hidden="true" />{label}</button>)}</div>
-      </section>
 
       {showActiveQuotations && <section className="content-block dashboard-active-quotations" aria-labelledby="dashboard-quotations-title">
         <div className="block-header dashboard-section-header"><div className="dashboard-section-title"><FileText size={18} strokeWidth={1.75} aria-hidden="true" /><h2 id="dashboard-quotations-title">Active quotations</h2></div></div>

@@ -1,0 +1,31 @@
+.vy-complaint-page { min-width: 0; }
+.vy-complaint-filters { display: grid; grid-template-columns: minmax(220px, 1fr) 170px 170px; gap: 10px; margin-bottom: 14px; }
+.vy-complaint-filters input, .vy-complaint-filters select, .vy-complaint-grid input, .vy-complaint-grid select, .vy-complaint-grid textarea, .vy-complaint-custom-field input {
+  width: 100%; min-width: 0; padding: 9px 10px; border: 1px solid #cbd5e1; border-radius: 5px; background: #fff; font: inherit; font-size: 14px;
+}
+.vy-complaint-empty { padding: 42px 16px; text-align: center; }
+.vy-complaint-empty h2 { margin: 0 0 8px; }
+.vy-complaint-table-wrapper { max-width: 100%; overflow-x: auto; }
+.vy-complaint-form { display: grid; gap: 18px; }
+.vy-complaint-form section { display: grid; gap: 10px; }
+.vy-complaint-form h2, .vy-complaint-form h3 { margin: 0; }
+.vy-complaint-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 18px; }
+.vy-complaint-grid label { display: grid; gap: 6px; color: #334155; font-size: 13px; font-weight: 600; }
+.vy-complaint-span-two { grid-column: 1 / -1; }
+.vy-complaint-section-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.vy-complaint-section-heading p { margin: 4px 0 0; }
+.vy-complaint-custom-field { display: flex; gap: 8px; }
+.vy-complaint-footer { position: sticky; bottom: 0; display: flex; justify-content: flex-end; gap: 8px; padding: 12px 0 0; border-top: 1px solid #e2e8f0; background: #fff; }
+.vy-complaint-backdrop { position: fixed; z-index: 1100; inset: 0; display: flex; align-items: flex-start; justify-content: center; padding: 24px; overflow: auto; background: rgb(15 23 42 / 52%); }
+.vy-complaint-modal { width: min(100%, 900px); max-height: calc(100vh - 48px); overflow: auto; border-radius: 10px; background: #fff; }
+.vy-complaint-modal-header { position: sticky; z-index: 2; top: 0; display: flex; justify-content: space-between; align-items: center; padding: 16px 20px; border-bottom: 1px solid #e2e8f0; background: #fff; }
+.vy-complaint-modal-header h2 { margin: 0; }
+.vy-complaint-detail { display: grid; gap: 10px; padding: 20px; }
+.vy-complaint-detail h3 { margin: 8px 0 0; }
+.vy-complaint-detail p { margin: 0; }
+@media (max-width: 820px) {
+  .vy-complaint-grid { grid-template-columns: minmax(0, 1fr); }
+  .vy-complaint-span-two { grid-column: auto; }
+  .vy-complaint-filters { grid-template-columns: minmax(0, 1fr); }
+  .vy-complaint-custom-field { flex-direction: column; }
+}

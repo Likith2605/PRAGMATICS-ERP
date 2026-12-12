@@ -50,12 +50,24 @@ try {
   assert.equal(progress.closureReady, false, 'PDF status does not imply invoice/inventory closure');
 
   const pdfSource = await readFile(new URL('../src/services/pdfGenerator.js', import.meta.url), 'utf8');
-  assert.match(pdfSource, /const poProgress = getPOProgress\(po\.poNumber\)/, 'PO PDF uses canonical progress');
-  assert.match(pdfSource, /pdf\.text\(ERP_REPORT_FOOTER, 10, pageHeight - 3\)/, 'shared document PDF footer uses canonical ERP text');
+  const pageSource = await readFile(new URL('../src/pages/PurchaseOrderPage.jsx', import.meta.url), 'utf8');
+  assert.match(pdfSource, /html2canvas\(element/, 'PO PDF captures the rendered preview');
+  assert.match(pageSource, /progressOf\(history\.find/, 'the PO preview uses canonical progress');
+  assert.match(pageSource, /ref={purchaseOrderPreviewRef}/, 'the visible PO preview is the PDF source element');
+  assert.match(pageSource, /generatePurchaseOrderPDF\(selectedPO, \{ print: true, element: purchaseOrderPreviewRef\.current \}\)/, 'Print PO renders the common preview PDF');
+  assert.match(pageSource, /generatePurchaseOrderPDF\(selectedPO, \{ element: purchaseOrderPreviewRef\.current \}\)/, 'Download PDF renders the common preview PDF');
+  assert.match(pageSource, /generatePurchaseOrderPDF\(selectedPO, \{ blob: true, element: purchaseOrderPreviewRef\.current \}\)/, 'Share PO uses the common preview PDF bytes');
+  assert.match(pageSource, /generatePurchaseOrderPDF\(documentPayload, \{ blob: true, element: previewElement \}\)/, 'the Store document uses the common preview PDF bytes');
+  assert.match(pageSource, /const handleRefreshAndOpenStorePDF = async \(\) => \{[\s\S]*?sendPODocumentToStore\(poNumber, selectedPO\)/, 'the Store action regenerates and persists the current preview PDF');
+  assert.match(pageSource, /const pdfDocument = updatedPO\.poDocuments\?\.\[0\]/, 'the Store action opens the newly persisted document reference');
+  const receiptsSource = await readFile(new URL('../src/pages/MaterialReceiptsPage.jsx', import.meta.url), 'utf8');
+  assert.match(receiptsSource, /const currentPO = await getPurchaseOrder\(poNumber\)/, 'Store fetches the latest PO document metadata from PostgreSQL before opening it');
+  assert.match(receiptsSource, /openLatestPODocument\(p\.poNumber/, 'the Store PO list opens the latest document reference');
+  assert.match(receiptsSource, /openLatestPODocument\(poNumber, onError\)/, 'receipt form PO links open the latest document reference');
   assert.match(pdfSource, /footerText = ERP_REPORT_FOOTER/, 'register PDFs default to the canonical ERP footer');
-  for (const label of ['Ordered Quantity', 'Original Received', 'Original Accepted', 'Rejected', 'Replacement Received',
-    'Replacement Accepted', 'Total Accepted', 'Physical Receipt Balance', 'Accepted Quantity Shortage', 'QC Pending']) {
-    assert.ok(pdfSource.includes(label), `PO PDF includes ${label}`);
+  for (const label of ['Ordered:', 'Original Received:', 'Original Accepted:', 'Rejected:', 'Replacement Received:',
+    'Replacement Accepted:', 'Total Accepted:', 'Physical receipt balance:', 'Accepted quantity shortage:', 'QC Pending:']) {
+    assert.ok(pageSource.includes(label), `PO preview includes ${label}`);
   }
   console.log('PO fulfillment and PDF status regression passed.');
 } finally {

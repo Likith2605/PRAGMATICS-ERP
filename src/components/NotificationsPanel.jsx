@@ -2,7 +2,7 @@ import { useState, useMemo, useCallback, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Bell, FileText } from 'lucide-react';
 import { getNotifications, markAllNotificationsRead } from '../utils/storeService.js';
-import { getCurrentUserInfo, isAdmin, normalizeDepartment } from '../utils/permissions.js';
+import { getCurrentUserInfo, hasPermission, isAdmin, normalizeDepartment } from '../utils/permissions.js';
 import { openWorkflowDocument } from '../utils/workflowFiles.js';
 import { listPostgresNotifications, markPostgresNotificationsRead } from '../services/notificationApi.js';
 
@@ -90,6 +90,8 @@ const NotificationsPanel = () => {
   };
 
   const isClickable = (n) => Boolean(n.docId || n.link);
+  const hasDebitNoteAction = (n) =>
+    n.type === 'debit_note_eligibility' && Boolean(n.link) && hasPermission('debitnote.create');
 
   return (
     <div className="notifications-panel">
@@ -109,15 +111,18 @@ const NotificationsPanel = () => {
             <div className="notification-empty">No notifications yet.</div>
           ) : (
             <div className="notification-list">
-              {notifications.map((n) => (
+              {notifications.map((n) => {
+                const actionable = hasDebitNoteAction(n);
+                const clickable = isClickable(n) && !actionable;
+                return (
                 <div
                   key={n.id}
                   className={`notification-item type-${n.type}${isClickable(n) ? ' is-clickable' : ''}${n.docId ? ' has-document' : ''}`}
-                  role={isClickable(n) ? 'button' : undefined}
-                  tabIndex={isClickable(n) ? 0 : undefined}
-                  onClick={() => { if (isClickable(n)) activate(n); }}
+                  role={clickable ? 'button' : undefined}
+                  tabIndex={clickable ? 0 : undefined}
+                  onClick={() => { if (clickable) activate(n); }}
                   onKeyDown={(e) => {
-                    if (isClickable(n) && (e.key === 'Enter' || e.key === ' ')) {
+                    if (clickable && (e.key === 'Enter' || e.key === ' ')) {
                       e.preventDefault();
                       activate(n);
                     }
@@ -129,8 +134,18 @@ const NotificationsPanel = () => {
                   </div>
                   <div className="notification-item-message">{n.message}</div>
                   <div className="notification-item-time">{n.dateTime}</div>
+                  {actionable && (
+                    <button
+                      type="button"
+                      className="button-small button-primary"
+                      onClick={() => activate(n)}
+                    >
+                      Create Debit Note
+                    </button>
+                  )}
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

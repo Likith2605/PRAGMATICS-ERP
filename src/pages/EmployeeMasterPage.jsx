@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { DEPARTMENTS, ROLES_BY_DEPARTMENT, ROLE_PERMISSIONS, roleKeyForRole, normalizeDepartment, isAdmin } from '../utils/permissions.js';
+import EmployeeProfileForm from '../components/EmployeeProfileForm.jsx';
 import {
   listDepartments, listRoles, createDepartment, createRole, deleteDepartment, deleteRole,
   updateDepartment, updateRole, restoreDepartment, restoreRole, getRolePermissions, saveRolePermissions
 } from '../services/departmentRoleCatalogApi.js';
-import { listEmployees, createEmployee, updateEmployee, deleteEmployee, restoreEmployee } from '../services/employeeApi.js';
+import { listEmployees, listEmployeeProfiles, createEmployee, updateEmployee, deleteEmployee, restoreEmployee } from '../services/employeeApi.js';
 import { stableDepartmentId, stableRoleId } from '../../shared/roleIdentity.js';
 
 const EMPTY_FORM = {
@@ -45,6 +46,11 @@ const EmployeeMasterPage = () => {
   const [employeeError, setEmployeeError] = useState('');
   const [includeDeleted, setIncludeDeleted] = useState(false);
   const [showModal, setShowModal] = useState(false);
+  const [showProfileForm, setShowProfileForm] = useState(false);
+  const [profileEmployee, setProfileEmployee] = useState(null);
+  const [profileRecords, setProfileRecords] = useState([]);
+  const [profilesLoading, setProfilesLoading] = useState(true);
+  const [profileError, setProfileError] = useState('');
   const [editId, setEditId] = useState(null);
   const [editVersion, setEditVersion] = useState(null);
   const [editHasPassword, setEditHasPassword] = useState(false);
@@ -82,6 +88,25 @@ const EmployeeMasterPage = () => {
     const records = await listEmployees({ includeDeleted });
     setEmployees(records);
     return records;
+  };
+  const refreshProfiles = async () => {
+    if (!admin) {
+      setProfilesLoading(false);
+      return;
+    }
+    setProfilesLoading(true);
+    try {
+      setProfileRecords(await listEmployeeProfiles());
+      setProfileError('');
+    } catch (loadError) {
+      setProfileError(loadError.message || 'Employee profiles could not be loaded.');
+    } finally {
+      setProfilesLoading(false);
+    }
+  };
+  const openProfile = (employee = null) => {
+    setProfileEmployee(employee);
+    setShowProfileForm(true);
   };
   const refreshMasterCatalogs = async (isActive = () => true) => {
     setCatalogLoading(true);
@@ -123,6 +148,14 @@ const EmployeeMasterPage = () => {
     refreshMasterCatalogs(() => active).catch(() => {});
     const timer = window.setInterval(() => refreshMasterCatalogs(() => active).catch(() => {}), 15000);
     return () => { active = false; window.clearInterval(timer); };
+  }, [admin]);
+  useEffect(() => {
+    if (admin) refreshProfiles();
+    else {
+      setProfileRecords([]);
+      setProfileError('');
+      setProfilesLoading(false);
+    }
   }, [admin]);
   const rolesFor = (dept) => {
     const assignedRole = form.departmentAssignments.find((item) => item.department === dept)?.role;
@@ -516,6 +549,14 @@ const EmployeeMasterPage = () => {
     const assignmentText = assignmentsFor(e).map((assignment) => `${assignment.department} ${assignment.role}`).join(' ');
     return [e.name, e.employeeId, e.department, assignmentText, e.designation, e.mobile, e.email].join(' ').toLowerCase().includes(q);
   });
+  const profileFor = (employee) => profileRecords.find((profile) => profile.id === employee.id);
+  const profileStatusFor = (employee) => {
+    if (isServerAdminRecord(employee)) return 'Not applicable';
+    const profile = profileFor(employee);
+    if (profilesLoading) return 'Checking…';
+    if (profileError && !profile) return 'Status unavailable';
+    return profile?.hasProfile ? 'Profile Added' : 'Profile Not Added';
+  };
 
   return (
     <section className="page-section">
@@ -526,7 +567,8 @@ const EmployeeMasterPage = () => {
         <div className="header-actions">
           {admin && (
             <>
-              <button type="button" className="button-primary" onClick={openAdd}>+ Add Employee</button>
+              <button type="button" className="button-primary" onClick={() => openProfile()}>+ Add Employee</button>
+              <button type="button" className="button-secondary" onClick={openAdd}>Create ERP Account</button>
             </>
           )}
         </div>
@@ -548,6 +590,7 @@ const EmployeeMasterPage = () => {
           </button>
         )}
         {deleteNotice && <div className={deleteNotice.type === 'success' ? 'employee-delete-notice success' : 'employee-delete-notice error'} role="status">{deleteNotice.message}</div>}
+        {profileError && <div className="form-error" role="alert">{profileError} <button type="button" className="button-secondary button-small" onClick={refreshProfiles}>Retry</button></div>}
         {employeeLoading && <div className="muted-text" role="status">Loading employees from PostgreSQL…</div>}
         {employeeError && <div className="form-error" role="alert">{employeeError} <button type="button" className="button-secondary button-small" onClick={() => refresh().catch((error) => setEmployeeError(error.message))}>Retry</button></div>}
 
@@ -568,15 +611,16 @@ const EmployeeMasterPage = () => {
                 <th>Assigned Departments · Roles</th>
                 <th>Login Status</th>
                 <th>Account Status</th>
+                {admin && <th>Profile Status</th>}
                 {admin && <th>Actions</th>}
               </tr>
             </thead>
             <tbody>
               {employeeLoading ? (
-                <tr><td colSpan={admin ? 7 : 6} className="no-history-row">Loading employees…</td></tr>
+                <tr><td colSpan={admin ? 7 : 5} className="no-history-row">Loading employees…</td></tr>
               ) : filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={admin ? 7 : 6} className="no-history-row">{employeeError ? 'Employee data is unavailable.' : 'No employees found.'}</td>
+                  <td colSpan={admin ? 7 : 5} className="no-history-row">{employeeError ? 'Employee data is unavailable.' : 'No employees found.'}</td>
                 </tr>
               ) : (
                 filtered.map((emp) => (
@@ -602,10 +646,20 @@ const EmployeeMasterPage = () => {
                     </td>
                     {admin && (
                       <td>
+                        <span className={`status-badge ${profileFor(emp)?.hasProfile ? 'active' : profileError ? 'st-cancelled' : 'st-pending-store'}`}>
+                          {profileStatusFor(emp)}
+                        </span>
+                      </td>
+                    )}
+                    {admin && (
+                      <td>
                         <div className="table-actions">
                           {emp.deletedAt
                             ? <button type="button" className="button-secondary button-small" onClick={() => handleRestore(emp)}>Restore</button>
                             : isServerAdminRecord(emp) ? <span className="muted-text">Server managed</span> : <>
+                              <button type="button" className="button-secondary button-small" onClick={() => openProfile(emp)}>
+                                {profileError && !profileFor(emp) ? 'Open Profile' : profileFor(emp)?.hasProfile ? 'Edit Profile' : 'Add Profile'}
+                              </button>
                               <button type="button" className="button-secondary button-small" onClick={() => openEdit(emp)}>Edit</button>
                               <button type="button" className="button-secondary button-small" onClick={() => toggleActive(emp)}>
                                 {emp.active === false ? 'Activate' : 'Deactivate'}
@@ -627,7 +681,7 @@ const EmployeeMasterPage = () => {
         <div className="template-modal-backdrop" onClick={() => setShowModal(false)}>
           <div className="template-modal employee-modal" onClick={(e) => e.stopPropagation()}>
             <div className="template-modal-header">
-              <h3>{editId ? `Edit ${form.employeeId}` : 'Add Employee'}</h3>
+              <h3>{editId ? `Edit ${form.employeeId}` : 'Create ERP Account'}</h3>
               <button type="button" className="template-modal-close" onClick={() => setShowModal(false)} aria-label="Close">&times;</button>
             </div>
 
@@ -778,11 +832,24 @@ const EmployeeMasterPage = () => {
 
             <div className="template-modal-actions">
               <button type="button" className="button-secondary" onClick={() => setShowModal(false)}>Cancel</button>
-              <button type="button" className="button-primary" onClick={handleSave}>Save Employee</button>
+              <button type="button" className="button-primary" onClick={handleSave}>{editId ? 'Save Employee' : 'Create ERP Account'}</button>
             </div>
           </div>
         </div>
       )}
+      <EmployeeProfileForm
+        open={showProfileForm}
+        initialEmployee={profileEmployee}
+        employees={employees.filter((item) => !isServerAdminRecord(item))}
+        onClose={() => {
+          setShowProfileForm(false);
+          setProfileEmployee(null);
+        }}
+        onSaved={() => {
+          refresh().catch((loadError) => setEmployeeError(loadError.message || 'Employee records could not be refreshed.'));
+          refreshProfiles();
+        }}
+      />
       {masterDialog && <div className="template-modal-backdrop employee-master-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !masterSaving) setMasterDialog(null); }}>
         <form className="template-modal employee-master-dialog" onSubmit={saveMaster}>
           <div className="template-modal-header"><h3>{masterDialog.kind === 'department' ? 'Add Department' : `Add Role · ${masterDialog.department}`}</h3><button type="button" className="template-modal-close" onClick={() => setMasterDialog(null)} aria-label="Close">×</button></div>

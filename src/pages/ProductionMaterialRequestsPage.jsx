@@ -33,6 +33,12 @@ import {
   getMaterialRequestLines,
   getScopeQtyMaps
 } from '../utils/materialRequestTermsService.js';
+import {
+  calculateMaxMaterialRequestQty,
+  calculateRemainingMaterialQty,
+  getMaterialRequestMapQuantity,
+  isValidMaterialRequestQuantity
+} from '../utils/materialRequestQuantity.js';
 import NotificationsPanel from '../components/NotificationsPanel.jsx';
 import EmployeeSearchSelect from '../components/EmployeeSearchSelect.jsx';
 import MaterialStatusPanel from '../components/MaterialStatusPanel.jsx';
@@ -52,6 +58,7 @@ const EMPTY_LINE = {
   /* Terms & Requirement traceability (spec §8) */
   sourceType: '',
   termsRequirementItemId: '',
+  termsRequirementItemIds: [],
   itemId: '',
   termsRequiredQty: '',
   reason: '',
@@ -75,7 +82,12 @@ const mapInventoryRow = (row = {}) => ({
   itemName: row.material_name || row.itemName || row.payload?.itemName || '',
   unit: row.unit || row.payload?.unit || 'Nos',
   currentQty: Number(row.current_qty ?? row.currentQty ?? row.payload?.currentQty) || 0,
-  reservedQty: Number(row.payload?.reservedQty ?? row.reservedQty) || 0
+  reservedQty: Number(row.payload?.reservedQty ?? row.payload?.reserved_qty ?? row.reservedQty ?? row.reserved_qty) || 0,
+  availableQty: row.availableQty == null
+    ? Math.max(0,
+      (Number(row.current_qty ?? row.currentQty ?? row.payload?.currentQty) || 0) -
+      (Number(row.payload?.reservedQty ?? row.payload?.reserved_qty ?? row.reservedQty ?? row.reserved_qty) || 0))
+    : Math.max(0, Number(row.availableQty) || 0)
 });
 
 const decorateServerRequest = (request, inventory) => {
@@ -152,9 +164,19 @@ const ProductionMaterialRequestsPage = () => {
   const [loadError, setLoadError] = useState('');
 
   const canCreate = hasPermission('material_request.create');
+  const canEdit = hasPermission('material_request.edit');
   const canSubmit = hasPermission('material_request.submit');
   const canCancel = isAdmin();
   const canApprove = hasPermission('material_request.approve');
+  const canReject = hasPermission('material_issue.confirm');
+  const isProductionRole = isRole('production_manager') || isRole('production_employee');
+  const canEditRequest = (mr) => canEdit && isMRStatusEditable(mr.status) && (
+    !isProductionRole ||
+    (mr.status === 'Draft' &&
+      String(mr.created_by || '').trim().toLowerCase() === String(auth?.email || '').trim().toLowerCase())
+  );
+  const canSaveDraft = mode === 'edit' ? canEdit : canCreate;
+  const canSubmitForm = canSubmit && (mode === 'edit' ? canEdit : canCreate);
 
   const refresh = async () => {
     setLoadError('');
@@ -364,10 +386,11 @@ const ProductionMaterialRequestsPage = () => {
       sizeDimensions: ln.size || '',
       unit: ln.unit || 'Nos',
       /* Request Qty defaults to the remaining balance (spec §20). */
-      requiredQty: ln.inMaster ? String(ln.balanceQty) : '0',
+      requiredQty: ln.inMaster ? String(ln.maxRequestQty) : '0',
       purpose: ln.purpose || '',
       sourceType: SOURCE_TYPE.TERMS_REQUIREMENT,
       termsRequirementItemId: ln.termsRequirementItemId || '',
+      termsRequirementItemIds: ln.termsRequirementItemIds || [],
       itemId: ln.itemId || '',
       termsRequiredQty: String(ln.termsRequiredQty),
       reason: '',
@@ -514,11 +537,17 @@ const ProductionMaterialRequestsPage = () => {
     if (!(qty > 0)) return setAddItemError('Required quantity must be greater than zero.');
     const reason = String(addItem.reason || '').trim();
     if (!reason) return setAddItemError('A reason is required for an Additional Item (why it is not in Terms & Requirement).');
-    const already = (Number(scopeQty.requested[materialId]) || 0) + (Number(scopeQty.issued[materialId]) || 0);
-    const balance = Math.max(0, qty - already);
-    if (balance <= 0) {
+    const alreadyReq = getMaterialRequestMapQuantity(scopeQty.requested, materialId);
+    const alreadyIss = getMaterialRequestMapQuantity(scopeQty.issued, materialId);
+    const balance = calculateRemainingMaterialQty(qty, alreadyReq, alreadyIss);
+    const available = Math.max(0, Number(inv.availableQty ?? (
+      (Number(inv.currentQty) || 0) - (Number(inv.reservedQty) || 0)
+    )) || 0);
+    const maxRequestQty = calculateMaxMaterialRequestQty(balance, available);
+    const already = alreadyReq + alreadyIss;
+    if (maxRequestQty <= 0) {
       return setAddItemError(
-        `"${inv.itemName}": ${qty} ${inv.unit || ''} requested — ${already} already requested or issued for this Sales Order / Job Card, so nothing is left to request.`
+        `"${inv.itemName}": no request quantity is available. ${already} is already requested or issued and eligible Store stock is ${available}.`
       );
     }
     const me = getEmployeesForForm();
@@ -534,7 +563,7 @@ const ProductionMaterialRequestsPage = () => {
           spec: inv.spec || inv.materialDesc || '',
           sizeDimensions: inv.sizeDimensions || '',
           unit: inv.unit || 'Nos',
-          requiredQty: String(balance),
+          requiredQty: String(maxRequestQty),
           purpose: '',
           sourceType: SOURCE_TYPE.ADDITIONAL,
           termsRequirementItemId: '',
@@ -563,8 +592,24 @@ const ProductionMaterialRequestsPage = () => {
     if (isProdEmployee && form.jobCardNumber && !visibleJobCardNos.has(form.jobCardNumber)) {
       return 'Production employees can only request material for their own assigned Job Cards.';
     }
+    for (const line of lines) {
+      const entered = String(line.requiredQty ?? '').trim();
+      if (line.materialId && entered && Number(entered) !== 0 && !isValidMaterialRequestQuantity(entered)) {
+        return `"${line.materialName || line.materialId}": enter a positive quantity with no more than four decimal places.`;
+      }
+    }
     const ready = collectReadyLines();
-    if (ready.length === 0) return 'Add at least one material line with a request quantity greater than zero.';
+    if (ready.length === 0) {
+      const reservations = Object.values(scopeQty.requestReferences || {}).flat();
+      if (reservations.length) {
+        const refs = [...new Map(reservations.map((reservation) => [
+          reservation.mrNumber,
+          `${reservation.mrNumber} (${reservation.status})`
+        ])).values()];
+        return `No request quantity has been entered. Active request${refs.length === 1 ? '' : 's'} ${refs.join(', ')} contribute to Requested; check the displayed Balance before submitting.`;
+      }
+      return 'Add at least one material line with a request quantity greater than zero.';
+    }
     const seen = new Set();
     for (const ln of ready) {
       const key = String(ln.materialId).trim().toLowerCase();
@@ -575,13 +620,24 @@ const ProductionMaterialRequestsPage = () => {
     }
     for (const ln of ready) {
       const termsRequired = Number(ln.termsRequiredQty) || 0;
+      const invItem = inventory.find((item) =>
+        String(item.itemCode || '').trim().toLowerCase() === String(ln.materialId || '').trim().toLowerCase()
+      );
+      const eligibleStock = Math.max(0, Number(invItem?.availableQty ?? (
+        (Number(invItem?.currentQty) || 0) - (Number(invItem?.reservedQty) || 0)
+      )) || 0);
+      let maxRequestQty = eligibleStock;
       if (termsRequired > 0) {
-        const req = Number(scopeQty.requested[ln.materialId]) || 0;
-        const iss = Number(scopeQty.issued[ln.materialId]) || 0;
-        const balance = Math.max(0, termsRequired - req - iss);
-        if (ln.requiredQty > balance) {
-          return `"${ln.materialName}": request quantity ${ln.requiredQty} exceeds the remaining balance ${balance} (Required ${termsRequired} − Requested ${req} − Issued ${iss}).`;
-        }
+        const req = getMaterialRequestMapQuantity(scopeQty.requested, ln.materialId);
+        const iss = getMaterialRequestMapQuantity(scopeQty.issued, ln.materialId);
+        const balance = calculateRemainingMaterialQty(termsRequired, req, iss);
+        maxRequestQty = calculateMaxMaterialRequestQty(balance, eligibleStock);
+      }
+      if (ln.requiredQty > maxRequestQty) {
+        return `"${ln.materialName}": request quantity ${ln.requiredQty} exceeds the maximum ${maxRequestQty} (remaining requirement and eligible Store stock ${eligibleStock}).`;
+      }
+      if (!isValidMaterialRequestQuantity(ln.requiredQty)) {
+        return `"${ln.materialName}": enter a positive quantity with no more than four decimal places.`;
       }
       if (ln.sourceType === SOURCE_TYPE.ADDITIONAL && !String(ln.reason || '').trim()) {
         return `"${ln.materialName}": an Additional Item needs a reason (why it was not in Terms & Requirement).`;
@@ -592,6 +648,13 @@ const ProductionMaterialRequestsPage = () => {
 
   const handleSaveAsDraft = async () => {
     setFormError('');
+    if (!(mode === 'edit' ? canEdit : canCreate)) {
+      return setFormError(`Permission denied: material_request.${mode === 'edit' ? 'edit' : 'create'}`);
+    }
+    if (mode === 'edit') {
+      const current = serverMRS.find((row) => row.mrNumber === editMrNumber);
+      if (!current || !canEditRequest(current)) return setFormError('You may edit only your own Draft Material Requests.');
+    }
     const error = validateForm();
     if (error) return setFormError(error);
     const ready = collectReadyLines();
@@ -615,6 +678,14 @@ const ProductionMaterialRequestsPage = () => {
 
   const handleSubmitDirect = async () => {
     setFormError('');
+    if (!canSubmit) return setFormError('Permission denied: material_request.submit');
+    if (!(mode === 'edit' ? canEdit : canCreate)) {
+      return setFormError(`Permission denied: material_request.${mode === 'edit' ? 'edit' : 'create'}`);
+    }
+    if (mode === 'edit') {
+      const current = serverMRS.find((row) => row.mrNumber === editMrNumber);
+      if (!current || !canEditRequest(current)) return setFormError('You may submit only your own Draft Material Requests.');
+    }
     const error = validateForm();
     if (error) return setFormError(error);
     const ready = collectReadyLines();
@@ -622,7 +693,7 @@ const ProductionMaterialRequestsPage = () => {
       setBusy(true);
       let mr = mode === 'edit' && editMrNumber
         ? await updateServerMaterialRequest(editMrNumber, { ...form, items: ready }, Number(serverMRS.find((row) => row.mrNumber === editMrNumber)?.recordVersion) || 1)
-        : await createServerMaterialRequest({ ...form, items: ready, status: 'Submitted' });
+        : await createServerMaterialRequest({ ...form, items: ready, status: 'Draft' });
       mr = await submitServerMaterialRequest(mr.mrNumber, Number(mr.recordVersion) || 1);
       await refresh();
       setBusy(false);
@@ -639,7 +710,11 @@ const ProductionMaterialRequestsPage = () => {
   };
 
   const handleEdit = (mr) => {
-    if (!isMRStatusEditable(mr.status)) {
+    if (!canEditRequest(mr)) {
+      if (isProductionRole && mr.status === 'Draft') {
+        alert('You may edit only your own Draft Material Requests.');
+        return;
+      }
       alert(`Cannot edit ${mr.mrNumber} — status is "${mr.status}".\nOnly Material Requests with no material issued yet can be edited.`);
       return;
     }
@@ -680,6 +755,7 @@ const ProductionMaterialRequestsPage = () => {
         purpose: it.purpose || '',
         sourceType: it.sourceType || (it.termsRequirementItemId ? SOURCE_TYPE.TERMS_REQUIREMENT : SOURCE_TYPE.ADDITIONAL),
         termsRequirementItemId: it.termsRequirementItemId || t?.termsRequirementItemId || '',
+        termsRequirementItemIds: it.termsRequirementItemIds || t?.termsRequirementItemIds || [],
         itemId: it.itemId || t?.itemId || '',
         termsRequiredQty: it.termsRequiredQty || t?.termsRequiredQty || '',
         reason: it.reason || '',
@@ -932,14 +1008,24 @@ const ProductionMaterialRequestsPage = () => {
                     const key = String(ln.materialId || '').trim();
                     const termsReq = Number(ln.termsRequiredQty) || 0;
                     const hasTerms = termsReq > 0;
-                    const alreadyReq = Number(scopeQty.requested[key]) || 0;
-                    const alreadyIss = Number(scopeQty.issued[key]) || 0;
-                    const balance = hasTerms ? Math.max(0, termsReq - alreadyReq - alreadyIss) : null;
-                    const invItem = key ? inventory.find((i) => i.itemCode === key) : null;
-                    const available = invItem ? Number(invItem.currentQty) || 0 : 0;
+                    const alreadyReq = getMaterialRequestMapQuantity(scopeQty.requested, key);
+                    const alreadyIss = getMaterialRequestMapQuantity(scopeQty.issued, key);
+                    const balance = hasTerms ? calculateRemainingMaterialQty(termsReq, alreadyReq, alreadyIss) : null;
+                    const invItem = key ? inventory.find((i) =>
+                      String(i.itemCode || '').trim().toLowerCase() === key.toLowerCase()
+                    ) : null;
+                    const available = invItem
+                      ? Math.max(0, Number(invItem.availableQty ?? (
+                        (Number(invItem.currentQty) || 0) - (Number(invItem.reservedQty) || 0)
+                      )) || 0)
+                      : 0;
                     const shortage = balance != null ? Math.max(0, balance - available) : 0;
+                    const maxRequestQty = balance == null
+                      ? available
+                      : calculateMaxMaterialRequestQty(balance, available);
                     const srcType = ln.sourceType || (ln.termsRequirementItemId ? SOURCE_TYPE.TERMS_REQUIREMENT : '');
-                    const overLimit = balance != null && (Number(ln.requiredQty) || 0) > balance;
+                    const overLimit = (Number(ln.requiredQty) || 0) > maxRequestQty;
+                    const requestReferences = scopeQty.requestReferences?.[key.toLowerCase()] || [];
                     return (
                       <tr key={idx}>
                         <td>{idx + 1}</td>
@@ -964,7 +1050,14 @@ const ProductionMaterialRequestsPage = () => {
                           ) : <span className="muted-text">—</span>}
                         </td>
                         <td>{hasTerms ? termsReq : '—'}</td>
-                        <td>{key ? alreadyReq : '—'}</td>
+                        <td>
+                          {key ? alreadyReq : '—'}
+                          {requestReferences.map((reservation) => (
+                            <div key={reservation.mrNumber} className="muted-text" style={{ fontSize: '10px' }}>
+                              {reservation.mrNumber} · {reservation.status}
+                            </div>
+                          ))}
+                        </td>
                         <td>{key ? alreadyIss : '—'}</td>
                         <td>{balance != null ? balance : '—'}</td>
                         <td>
@@ -975,14 +1068,18 @@ const ProductionMaterialRequestsPage = () => {
                           <input
                             type="number"
                             min="0"
-                            step="any"
-                            max={balance != null ? balance : undefined}
+                            step="0.0001"
+                            max={key ? maxRequestQty : undefined}
                             disabled={!key || !invItem}
                             className="action-select form-input"
                             value={ln.requiredQty}
                             onChange={(e) => updateLine(idx, 'requiredQty', e.target.value)}
                           />
-                          {overLimit && <div className="line-error">Max {balance}</div>}
+                          {key && (
+                            <div className={overLimit ? 'line-error' : 'muted-text'} style={{ fontSize: '10px' }}>
+                              Max {maxRequestQty}
+                            </div>
+                          )}
                         </td>
                         <td>
                           <input type="text" className="action-select form-input" value={ln.unit} readOnly />
@@ -1019,8 +1116,9 @@ const ProductionMaterialRequestsPage = () => {
               </table>
             </div>
             <div className="muted-text" style={{ fontSize: '11.5px', marginTop: '8px' }}>
-              Balance = Required − Already Requested − Already Issued. A line with Request Qty 0 is left out of this
-              request. Source: <span className="source-badge source-terms">Terms Requirement</span> is fetched
+              Balance = Required − unissued active requests − actual issued. Max Request Qty = the lower of Balance
+              and eligible Store stock. Active request numbers and statuses appear below Requested. A line with
+              Request Qty 0 is left out of this request. Source: <span className="source-badge source-terms">Terms Requirement</span> is fetched
               automatically, <span className="source-badge source-additional">Additional Item</span> is added here.
             </div>
           </div>
@@ -1033,12 +1131,12 @@ const ProductionMaterialRequestsPage = () => {
           {formError && <div className="form-error">{formError}</div>}
 
           <div className="template-modal-actions start-actions">
-            <button type="button" className="button-secondary" onClick={handleSaveAsDraft} disabled={busy}>
+            {canSaveDraft && <button type="button" className="button-secondary" onClick={handleSaveAsDraft} disabled={busy}>
               {busy ? 'Saving...' : (mode === 'edit' ? 'Save Changes' : 'Save as Draft')}
-            </button>
-            <button type="button" className="button-primary" onClick={handleSubmitDirect} disabled={busy}>
+            </button>}
+            {canSubmitForm && <button type="button" className="button-primary" onClick={handleSubmitDirect} disabled={busy}>
               {busy ? 'Submitting...' : 'Save & Submit to Store'}
-            </button>
+            </button>}
           </div>
 
           {showAddItem && (
@@ -1140,6 +1238,7 @@ const ProductionMaterialRequestsPage = () => {
           canSubmit={canSubmit}
           canCancel={canCancel}
           canApprove={canApprove}
+          canReject={canReject}
           onBack={() => { setMode('list'); setViewMrNumber(null); navigate('/production/material-requests'); }}
           onSubmit={() => { handleSubmit(selected); refresh(); setViewMrNumber(selected.mrNumber); }}
           onCancel={() => { handleCancel(selected); refresh(); }}
@@ -1222,7 +1321,7 @@ const ProductionMaterialRequestsPage = () => {
                         <td>
                           <div className="table-actions">
                             <button type="button" className="button-secondary button-small" onClick={() => { setMode('view'); setViewMrNumber(mr.mrNumber); }}>View</button>
-                            <button type="button" className="button-secondary button-small" onClick={() => handleEdit(mr)}>Edit</button>
+                            {canEditRequest(mr) && <button type="button" className="button-secondary button-small" onClick={() => handleEdit(mr)}>Edit</button>}
                             {isAdmin() && <button type="button" className="button-secondary button-small" style={{ color: '#dc2626', borderColor: '#fca5a5' }} onClick={() => handleDelete(mr)}>Delete</button>}
                             {canSubmit && mr.status === 'Draft' && (
                               <button type="button" className="button-primary button-small" onClick={() => handleSubmit(mr)}>Submit</button>
@@ -1378,7 +1477,7 @@ const StoreAckBlock = ({ mr, onOpenIndent, requests, inventory, indents }) => {
   );
 };
 
-const SelectedView = ({ mr, storeIssues = [], inventory = [], requests = [], indents = [], canSubmit, canCancel, canApprove, onBack, onSubmit, onCancel, onClose, onApprove, onRejectMR }) => {
+const SelectedView = ({ mr, storeIssues = [], inventory = [], requests = [], indents = [], canSubmit, canCancel, canApprove, canReject, onBack, onSubmit, onCancel, onClose, onApprove, onRejectMR }) => {
   const navigate = useNavigate();
   const shortages = getServerMaterialShortages(mr, inventory);
   const issues = storeIssues.filter((i) => i.mrNumber === mr.mrNumber);
@@ -1399,11 +1498,11 @@ const SelectedView = ({ mr, storeIssues = [], inventory = [], requests = [], ind
           <div><strong>Customer:</strong> {mr.customer || '—'}</div>
           <div><strong>Part Name:</strong> {mr.partName || '—'}</div>
           <div><strong>Drawing No:</strong> {mr.drawingNumber || '—'}</div>
-          <div><strong>Request Date:</strong> {mr.requestDate}</div>
+          <div><strong>Request Date:</strong> {mr.requestDate || '—'}</div>
           <div><strong>Required Date:</strong> {mr.requiredDate || '—'}</div>
           <div><strong>Priority:</strong> {mr.priority || 'Normal'}</div>
           <div><strong>Requested By:</strong> {mr.requestedBy} ({mr.requestedByEmpId || '—'})</div>
-          <div><strong>Created:</strong> {mr.createdAt}</div>
+          <div><strong>Created:</strong> {mr.createdAt || '—'}</div>
         </div>
 
         <StoreAckBlock
@@ -1492,10 +1591,10 @@ const SelectedView = ({ mr, storeIssues = [], inventory = [], requests = [], ind
             <button type="button" className="button-primary" onClick={onSubmit}>Submit to Store</button>
           </div>
         )}
-        {mr.status === STATUS.SUBMITTED && canApprove && (
+        {mr.status === STATUS.SUBMITTED && (canApprove || canReject) && (
           <div className="template-modal-actions start-actions">
-            <button type="button" className="button-primary" onClick={onApprove} style={{ background: '#16a34a' }}>Approve & Send to Store</button>
-            <button type="button" className="button-secondary" onClick={onRejectMR} style={{ color: '#dc2626', borderColor: '#fca5a5' }}>Reject</button>
+            {canApprove && <button type="button" className="button-primary" onClick={onApprove} style={{ background: '#16a34a' }}>Approve & Send to Store</button>}
+            {canReject && <button type="button" className="button-secondary" onClick={onRejectMR} style={{ color: '#dc2626', borderColor: '#fca5a5' }}>Reject</button>}
           </div>
         )}
         {canCancel && ['Draft', 'Submitted', 'Pending Store', 'Partially Issued'].includes(mr.status) && (

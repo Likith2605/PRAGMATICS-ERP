@@ -50,6 +50,131 @@ export const emptyProcess = () => {
   };
 };
 
+export const routingOperationKey = (process) => {
+  const name = String(process || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if ([
+    'turning',
+    'turning / facing',
+    'turning / facing (cnc / lathe)',
+    'turning (cnc / lathe)'
+  ].includes(name)) return 'turning';
+  if ([
+    'milling / grinding',
+    'milling/grinding',
+    'milling (vmc)',
+    'surface grinding',
+    'cylindrical grinding'
+  ].includes(name)) return 'millingGrinding';
+  return '';
+};
+
+export const makeMachineSnapshot = (machine) => {
+  if (!machine) return null;
+  const machineId = String(machine.machineId || machine.id || '').trim();
+  if (!machineId) return null;
+  return {
+    id: String(machine.id || machineId),
+    machineId,
+    name: String(machine.name || ''),
+    type: String(machine.type || machine.category || ''),
+    workCenter: String(machine.workCenter || ''),
+    location: String(machine.location || ''),
+    department: String(machine.department || ''),
+    status: String(machine.status || (machine.active === false ? 'Inactive' : 'Active'))
+  };
+};
+
+export const setRouteMachine = (process, machine) => {
+  const snapshot = makeMachineSnapshot(machine);
+  return {
+    ...process,
+    machineId: snapshot?.machineId || '',
+    machineNo: snapshot?.machineId || '',
+    machineName: snapshot?.name || '',
+    machineSnapshot: snapshot
+  };
+};
+
+export const updateRouteMachineById = (processes, operationId, machine) => {
+  const id = String(operationId || '');
+  if (!id) return processes;
+  return processes.map((process) => (
+    String(process.id || '') === id ? setRouteMachine(process, machine) : process
+  ));
+};
+
+export const syncOperationMachinesFromRouting = (processes, operations) => {
+  const next = { ...operations };
+  for (const key of ['turning', 'millingGrinding']) {
+    const operation = { ...(next[key] || {}) };
+    const candidates = processes.filter((process) =>
+      (process.operationKey || routingOperationKey(process.process)) === key
+    );
+    const linked = candidates.find((process) => String(process.id || '') === String(operation.routingOperationId || ''))
+      || candidates[0];
+    if (!linked) {
+      if (operation.routingOperationId) {
+        next[key] = {
+          ...operation,
+          routingOperationId: '',
+          machineId: '',
+          machineNo: '',
+          machineName: '',
+          machineSnapshot: null,
+          machine: ''
+        };
+      }
+      continue;
+    }
+
+    const machineId = String(linked.machineId || '');
+    const snapshot = linked.machineSnapshot
+      && String(linked.machineSnapshot.machineId || '').toUpperCase() === machineId.toUpperCase()
+      ? linked.machineSnapshot
+      : null;
+    const machineName = machineId ? String(linked.machineName || snapshot?.name || '') : '';
+    next[key] = {
+      ...operation,
+      routingOperationId: String(linked.id || ''),
+      machineId,
+      machineNo: machineId,
+      machineName,
+      machineSnapshot: snapshot,
+      machine: machineId ? `${machineId} - ${machineName || machineId}` : ''
+    };
+  }
+  return next;
+};
+
+export const resolveRouteMachine = (machineId, snapshot, machines, masterLoadStatus) => {
+  const id = String(machineId || '').trim();
+  if (!id) return null;
+  const current = machines.find((machine) =>
+    String(machine.machineId || machine.id || '').trim().toUpperCase() === id.toUpperCase()
+  );
+  if (current) return makeMachineSnapshot(current);
+  const saved = snapshot
+    && String(snapshot.machineId || snapshot.id || '').trim().toUpperCase() === id.toUpperCase()
+    ? makeMachineSnapshot(snapshot)
+    : null;
+  if (saved) {
+    return {
+      ...saved,
+      status: masterLoadStatus === 'ready' ? 'Deleted / unavailable' : saved.status
+    };
+  }
+  return {
+    id,
+    machineId: id,
+    name: 'Machine details unavailable',
+    type: '',
+    workCenter: '',
+    location: '',
+    department: '',
+    status: masterLoadStatus === 'ready' ? 'Deleted / unavailable' : 'Status unavailable'
+  };
+};
+
 export const defaultProcesses = () => [emptyProcess()];
 
 const mk = (v, fallback = '') => (v === undefined || v === null ? fallback : v);

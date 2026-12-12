@@ -199,6 +199,7 @@ export const ROLE_PERMISSIONS = {
   administrator: ['*'],
   production_manager: [
     'production.view',
+    'inventory.view',
     'inventory.item.lookup',
     'production.requirement.manage',
     'job_card.view',
@@ -209,8 +210,8 @@ export const ROLE_PERMISSIONS = {
     'job_card.update_progress',
     'material_request.view',
     'material_request.create',
+    'material_request.edit',
     'material_request.submit',
-    'material_request.approve',
     'material_request.cancel',
     'production.entry.create',
     'production.qc.view',
@@ -230,6 +231,9 @@ export const ROLE_PERMISSIONS = {
   ],
   production_employee: [
     'production.view',
+    'inventory.view',
+    'purchase_request.create',
+    'purchase_request.view',
     'inventory.item.lookup',
     'job_card.view',
     'job_card.update_progress',
@@ -239,6 +243,7 @@ export const ROLE_PERMISSIONS = {
     'production.qc.manage',
     'material_request.view',
     'material_request.create',
+    'material_request.edit',
     'material_request.submit',
     'material_request.cancel',
     'material_issue.view',
@@ -254,18 +259,20 @@ export const ROLE_PERMISSIONS = {
   ],
   store_manager: STORE_MANAGER_PERMISSION_MATRIX,
   store_incharge: [
-    'store.module', 'material_request.view', 'material_request.edit', 'material_issue.view',
+    'store.module', 'material_request.view', 'material_request.edit', 'material_request.submit', 'material_issue.view',
     'material_issue.create', 'material_issue.confirm', 'material_return.view', 'material_return.create',
     'inventory.view', 'inventory.adjust', 'inventory.transaction.view', 'purchase_request.create',
     'purchase_request.view', 'store.audit.view', 'employee.view', 'project.view', 'ht_outsource.view',
     'ht_outsource.store_action',     'indent.view', 'indent.create', 'indent.edit', 'indent.submit', 'purchase.order.receipt.view',
     'receipt.view', 'receipt.create', 'arrival.create', 'rejection.view', 'rejection.forward',
-    'debitnote.view', 'debitnote.create'
+    'debitnote.view',
+    'debitnote.create'
   ],
   store_employee: [
     'store.module',
     'material_request.view',
     'material_request.edit',
+    'material_request.submit',
     'material_issue.view',
     'material_issue.create',
     'material_issue.confirm',
@@ -290,11 +297,11 @@ export const ROLE_PERMISSIONS = {
     'arrival.create',
     'rejection.view',
     'rejection.forward',
-    'debitnote.view',
-    'debitnote.create'
+    'debitnote.view'
   ],
   sales_manager: [
     'sales.enquiry',
+    'inventory.view',
     'sales.quotation',
     'inventory.item.lookup',
     'sales.customer_order',
@@ -307,6 +314,9 @@ export const ROLE_PERMISSIONS = {
   ],
   sales_employee: [
     'sales.enquiry',
+    'inventory.view',
+    'purchase_request.create',
+    'purchase_request.view',
     'sales.quotation',
     'inventory.item.lookup',
     'sales.customer_order',
@@ -318,7 +328,7 @@ export const ROLE_PERMISSIONS = {
     'tally.export'
   ],
   sales_executive: [
-    'sales.enquiry', 'sales.quotation', 'inventory.item.lookup', 'sales.customer_order', 'sales_order.view',
+    'sales.enquiry', 'inventory.view', 'purchase_request.create', 'purchase_request.view', 'sales.quotation', 'inventory.item.lookup', 'sales.customer_order', 'sales_order.view',
     'invoice.view', 'delivery.view', 'delivery.create', 'project.view', 'tally.export'
   ],
   purchase_manager: [
@@ -344,11 +354,15 @@ export const ROLE_PERMISSIONS = {
     'debitnote.record',
     'backup.view',
     'vendor_quotation.revision',
+    'vendor_quotation.revision.request',
+    'vendor_quotation.revision.submit',
+    'vendor_enquiry.followup.create',
     'procurement.document.view',
     'procurement.document.upload'
   ],
   purchase_employee: [
     'purchase.reports.view',
+    'purchase_request.create',
     'purchase.order',
     'purchase.supplier_invoice',
     'purchase_request.view',
@@ -365,6 +379,9 @@ export const ROLE_PERMISSIONS = {
     'debitnote.view',
     'debitnote.create',
     'vendor_quotation.revision',
+    'vendor_quotation.revision.request',
+    'vendor_quotation.revision.submit',
+    'vendor_enquiry.followup.create',
     'procurement.document.view',
     'procurement.document.upload'
   ]

@@ -1,14 +1,16 @@
 import express from 'express';
 import { getPool } from './database.js';
 import { requireAdmin, safeAuditValues } from './auth.js';
-import { hasPermissionForRole } from './departmentAccess.js';
+import { hasPermissionForRole, normalizeDepartment } from './departmentAccess.js';
+import { isVyavasthaAdminRole, isVyavasthaManagerRole } from '../shared/vyavasthaRoleMapping.js';
 
 const router = express.Router();
 const bad = (message) => Object.assign(new Error(message), { status: 400 });
 const conflict = (message, current = null) => Object.assign(new Error(message), { status: 409, current });
 const notFound = (message) => Object.assign(new Error(message), { status: 404 });
 const text = (value) => String(value ?? '').trim();
-const isAdmin = (req) => req.user?.roleKey === 'admin' || req.user?.role === 'Administrator';
+const isAdmin = (req) => isVyavasthaAdminRole(req.user?.roleKey, req.user?.role);
+const isManager = (req) => isVyavasthaManagerRole(req.user?.roleKey, req.user?.role);
 const canonical = (value) => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
   : value && typeof value === 'object' ? `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`
     : JSON.stringify(value);
@@ -105,7 +107,24 @@ router.get('/', async (req, res) => {
   authorize(req, 'purchase_request.view');
   const client = await getPool().connect();
   try {
-    const rows = await client.query('SELECT * FROM purchase_requests WHERE deleted_at IS NULL ORDER BY created_at DESC,pr_number');
+    const employeeId = text(req.user?.employeeId);
+    const rows = isManager(req)
+      ? await client.query(
+          `SELECT * FROM purchase_requests
+           WHERE deleted_at IS NULL
+             AND COALESCE(payload->>'department', '')=$1
+           ORDER BY created_at DESC,pr_number`,
+          [normalizeDepartment(req.user?.department)]
+        )
+      : !isAdmin(req) && employeeId
+      ? await client.query(
+          `SELECT * FROM purchase_requests
+           WHERE deleted_at IS NULL
+             AND COALESCE(payload->>'requestedByEmployeeId', '')=$1
+           ORDER BY created_at DESC,pr_number`,
+          [employeeId]
+        )
+      : await client.query('SELECT * FROM purchase_requests WHERE deleted_at IS NULL ORDER BY created_at DESC,pr_number');
     const records = [];
     for (const row of rows.rows) records.push(await rowView(client, row));
     res.json({ records });
@@ -135,7 +154,15 @@ router.post('/', async (req, res) => {
     validate({ ...payload, prNumber: id }, { requireId: true });
     const exists = await client.query('SELECT 1 FROM purchase_requests WHERE pr_number=$1', [id]);
     if (exists.rowCount) throw conflict(`Purchase Request ${id} already exists or is protected by deletion.`);
-    const record = { ...payload, prNumber: id, mrNumber, status: 'Pending Approval', createdAt: new Date().toISOString() };
+    const record = {
+      ...payload,
+      prNumber: id,
+      mrNumber,
+      status: 'Pending Approval',
+      requestedByEmployeeId: req.user?.employeeId || '',
+      requestedBy: req.user?.email || req.user?.name || '',
+      createdAt: new Date().toISOString()
+    };
     const saved = await client.query(
       `INSERT INTO purchase_requests(pr_number,mr_number,status,project_id,payload,create_token,created_by,updated_by)
        VALUES($1,$2,$3,$4,$5::jsonb,$6,$7,$7) RETURNING *`,
@@ -163,6 +190,9 @@ async function transition(req, res, status, action) {
     const current = await client.query('SELECT * FROM purchase_requests WHERE pr_number=$1 AND deleted_at IS NULL FOR UPDATE', [req.params.prNumber]);
     if (!current.rowCount) throw notFound('Purchase Request not found.');
     const row = current.rows[0];
+    if (isManager(req) && normalizeDepartment(row.payload?.department || row.payload?.requestedByDepartment) !== normalizeDepartment(req.user?.department)) {
+      throw notFound('Purchase Request not found in your department.');
+    }
     if (Number(row.version) !== version) throw conflict('Purchase Request changed on the server. Reload before retrying.', await rowView(client, row));
     if (row.status !== 'Pending Approval') throw conflict(`Only a Pending Approval Purchase Request can be ${status.toLowerCase()}.`);
     const payload = { ...row.payload, status, decisionReason: reason, decidedBy: req.user?.email || '', decidedAt: new Date().toISOString() };
@@ -209,6 +239,16 @@ router.delete('/:prNumber', requireAdmin, async (req, res) => {
 
 router.get('/:prNumber/audit', async (req, res) => {
   authorize(req, 'purchase_request.view');
+  if (!isAdmin(req)) {
+    const current = await getPool().query('SELECT payload FROM purchase_requests WHERE pr_number=$1 AND deleted_at IS NULL LIMIT 1', [req.params.prNumber]);
+    if (!current.rowCount) throw notFound('Purchase Request not found.');
+    const payload = current.rows[0].payload || {};
+    if (isManager(req)) {
+      if (normalizeDepartment(payload.department || payload.requestedByDepartment) !== normalizeDepartment(req.user?.department)) throw notFound('Purchase Request not found in your department.');
+    } else if (text(req.user?.employeeId) && text(payload.requestedByEmployeeId) !== text(req.user?.employeeId)) {
+      throw notFound('Purchase Request not found for your employee identity.');
+    }
+  }
   const result = await getPool().query('SELECT id,actor_email,actor_role,action,reason,before_values,after_values,created_at FROM purchase_request_audit WHERE pr_number=$1 ORDER BY id DESC LIMIT 100', [req.params.prNumber]);
   res.json({ audit: result.rows });
 });

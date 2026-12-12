@@ -1,4 +1,4 @@
-import { useMemo, useState, useEffect, useRef } from 'react';
+import { useMemo, useState, useEffect, useRef, useCallback } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { FileText, Pencil } from 'lucide-react';
 import NotificationsPanel from '../components/NotificationsPanel.jsx';
@@ -26,9 +26,12 @@ import { saveWorkflowDocument, openWorkflowDocument } from '../utils/workflowFil
 import { generateMaterialReceiptPDF } from '../services/pdfGenerator.js';
 import { createVendorDeliveryRecordApi, deleteMaterialReceiptApi, listMaterialReceiptQualityChecksApi, listMaterialReceiptsApi } from '../services/materialReceiptApi.js';
 import { ensureQualityCheckReport } from '../services/qualityCheckReportService.js';
-import { listPurchaseOrders } from '../services/procurementIntakeApi.js';
+import { getPurchaseOrder, listPurchaseOrders } from '../services/procurementIntakeApi.js';
 import { listInventoryItems } from '../services/inventoryApi.js';
 import { flushErpStateSync } from '../services/erpStateSync.js';
+import { listModuleRecords } from '../services/moduleRecordsApi.js';
+import { buildMaterialReceiptRejectionReports } from '../utils/rejectionReportView.js';
+import { buildReplacementOptions, getReceiptTypeOptions } from '../utils/replacementEligibility.js';
 
 const badgeClass = (status) => `status-badge st-${String(status || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}`;
 const num = (v) => Number(v) || 0;
@@ -38,13 +41,20 @@ const createVendorDeliveryToken = () =>
   `vendor-delivery:${Date.now()}:${Math.random().toString(36).slice(2, 12)}`;
 
 /** Purchase Order PDF that Purchase sent to the Store Department on save. */
-const poDocumentsFor = (ref) => {
-  if (!ref) return [];
+const poDocumentsFor = (po) => {
+  const docs = po?.payload?.poDocuments || po?.poDocuments;
+  return Array.isArray(docs) ? docs : [];
+};
+
+const openLatestPODocument = async (poNumber, onError) => {
   try {
-    const docs = getPOByRef(ref)?.payload?.poDocuments;
-    return Array.isArray(docs) ? docs : [];
-  } catch {
-    return [];
+    const currentPO = await getPurchaseOrder(poNumber);
+    const document = poDocumentsFor(currentPO)[0];
+    if (!document) throw new Error(`No current Purchase Order PDF is available for ${poNumber}.`);
+    await openWorkflowDocument(document, onError);
+  } catch (error) {
+    if (typeof onError === 'function') onError(error);
+    else console.error(`Unable to open the current Purchase Order PDF for ${poNumber}`, error);
   }
 };
 
@@ -56,13 +66,15 @@ const poDocumentsFor = (ref) => {
  * pending), with this receipt's own booking counted back in where the report
  * already includes it.
  */
-const buildEditLines = (rec) => {
+const buildEditLines = (rec, projectedSource = null) => {
   const prog = getPOProgress(rec.poNumber, { excludeReceipt: rec.receiptNumber });
   const qcRec = getQualityCheckForReceipt(rec.receiptNumber);
-  const report = rec.rejectionNumber ? getRejectionReport(rec.rejectionNumber) : null;
+  const report = projectedSource || (rec.rejectionNumber ? getRejectionReport(rec.rejectionNumber) : null);
   const match = (rows, it) =>
     (rows || []).find(
       (i) =>
+        (it.replacementForReceiptLineNumber &&
+          Number(i.receiptLineNumber) === Number(it.replacementForReceiptLineNumber)) ||
         (it.materialCode && String(i.materialCode || '').toLowerCase() === String(it.materialCode).toLowerCase()) ||
         (!it.materialCode && i.materialName === it.materialName)
     );
@@ -75,7 +87,7 @@ const buildEditLines = (rec) => {
       ? Math.max(0, num(reportLine.rejectedQty) - num(reportLine.replacementQty)) + own
       : 0;
     const receivedAlready = reportLine
-      ? Math.max(0, num(reportLine.replacementQty) - own)
+      ? projectedSource ? num(reportLine.replacementQty) : Math.max(0, num(reportLine.replacementQty) - own)
       : pl ? num(pl.originalArrivedQty) : 0;
     const pendingQty = pl ? num(pl.pendingQty) : Math.max(0, num(it.orderedQty) - own);
     const cap = report ? outstanding : qcLine ? num(qcLine.acceptedQty) : pendingQty;
@@ -87,7 +99,10 @@ const buildEditLines = (rec) => {
       receivedAlready,
       pendingQty,
       outstandingRejected: outstanding,
+      rejectedQty: num(reportLine?.rejectedQty),
       replacementReceivedAlready: receivedAlready,
+      replacementAcceptedAlready: num(reportLine?.replacementAcceptedQty),
+      replacementForReceiptLineNumber: reportLine?.receiptLineNumber || it.replacementForReceiptLineNumber || 0,
       maxQty: Math.max(cap, own),
       receivedQty: String(own),
       batchNumber: it.batchNumber || '',
@@ -112,6 +127,9 @@ const MaterialReceiptsPage = () => {
   const [tick, setTick] = useState(0);
   const [serverReceipts, setServerReceipts] = useState([]);
   const [serverReceiptQCs, setServerReceiptQCs] = useState([]);
+  const [serverRejectionReports, setServerRejectionReports] = useState([]);
+  const [rejectionDataLoading, setRejectionDataLoading] = useState(true);
+  const [rejectionReportsError, setRejectionReportsError] = useState('');
   const [qcLoadError, setQcLoadError] = useState('');
   const [serverPOs, setServerPOs] = useState([]);
   const [inventoryItems, setInventoryItems] = useState([]);
@@ -188,6 +206,56 @@ const MaterialReceiptsPage = () => {
     } finally { setReceiptsLoading(false); }
   };
   useEffect(() => { refreshReceipts().catch(() => {}); }, []);
+  const refreshRejectionData = useCallback(async () => {
+    setRejectionDataLoading(true);
+    const [checksResult, reportsResult] = await Promise.allSettled([
+      listMaterialReceiptQualityChecksApi(),
+      listModuleRecords('rejectionReports')
+    ]);
+
+    if (checksResult.status === 'fulfilled') {
+      setServerReceiptQCs(checksResult.value);
+      setQcLoadError('');
+    } else {
+      setServerReceiptQCs([]);
+      setQcLoadError(checksResult.reason?.message || 'Quality Checks could not be loaded from PostgreSQL.');
+    }
+
+    if (reportsResult.status === 'fulfilled') {
+      setServerRejectionReports(reportsResult.value);
+      setRejectionReportsError('');
+    } else {
+      setServerRejectionReports([]);
+      setRejectionReportsError(reportsResult.reason?.message || 'Rejection Reports could not be loaded from PostgreSQL.');
+    }
+    setRejectionDataLoading(false);
+    return {
+      qualityChecks: checksResult.status === 'fulfilled' ? checksResult.value : null,
+      reports: reportsResult.status === 'fulfilled' ? reportsResult.value : null
+    };
+  }, []);
+  const refreshReplacementData = async () => {
+    const [receipts, rejectionData] = await Promise.all([refreshReceipts(), refreshRejectionData()]);
+    if (!rejectionData.qualityChecks || !rejectionData.reports) {
+      throw new Error('Latest replacement eligibility could not be loaded from PostgreSQL.');
+    }
+    return { receipts, ...rejectionData };
+  };
+  useEffect(() => { refreshRejectionData(); }, [refreshRejectionData]);
+  useEffect(() => {
+    const refreshVisibleData = () => {
+      refreshReceipts().catch(() => {});
+      refreshRejectionData();
+    };
+    window.addEventListener('focus', refreshVisibleData);
+    const interval = tab === 'rejections'
+      ? window.setInterval(refreshVisibleData, 60000)
+      : null;
+    return () => {
+      window.removeEventListener('focus', refreshVisibleData);
+      if (interval) window.clearInterval(interval);
+    };
+  }, [tab, refreshRejectionData]);
   useEffect(() => {
     let active = true;
     const handleDebitNoteAuthorityUpdated = () => {
@@ -205,17 +273,17 @@ const MaterialReceiptsPage = () => {
       window.removeEventListener('debit-note-authority-updated', handleDebitNoteAuthorityUpdated);
     };
   }, []);
-  useEffect(() => {
-    let active = true;
-    listMaterialReceiptQualityChecksApi()
-      .then((checks) => { if (active) { setServerReceiptQCs(checks); setQcLoadError(''); } })
-      .catch((error) => { if (active) { setServerReceiptQCs([]); setQcLoadError(error.message); } });
-    return () => { active = false; };
-  }, []);
   const receipts = useMemo(() => serverReceipts, [serverReceipts, tick]);
-  const rejections = useMemo(() => getRejectionReports(), [tick]);
+  const rejections = useMemo(
+    () => buildMaterialReceiptRejectionReports({
+      receipts: serverReceipts,
+      qualityChecks: serverReceiptQCs,
+      storedReports: serverRejectionReports
+    }),
+    [serverReceipts, serverReceiptQCs, serverRejectionReports]
+  );
   const canCreate = hasPermission('receipt.create');
-  const canViewRejections = hasPermission('rejection.view');
+  const canViewRejections = hasPermission('rejection.view') || hasPermission('receipt.view');
   const isStoreUser = hasPermission('store.module') && !hasPermission('purchase.order');
 
   const flash = (type, text) => {
@@ -236,7 +304,12 @@ const MaterialReceiptsPage = () => {
         .map((po) => {
           const progress = po.progress && typeof po.progress === 'object' ? po.progress : null;
           if (!progress) return null;
-          return { poNumber: po.reference, ...progress, poStatus: po.status };
+          return {
+            poNumber: po.reference,
+            ...progress,
+            poStatus: po.status,
+            poDocuments: Array.isArray(po.payload?.poDocuments) ? po.payload.poDocuments : []
+          };
         })
         .filter((p) => p && p.ordered > 0 && p.pending > 0 && p.poStatus !== 'Cancelled'),
     [serverPOs]
@@ -286,8 +359,14 @@ const MaterialReceiptsPage = () => {
           </button>
         )}
         {canViewRejections && (
-          <button type="button" className={`tab-link ${tab === 'rejections' ? 'active' : ''}`} onClick={() => { setTab('rejections'); setEditingReceipt(null); setOpenReceipt(null); }}>
-            Rejection Reports ({rejections.length})
+          <button type="button" className={`tab-link ${tab === 'rejections' ? 'active' : ''}`} onClick={() => {
+            setTab('rejections');
+            setEditingReceipt(null);
+            setOpenReceipt(null);
+            refreshReceipts().catch(() => {});
+            refreshRejectionData();
+          }}>
+            Rejection Reports ({receiptsLoading || rejectionDataLoading ? 'Loading…' : rejections.length})
           </button>
         )}
       </div>
@@ -345,8 +424,8 @@ const MaterialReceiptsPage = () => {
                       <td>{progress ? balance : '—'}</td>
                       <td>
                         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                          {poDocumentsFor(po.reference).map((document) => (
-                            <button key={document.id} type="button" className="button-small" onClick={() => openWorkflowDocument(document)}>PO PDF</button>
+                          {poDocumentsFor(po).map((document) => (
+                            <button key={document.id} type="button" className="button-small" onClick={() => openLatestPODocument(po.reference, (error) => flash('err', error.message))}>PO PDF</button>
                           ))}
                           {canReceive && <button type="button" className="button-small button-primary" onClick={() => { setTab('receipts'); setInitialPO(po.reference); setCreating(true); setEditingReceipt(null); setOpenReceipt(null); }}>Record Receipt</button>}
                         </div>
@@ -423,13 +502,13 @@ const MaterialReceiptsPage = () => {
                         </div>
                       </td>
                       <td>
-                        {poDocumentsFor(p.poNumber).map((d) => (
+                        {poDocumentsFor(p).map((d) => (
                           <button
                             key={d.id}
                             className="button-small"
                             style={{ color: '#1d4ed8', borderColor: '#bfdbfe', display: 'block', marginBottom: 4 }}
-                            onClick={() => openWorkflowDocument(d)}
-                            title={`Sent to the Store Department on save — ${d.name}`}
+                            onClick={() => openLatestPODocument(p.poNumber, (error) => flash('err', error.message))}
+                            title={`Open the current Purchase Order PDF — ${d.name}`}
                           >
                             <FileText size={14} aria-hidden="true" /> PO PDF
                           </button>
@@ -468,13 +547,45 @@ const MaterialReceiptsPage = () => {
             key={editingReceipt ? `edit-${editingReceipt}` : `po-${initialPO}`}
             initialPO={initialPO}
             editing={editingReceipt ? receiptFromServer(editingReceipt) : null}
-            onDone={async (receiptNumber) => {
-              try { await refreshReceipts(); } catch { return; }
+            replacementReports={rejections}
+            receiptRecords={serverReceipts}
+            qualityChecks={serverReceiptQCs}
+            onRefreshReplacementData={refreshReplacementData}
+            onDone={async (receiptNumber, result) => {
+              let refreshError = null;
+              try {
+                await Promise.all([refreshReceipts(), refreshRejectionData()]);
+              } catch (error) {
+                refreshError = error;
+              }
+              const serverResponse = result?.serverResponse || {};
+              if (serverResponse.record) {
+                setServerReceipts((current) => [
+                  serverResponse.record,
+                  ...current.filter((row) => String(row.receiptNumber) !== String(receiptNumber))
+                ]);
+              }
+              if (serverResponse.rejectionReport && !serverResponse.rejectionReport.readOnlyProjection) {
+                setServerRejectionReports((current) => [
+                  serverResponse.rejectionReport,
+                  ...current.filter((row) => String(row.rejectionNumber) !== String(serverResponse.rejectionReport.rejectionNumber))
+                ]);
+              }
+              if (serverResponse.qualityCheck?.qcNumber) {
+                setServerReceiptQCs((current) => [
+                  serverResponse.qualityCheck,
+                  ...current.filter((row) => String(row.qcNumber) !== String(serverResponse.qualityCheck.qcNumber))
+                ]);
+              }
               const wasEditing = Boolean(editingReceipt);
               setCreating(false);
               setEditingReceipt(null);
               setOpenReceipt(receiptNumber);
-              flash('ok', wasEditing ? `Receipt ${receiptNumber} updated.` : `Receipt ${receiptNumber} saved.`);
+              if (refreshError) {
+                flash('err', `Receipt ${receiptNumber} was saved, but its latest server data could not be loaded: ${refreshError.message}`);
+              } else {
+                flash('ok', wasEditing ? `Receipt ${receiptNumber} updated.` : `Receipt ${receiptNumber} saved.`);
+              }
             }}
             onCancel={() => { setCreating(false); setEditingReceipt(null); }}
             onError={(err) => flash('err', err.message)}
@@ -573,7 +684,20 @@ const MaterialReceiptsPage = () => {
           </div>
         ))}
 
-      {tab === 'rejections' && <RejectionsTab flash={flash} tick={tick} onTick={() => setTick((t) => t + 1)} />}
+      {tab === 'rejections' && (
+        <RejectionsTab
+          flash={flash}
+          tick={tick}
+          debitNoteLoadError={debitNoteLoadError}
+          reports={rejections}
+          loading={receiptsLoading || rejectionDataLoading}
+          loadErrors={[receiptsError, qcLoadError, rejectionReportsError].filter(Boolean)}
+          onTick={() => {
+            setTick((t) => t + 1);
+            refreshRejectionData();
+          }}
+        />
+      )}
     </section>
   );
 };
@@ -588,8 +712,21 @@ export const ReceiptForm = ({
   editing = null,
   mode = 'receipt',
   serverProgress = null,
+  replacementReports = [],
+  receiptRecords = [],
+  qualityChecks = [],
+  onRefreshReplacementData,
   onUploadStateChange
 }) => {
+  const editingProjection = editing?.replacementForQc
+    ? buildReplacementOptions({
+      reports: replacementReports,
+      receipts: receiptRecords,
+      qualityChecks,
+      poNumber: editing.poNumber,
+      excludeReceipt: editing.receiptNumber
+    }).find((report) => String(report.qcNumber) === String(editing.replacementForQc)) || null
+    : null;
   const [formPOs, setFormPOs] = useState([]);
   useEffect(() => {
     let active = true;
@@ -612,7 +749,7 @@ export const ReceiptForm = ({
   const [contactNumber, setContactNumber] = useState(editing?.contactNumber || '');
   const [transporter, setTransporter] = useState(editing?.transporter || '');
   const [remarks, setRemarks] = useState(editing?.remarks || '');
-  const [lines, setLines] = useState(() => (editing ? buildEditLines(editing) : []));
+  const [lines, setLines] = useState(() => (editing ? buildEditLines(editing, editingProjection) : []));
   const [docs, setDocs] = useState(editing?.documents || []);
   const [uploading, setUploading] = useState(false);
   const [savingVendorRecord, setSavingVendorRecord] = useState(false);
@@ -623,22 +760,55 @@ export const ReceiptForm = ({
     editing ? getQualityCheckForReceipt(editing.receiptNumber) : null
   );
   const [replacementFor, setReplacementFor] = useState(editing?.rejectionNumber || '');
+  const [freshReplacementSources, setFreshReplacementSources] = useState(null);
+  const [selectedReplacementOverride, setSelectedReplacementOverride] = useState(null);
+  const [refreshingReplacement, setRefreshingReplacement] = useState(false);
+  const [replacementRefreshError, setReplacementRefreshError] = useState('');
+  const [replacementRefreshNotice, setReplacementRefreshNotice] = useState('');
+  const replacementSelectionVersion = useRef(0);
+  useEffect(() => {
+    setFreshReplacementSources(null);
+    setSelectedReplacementOverride(null);
+  }, [replacementReports, receiptRecords, qualityChecks]);
 
   // While editing, the receipt's own quantities are excluded from the progress
   // so "Previously Received" / "Balance" describe the state after this save.
   const selectedServerProgress = formPOs.find((po) => String(po.reference) === String(poNumber))?.progress || null;
   const progress = mode === 'vendorRecord'
     ? serverProgress || selectedServerProgress
-    : poNumber ? getPOProgress(poNumber, editing ? { excludeReceipt: editing.receiptNumber } : {}) : null;
+    : poNumber
+      ? editing
+        ? getPOProgress(poNumber, { excludeReceipt: editing.receiptNumber })
+        : selectedServerProgress || getPOProgress(poNumber)
+      : null;
   /* PO PDF sent to Store by Purchase when the Purchase Order was saved. */
-  const poDocuments = poDocumentsFor(poNumber);
+  const selectedPORecord = formPOs.find((po) => String(po.reference) === String(poNumber));
+  const poDocuments = poDocumentsFor(selectedPORecord);
 
-  /* Rejection Reports on this PO that still have rejected quantity to replace. */
+  const currentReplacementReports = freshReplacementSources?.reports || replacementReports;
+  const currentReceiptRecords = freshReplacementSources?.receipts || receiptRecords;
+  const currentQualityChecks = freshReplacementSources?.qualityChecks || qualityChecks;
+  /* Replacement eligibility comes from the same PostgreSQL receipts and QCs as the rejection-report projection. */
   const openRejections = poNumber
-    ? getRejectionReports().filter((r) => String(r.poNumber) === String(poNumber) && num(r.pendingReplacementQty) > 0)
+    ? buildReplacementOptions({
+      reports: currentReplacementReports,
+      receipts: currentReceiptRecords,
+      qualityChecks: currentQualityChecks,
+      poNumber,
+      excludeReceipt: editing?.receiptNumber || ''
+    })
     : [];
+  const replacementOptionsForPO = (ref) => buildReplacementOptions({
+    reports: currentReplacementReports,
+    receipts: currentReceiptRecords,
+    qualityChecks: currentQualityChecks,
+    poNumber: ref,
+    excludeReceipt: editing?.receiptNumber || ''
+  });
   const replacementReport = replacementFor
-    ? openRejections.find((r) => r.rejectionNumber === replacementFor) || getRejectionReport(replacementFor)
+    ? (selectedReplacementOverride?.rejectionNumber === replacementFor
+      ? selectedReplacementOverride
+      : openRejections.find((r) => r.rejectionNumber === replacementFor) || getRejectionReport(replacementFor))
     : null;
   const replacementDebitNotes = replacementReport
     ? getDebitNoteSummaryForRejection(replacementReport.rejectionNumber)
@@ -646,10 +816,61 @@ export const ReceiptForm = ({
   const isReplacement = Boolean(replacementReport);
 
   /** One row per PO material, with the cap that applies to the selected source. */
-  const buildLines = (prog, qc, report) =>
-    (prog?.lines || []).map((l) => {
+  const buildLines = (prog, qc, report) => {
+    if (report) {
+      return (report.items || [])
+        .filter((line) => num(line.pendingReplacementQty) > 0)
+        .map((line) => {
+          const poLine = (prog?.lines || []).find(
+            (item) => Number(item.poLineNumber) === Number(line.poLineNumber)
+          ) || (prog?.lines || []).find(
+            (item) => String(item.materialCode || '').toLowerCase() === String(line.materialCode || '').toLowerCase()
+          );
+          const pending = num(line.pendingReplacementQty);
+          return {
+            poLineNumber: Number(line.poLineNumber || poLine?.poLineNumber) || 0,
+            purchaseOrderLineId: String(
+              line.purchaseOrderLineId || poLine?.purchaseOrderLineId ||
+              `${report.poNumber}:${Number(line.poLineNumber || poLine?.poLineNumber) || 0}`
+            ),
+            purchaseOrderId: report.poNumber,
+            materialCode: line.materialCode || '',
+            materialId: line.materialId || line.itemId || poLine?.materialId || line.materialCode || '',
+            materialName: line.materialName || '',
+            unit: line.unit || poLine?.unit || 'Nos',
+            orderedQty: num(line.orderedQty) || num(poLine?.orderedQty),
+            receivedAlready: num(line.replacementQty),
+            pendingQty: pending,
+            rejectedQty: num(line.rejectedQty),
+            outstandingRejected: pending,
+            replacementReceivedAlready: num(line.replacementQty),
+            replacementAcceptedAlready: num(line.replacementAcceptedQty),
+            replacementAwaitingQCQty: num(line.replacementAwaitingQCQty),
+            replacementForReceiptLineNumber: Number(line.receiptLineNumber) || 0,
+            originalReceiptLineNumber: Number(line.receiptLineNumber) || 0,
+            originalReceiptNumber: report.receiptNumber,
+            replacementForQcLineNumber: Number(line.qcLineNumber) || 0,
+            qualityCheckMaterialLineId: line.qualityCheckLineId ||
+              `${report.qcNumber}:${Number(line.qcLineNumber) || 0}`,
+            originalReceiptLineId: `${report.receiptNumber}:${Number(line.receiptLineNumber) || 0}`,
+            maxQty: pending,
+            receivedQty: String(pending),
+            batchNumber: line.batchNumber || '',
+            internalBatchId: line.internalBatchId || '',
+            lotNumber: line.lotNumber || '',
+            mfgDate: '',
+            expiryDate: '',
+            remarks: ''
+          };
+        });
+    }
+    return (prog?.lines || [])
+      .filter((line) => num(line.pendingQty) > 0)
+      .map((l) => {
       const matchLine = (rows) =>
         (rows || []).find(
+          (i) => Number(l.poLineNumber) > 0 && Number(i.poLineNumber) === Number(l.poLineNumber)
+        ) || (rows || []).find(
           (i) =>
             (l.materialCode && String(i.materialCode || '').toLowerCase() === String(l.materialCode).toLowerCase()) ||
             (!l.materialCode && i.materialName === l.materialName)
@@ -660,13 +881,14 @@ export const ReceiptForm = ({
         : 0;
       const qcLine = qc ? matchLine(qc.items) : null;
       const passedQty = qcLine ? num(qcLine.acceptedQty) : 0;
-      const maxQty = report ? outstanding : qc ? passedQty : l.pendingQty;
+      const maxQty = qc ? Math.min(num(l.pendingQty), passedQty) : num(l.pendingQty);
       return {
+        poLineNumber: Number(l.poLineNumber) || 0,
         materialCode: l.materialCode,
         materialName: l.materialName,
         unit: l.unit,
         orderedQty: l.orderedQty,
-        receivedAlready: reportLine ? num(reportLine.replacementQty) : l.originalArrivedQty,
+        receivedAlready: reportLine ? num(reportLine.replacementQty) : num(l.originalReceivedQty ?? l.originalArrivedQty),
         pendingQty: l.pendingQty,
         outstandingRejected: outstanding,
         replacementReceivedAlready: reportLine ? num(reportLine.replacementQty) : 0,
@@ -680,32 +902,140 @@ export const ReceiptForm = ({
         expiryDate: '',
         remarks: ''
       };
-    });
+      });
+  };
 
   const selectPO = (ref) => {
     setPoNumber(ref);
-    setReplacementFor('');
-    const prog = getPOProgress(ref);
+    const prog = formPOs.find((po) => String(po.reference) === String(ref))?.progress || getPOProgress(ref);
+    const replacementOptions = replacementOptionsForPO(ref);
+    const hasOriginalOption = num(prog?.pending) > 0;
+    const initialReplacement = !hasOriginalOption ? replacementOptions[0] : null;
+    setFreshReplacementSources(null);
+    setSelectedReplacementOverride(null);
+    setReplacementRefreshError('');
+    setReplacementRefreshNotice('');
+    setReplacementFor(initialReplacement?.rejectionNumber || '');
     // A completed inspection on this PO still waiting for its tax invoice:
     // link the receipt to it and pre-fill the passed quantity.
-    const qc = getUnlinkedQualityCheckForPO(ref);
+    const qc = initialReplacement ? null : getUnlinkedQualityCheckForPO(ref);
     setLinkedQc(qc);
-    setLines(buildLines(prog, qc, null));
+    setLines(buildLines(prog, qc, initialReplacement));
+    if (initialReplacement) void selectReplacement(initialReplacement.rejectionNumber, ref, prog, false);
   };
 
   /** Switch between an original delivery and a replacement against a rejection. */
-  const selectReplacement = (rejectionNumber) => {
+  const selectReplacement = async (
+    rejectionNumber,
+    selectedPO = poNumber,
+    selectedProgress = progress,
+    preserveExistingLines = true
+  ) => {
+    const selectionVersion = ++replacementSelectionVersion.current;
     setReplacementFor(rejectionNumber);
-    const report = rejectionNumber ? getRejectionReport(rejectionNumber) : null;
+    setReplacementRefreshError('');
+    setReplacementRefreshNotice('');
+    if (!rejectionNumber) {
+      setRefreshingReplacement(false);
+      setSelectedReplacementOverride(null);
+      const qc = getUnlinkedQualityCheckForPO(selectedPO);
+      setLinkedQc(qc);
+      setLines(buildLines(selectedProgress, qc, null));
+      return;
+    }
+
+    let report = replacementOptionsForPO(selectedPO).find(
+      (item) => item.rejectionNumber === rejectionNumber || item.qcNumber === rejectionNumber
+    ) || getRejectionReport(rejectionNumber);
+    if (onRefreshReplacementData) {
+      setRefreshingReplacement(true);
+      try {
+        const latest = await onRefreshReplacementData();
+        if (selectionVersion !== replacementSelectionVersion.current) return;
+        setFreshReplacementSources(latest);
+        const latestReport = buildReplacementOptions({
+          reports: latest.reports,
+          receipts: latest.receipts,
+          qualityChecks: latest.qualityChecks,
+          poNumber: selectedPO,
+          excludeReceipt: editing?.receiptNumber || ''
+        }).find((item) => item.rejectionNumber === rejectionNumber || item.qcNumber === rejectionNumber);
+        if (!latestReport) {
+          setReplacementFor('');
+          setSelectedReplacementOverride(null);
+          setLinkedQc(null);
+          setReplacementRefreshError(`Replacement availability for ${rejectionNumber} changed in PostgreSQL; no outstanding quantity remains. Review the refreshed receipt options.`);
+          return;
+        }
+        const refreshedLines = buildLines(selectedProgress, null, latestReport);
+        const priorLines = preserveExistingLines ? lines : [];
+        const nextLines = refreshedLines.map((line) => {
+          const previous = priorLines.find((item) =>
+            String(item.originalReceiptNumber || '') === String(line.originalReceiptNumber || '') &&
+            Number(item.replacementForReceiptLineNumber) === Number(line.replacementForReceiptLineNumber)
+          );
+          return previous && previous.receivedQty !== ''
+            ? { ...line, receivedQty: previous.receivedQty }
+            : line;
+        });
+        const availabilityChanged = refreshedLines.some((line) => {
+          const previous = priorLines.find((item) =>
+            String(item.originalReceiptNumber || '') === String(line.originalReceiptNumber || '') &&
+            Number(item.replacementForReceiptLineNumber) === Number(line.replacementForReceiptLineNumber)
+          );
+          return previous && Number(previous.maxQty) !== Number(line.maxQty);
+        });
+        setSelectedReplacementOverride(latestReport);
+        setLinkedQc(null);
+        setLines(nextLines);
+        if (availabilityChanged) {
+          setReplacementRefreshNotice('Replacement availability changed in PostgreSQL. Existing quantities were retained; review each row before saving.');
+        }
+        report = latestReport;
+      } catch (error) {
+        if (selectionVersion === replacementSelectionVersion.current) {
+          setReplacementRefreshError(`Latest replacement eligibility could not be loaded from PostgreSQL: ${error.message}`);
+        }
+        return;
+      } finally {
+        if (selectionVersion === replacementSelectionVersion.current) setRefreshingReplacement(false);
+      }
+    }
+    if (selectionVersion !== replacementSelectionVersion.current) return;
+    if (!onRefreshReplacementData) setSelectedReplacementOverride(report);
     const qc = report ? null : getUnlinkedQualityCheckForPO(poNumber);
     setLinkedQc(qc);
-    setLines(buildLines(progress, qc, report));
+    if (!onRefreshReplacementData) setLines(buildLines(selectedProgress, qc, report));
   };
+  useEffect(() => {
+    if (!initialPO || editing || replacementFor || poNumber !== initialPO) return;
+    const serverProgress = formPOs.find((po) => String(po.reference) === String(initialPO))?.progress;
+    if (!serverProgress?.lines?.length) return;
+    const qc = getUnlinkedQualityCheckForPO(initialPO);
+    setLinkedQc(qc);
+    setLines(buildLines(serverProgress, qc, null));
+  }, [formPOs, initialPO, editing, poNumber, replacementFor]);
+  const receiptTypeOptions = getReceiptTypeOptions(
+    editing && !editing.isReplacement ? Math.max(1, num(progress?.pending)) : num(progress?.pending),
+    openRejections
+  );
+  const hasOriginalOption = receiptTypeOptions.some((option) => option.value === 'original');
+  const firstReplacementOption = receiptTypeOptions.find((option) => option.type === 'replacement');
+  const effectiveReceiptType = receiptTypeOptions.some((option) => option.value === replacementFor)
+    ? replacementFor
+    : hasOriginalOption
+      ? 'original'
+      : firstReplacementOption?.value || receiptTypeOptions[0]?.value || 'none';
 
   useEffect(() => {
     if (initialPO && !poNumber) selectPO(initialPO);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  useEffect(() => {
+    if (editing || !poNumber || replacementFor || hasOriginalOption || !firstReplacementOption) return;
+    selectReplacement(firstReplacementOption.value);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editing, poNumber, replacementFor, hasOriginalOption, firstReplacementOption?.value]);
 
   const setLine = (idx, field, value) =>
     setLines((prev) => prev.map((l, i) => (i === idx ? { ...l, [field]: value } : l)));
@@ -739,6 +1069,12 @@ export const ReceiptForm = ({
       setSavingVendorRecord(true);
     }
     try {
+      if (!savingVendorDeliveryRecord && refreshingReplacement) {
+        throw new Error('Wait for the latest PostgreSQL replacement availability to finish loading.');
+      }
+      if (!savingVendorDeliveryRecord && replacementRefreshError) {
+        throw new Error(replacementRefreshError);
+      }
       if (editing) {
         const result = await updateMaterialReceipt(editing.receiptNumber, {
           invoiceNumber,
@@ -753,7 +1089,7 @@ export const ReceiptForm = ({
           items: lines,
           documents: docs
         });
-        onDone(result.receipt.receiptNumber);
+        await onDone(result.receipt.receiptNumber, result);
         return;
       }
       if (mode === 'vendorRecord') {
@@ -799,9 +1135,11 @@ export const ReceiptForm = ({
         items: lines,
         documents: docs,
         linkedQcNumber: linkedQc ? linkedQc.qcNumber : '',
-        replacementForRejection: replacementFor
+        replacementForRejection: replacementReport?.readOnlyProjection ? '' : replacementReport?.rejectionNumber || '',
+        replacementForQc: replacementReport?.qcNumber || '',
+        replacementSource: replacementReport
       });
-      onDone(result.receipt.receiptNumber);
+      await onDone(result.receipt.receiptNumber, result);
     } catch (err) {
       onError(err);
     } finally {
@@ -832,6 +1170,21 @@ export const ReceiptForm = ({
           documents can be corrected until the material is added to inventory.
         </div>
       )}
+      {refreshingReplacement && (
+        <div role="status" style={{ padding: '10px 12px', marginBottom: 12, border: '1px solid #bfdbfe', borderRadius: 8, background: '#eff6ff', color: '#1e40af' }}>
+          Refreshing replacement availability from PostgreSQL…
+        </div>
+      )}
+      {replacementRefreshNotice && (
+        <div role="status" style={{ padding: '10px 12px', marginBottom: 12, border: '1px solid #fde68a', borderRadius: 8, background: '#fffbeb', color: '#92400e' }}>
+          {replacementRefreshNotice}
+        </div>
+      )}
+      {replacementRefreshError && (
+        <div role="alert" style={{ padding: '10px 12px', marginBottom: 12, border: '1px solid #fecaca', borderRadius: 8, background: '#fef2f2', color: '#b91c1c' }}>
+          {replacementRefreshError}
+        </div>
+      )}
       <div className="form-section">
         <div className="section-heading">
           <h3>{mode === 'vendorRecord' ? 'Vendor Delivery Record' : 'Receipt Header'}</h3>
@@ -851,10 +1204,10 @@ export const ReceiptForm = ({
               >
                 <option value="">-- Select PO --</option>
                 {pos.map((p) => {
-                  const prog = getPOProgress(p.reference);
+                  const prog = p.progress || getPOProgress(p.reference);
                   return (
                     <option key={p.reference} value={p.reference}>
-                      {p.reference} — {p.vendor} (Pending {prog.pending}
+                      {p.reference} — {p.vendor} (Original pending {prog.pending}
                       {prog.pendingReplacement > 0 ? ` · Replacement ${prog.pendingReplacement}` : ''})
                     </option>
                   );
@@ -866,17 +1219,16 @@ export const ReceiptForm = ({
             <label>Receipt Type *</label>
             <select
               required
-              value={replacementFor || 'original'}
-              disabled={!poNumber || Boolean(editing)}
-              onChange={(e) => selectReplacement(e.target.value === 'original' ? '' : e.target.value)}
+              value={effectiveReceiptType}
+              disabled={!poNumber || Boolean(editing) || refreshingReplacement}
+              onChange={(e) => selectReplacement(['original', 'none'].includes(e.target.value) ? '' : e.target.value)}
             >
               {/* "original" (not "") — a required select whose option has an empty
                   value is treated by the browser as "nothing selected" and blocks
                   the whole form with "Please select an item in the list." */}
-              <option value="original">Original delivery</option>
-              {openRejections.map((r) => (
-                <option key={r.rejectionNumber} value={r.rejectionNumber}>
-                  Replacement — {r.rejectionNumber} ({num(r.pendingReplacementQty)} outstanding)
+              {receiptTypeOptions.map((option) => (
+                <option key={option.value} value={option.value} disabled={option.disabled}>
+                  {option.label}
                 </option>
               ))}
             </select>
@@ -890,8 +1242,8 @@ export const ReceiptForm = ({
                     key={d.id}
                     type="button"
                     className="button-secondary button-small"
-                    onClick={() => openWorkflowDocument(d)}
-                    title={`Sent to the Store Department on save — ${d.name}`}
+                    onClick={() => openLatestPODocument(poNumber, onError)}
+                    title={`Open the current Purchase Order PDF — ${d.name}`}
                   >
                     <FileText size={14} aria-hidden="true" /> {d.name}
                   </button>
@@ -901,7 +1253,7 @@ export const ReceiptForm = ({
           )}
           <div className="field-group">
             <label>Project ID</label>
-            <input readOnly value={(getPOByRef(poNumber) || {}).projectRef || progress?.projectId || '—'} />
+            <input readOnly value={selectedPORecord?.projectRef || selectedPORecord?.payload?.poDetails?.projectRef || (getPOByRef(poNumber) || {}).projectRef || progress?.projectId || '—'} />
           </div>
           <div className="field-group">
             <label>Invoice Number *</label>
@@ -936,8 +1288,20 @@ export const ReceiptForm = ({
           </div>
           <div className="section-grid">
             <div className="field-group">
-              <label>Rejected Quantity</label>
+              <label>Original Rejected Quantity</label>
               <input readOnly value={(replacementReport.items || []).reduce((a, i) => a + num(i.rejectedQty), 0)} />
+            </div>
+            <div className="field-group">
+              <label>Replacement Received</label>
+              <input readOnly value={(replacementReport.items || []).reduce((a, i) => a + num(i.replacementReceivedQty ?? i.replacementQty), 0)} />
+            </div>
+            <div className="field-group">
+              <label>Replacement Accepted</label>
+              <input readOnly value={(replacementReport.items || []).reduce((a, i) => a + num(i.replacementAcceptedQty), 0)} />
+            </div>
+            <div className="field-group">
+              <label>Replacement Awaiting QC</label>
+              <input readOnly value={(replacementReport.items || []).reduce((a, i) => a + num(i.replacementAwaitingQCQty), 0)} />
             </div>
             <div className="field-group">
               <label>Still to Replace</label>
@@ -957,7 +1321,7 @@ export const ReceiptForm = ({
             </div>
             <div className="field-group">
               <label>Vendor</label>
-              <input readOnly value={(getPOByRef(poNumber) || {}).vendor || ''} />
+              <input readOnly value={selectedPORecord?.vendor || selectedPORecord?.payload?.vendorDetails?.companyName || (getPOByRef(poNumber) || {}).vendor || ''} />
             </div>
           </div>
           <p style={{ color: '#92400e', fontSize: '12.5px', fontWeight: 600, marginTop: '10px' }}>
@@ -1016,9 +1380,16 @@ export const ReceiptForm = ({
         <div className="form-section">
           <div className="section-heading">
             <h3>
-              {isReplacement ? `Replacement Receipt — ${replacementReport.rejectionNumber}` : `PO ${progress.poNumber}`} —
-              Ordered Quantity {progress.ordered} | Physical Receipt Balance {progress.physicalReceiptBalance} | Accepted Quantity Shortage {progress.acceptedQuantityShortage}
-              {progress.openRejected > 0 ? ` | Unresolved Rejected ${progress.openRejected}` : ''}
+              {isReplacement
+                ? `PO ${poNumber} — Replacement for ${replacementReport.qcNumber}`
+                : `PO ${poNumber}`} —
+                Ordered {progress.ordered} | Original Received {progress.originalReceived ?? progress.originalArrived} | Original Balance {progress.pending}
+                | Accepted {progress.accepted} | Rejected {progress.rejected}
+                | Replacement Received {progress.replacementReceived ?? progress.replacementArrived}
+                | Replacement Accepted {progress.replacementAccepted}
+                | Replacement Awaiting QC {progress.replacementAwaitingQC}
+                | Replacement Pending {progress.pendingReplacement}
+                | Unresolved Rejected {progress.openRejected}
               {!isReplacement && (progress.status === 'Fully Received' ? ' — Fully Received' : progress.status === 'Received / Awaiting QC' ? ' — Awaiting Quality Check' : '')}
             </h3>
           </div>
@@ -1030,12 +1401,17 @@ export const ReceiptForm = ({
                   <th>Material</th>
                   <th>Unit</th>
                   <th>PO Qty</th>
-                  <th>{isReplacement ? 'Previously Replaced' : 'Previously Received'}</th>
+                  {isReplacement && <th>Original Rejected Qty</th>}
+                  {isReplacement && <th>Original Receipt / QC</th>}
+                  <th>{isReplacement ? 'Already Replaced' : 'Previously Received'}</th>
+                  {isReplacement && <th>Replacement Accepted</th>}
+                  {isReplacement && <th>Awaiting QC</th>}
+                  {isReplacement && <th>Outstanding</th>}
                   <th>Receive Now</th>
                   <th>Batch No</th>
                   <th>Lot No</th>
-                  <th>{isReplacement ? 'Total Replacement Received' : 'Total Received'}</th>
-                  <th>{isReplacement ? 'Rejected Balance' : 'Balance Qty'}</th>
+                  <th>{isReplacement ? 'Total Replacement Received' : 'Total Original Received'}</th>
+                  <th>{isReplacement ? 'Replacement Pending' : 'Original Balance'}</th>
                   <th>Mfg Date</th>
                   <th>Expiry Date</th>
                 </tr>
@@ -1046,10 +1422,7 @@ export const ReceiptForm = ({
                   const totalReceived = isReplacement
                     ? num(l.replacementReceivedAlready) + current
                     : num(l.receivedAlready) + current;
-                  const balance = Math.max(
-                    0,
-                    isReplacement ? num(l.outstandingRejected) - current : num(l.pendingQty) - current
-                  );
+                  const balance = Math.max(0, num(l.pendingQty) - current);
                   return (
                     <tr key={`${l.materialCode}-${idx}`}>
                       <td>{idx + 1}</td>
@@ -1061,11 +1434,18 @@ export const ReceiptForm = ({
                       </td>
                       <td>{l.unit}</td>
                       <td>{num(l.orderedQty)}</td>
+                      {isReplacement && <td>{num(l.rejectedQty)}</td>}
+                      {isReplacement && (
+                        <td>{replacementReport.receiptNumber || '—'} / {replacementReport.qcNumber || '—'}</td>
+                      )}
                       <td>{num(l.receivedAlready)}</td>
+                      {isReplacement && <td>{num(l.replacementAcceptedAlready)}</td>}
+                      {isReplacement && <td>{num(l.replacementAwaitingQCQty)}</td>}
+                      {isReplacement && <td>{num(l.outstandingRejected)}</td>}
                       <td>
                         <input
                           type="number"
-                          min="0"
+                          min={isReplacement ? '1' : '0'}
                           max={num(l.maxQty)}
                           className="action-select form-input"
                           value={l.receivedQty}
@@ -1086,8 +1466,6 @@ export const ReceiptForm = ({
                           className="action-select form-input"
                           value={l.lotNumber}
                           onChange={(e) => setLine(idx, 'lotNumber', e.target.value)}
-                          placeholder="Lot No (manual)"
-                          style={{ background: '#fffbeb', borderColor: '#fcd34d' }}
                           title="Lot / heat lot number as printed on the supplier's label — printed on the receipt, carried to QC, inventory and the issue slip"
                         />
                       </td>
@@ -1199,7 +1577,11 @@ export const ReceiptForm = ({
 
       <div className="form-actions">
         <button type="button" className="button-secondary" onClick={onCancel}>Cancel</button>
-        <button type="submit" className="button-primary" disabled={uploading || savingVendorRecord}>
+        <button
+          type="submit"
+          className="button-primary"
+          disabled={uploading || savingVendorRecord || refreshingReplacement || Boolean(replacementRefreshError)}
+        >
           {mode === 'vendorRecord'
             ? savingVendorRecord ? 'Saving Vendor Delivery Record…' : 'Save Vendor Delivery Record'
             : editing
@@ -1249,7 +1631,9 @@ const ReceiptDetail = ({ receipt, qcRecord, qcLoadError, onBack, onEdit, onDelet
       <div className="content-block">
         <div className="block-header">
           <h3 className="block-title">Receipt {receipt.receiptNumber}</h3>
-          <span className={badgeClass(receipt.qcStatus || 'Pending')}>{receipt.qcStatus || 'Pending Quality Check'}</span>
+          <span className={badgeClass(qc?.status || (receipt.isReplacement ? 'Awaiting QC' : receipt.qcStatus || 'Pending Quality Check'))}>
+            {qc?.status || (receipt.isReplacement ? 'Awaiting QC' : receipt.qcStatus || 'Pending Quality Check')}
+          </span>
           {receipt.isReplacement && (
             <span className="status-badge st-replacement">Replacement Receipt</span>
           )}
@@ -1281,7 +1665,7 @@ const ReceiptDetail = ({ receipt, qcRecord, qcLoadError, onBack, onEdit, onDelet
               type="button"
               className="button-secondary button-small"
               title="Open the formatted Material Receipt / Tax Invoice report for printing"
-              onClick={() => generateMaterialReceiptPDF(receipt, { print: true })}
+              onClick={() => generateMaterialReceiptPDF(receipt, { print: true, qcRecord: qc })}
             >
               🖨 Print / View PDF
             </button>
@@ -1289,7 +1673,7 @@ const ReceiptDetail = ({ receipt, qcRecord, qcLoadError, onBack, onEdit, onDelet
               type="button"
               className="button-secondary button-small"
               title="Download the formatted Material Receipt / Tax Invoice report (PDF)"
-              onClick={() => generateMaterialReceiptPDF(receipt)}
+              onClick={() => generateMaterialReceiptPDF(receipt, { qcRecord: qc })}
             >
               ⬇ Download PDF
             </button>
@@ -1334,10 +1718,10 @@ const ReceiptDetail = ({ receipt, qcRecord, qcLoadError, onBack, onEdit, onDelet
             fontWeight: 600
           }}
         >
-          Replacement delivery booked against the same PO — the ordered quantity is unchanged.
-          {' '}Rejection Report {receipt.rejectionNumber || '—'}
+          Replacement against {receipt.rejectionNumber || '—'} / {receipt.originalQcNumber || '—'} — the ordered quantity is unchanged.
+          {' '}Received {num(receipt.items?.reduce((sum, item) => sum + num(item.receivedQty), 0))}
           {' '}· Original receipt {receipt.originalReceiptNumber || '—'}
-          {' '}· Original inspection {receipt.originalQcNumber || '—'}
+          {' '}· QC status {qc?.status || 'Awaiting QC'}
           {' '}· Debit Note {receipt.debitNoteNumber || '—'}.
           {' '}Only the quantity Quality approves is added to inventory.
         </div>
@@ -1598,13 +1982,26 @@ const ReceiptDetail = ({ receipt, qcRecord, qcLoadError, onBack, onEdit, onDelet
 
 /* ------------------------------ rejections tab ------------------------------ */
 
-const RejectionsTab = ({ flash, tick, onTick }) => {
+const RejectionsTab = ({ flash, debitNoteLoadError, reports, loading, loadErrors, onTick }) => {
   const navigate = useNavigate();
   const [openNo, setOpenNo] = useState(null);
   const [search, setSearch] = useState('');
-  const reports = useMemo(() => getRejectionReports(), [tick]);
-  const filteredReports = filterMaterialRecords(reports, search, ['rejectionNumber','rejectionDate','poNumber','qcNumber','receiptNumber','vendor','status']);
-  const report = openNo ? getRejectionReport(openNo) : null;
+  const filteredReports = filterMaterialRecords(reports, search, [
+    'rejectionNumber','poNumber','qcNumber','receiptNumber','vendor','rejectionDate','inspectionDate','status',
+    (record) => (record.items || []).map((item) =>
+      `${item.materialName || ''} ${item.materialCode || ''} ${item.lotNumber || ''} ${item.reason || ''}`
+    ).join(' ')
+  ]);
+  const report = openNo ? reports.find((record) => String(record.rejectionNumber) === String(openNo)) || null : null;
+  const visibleRows = filteredReports.flatMap((record) =>
+    (record.items || [])
+      .filter((item) => num(item.rejectedQty) > 0)
+      .map((item, index) => ({
+        record,
+        item,
+        key: `${record.rejectionNumber}:${item.receiptLineNumber || item.materialCode || index}`
+      }))
+  );
 
   const [dcNumber, setDcNumber] = useState('');
   const [dcDate, setDcDate] = useState('');
@@ -1612,17 +2009,24 @@ const RejectionsTab = ({ flash, tick, onTick }) => {
   const [vendorRemarks, setVendorRemarks] = useState('');
 
   if (report) {
-    const canForward = hasPermission('rejection.forward') && ['Raised', 'With Store'].includes(report.status);
+    const canForward = !report.readOnlyProjection && hasPermission('rejection.forward') && ['Raised', 'With Store'].includes(report.status);
     const canSendVendor =
-      hasPermission('indent.review') && ['Forwarded to Purchase', 'With Store'].includes(report.status);
-    const dnSummary = getDebitNoteSummaryForRejection(report.rejectionNumber);
-    const dnContext = getDebitNoteContext(report.rejectionNumber);
+      !report.readOnlyProjection && hasPermission('indent.review') && ['Forwarded to Purchase', 'With Store'].includes(report.status);
+    const dnSummary = report.readOnlyProjection
+      ? { count: 0, totalClaimedQty: 0, committedValue: 0, numbers: [] }
+      : getDebitNoteSummaryForRejection(report.rejectionNumber);
+    const dnContext = report.readOnlyProjection ? null : getDebitNoteContext(report.rejectionNumber);
     const canDebit = Boolean(
-      dnContext && dnContext.hasSource && dnContext.totalRemainingQty > 0 && hasPermission('debitnote.create')
+      !report.readOnlyProjection && dnContext && dnContext.hasSource &&
+      dnContext.totalRemainingQty > 0 && hasPermission('debitnote.create')
     );
     const rejectedQtyAll = report.items.reduce((a, i) => a + num(i.rejectedQty), 0);
     const replQty = report.items.reduce((a, i) => a + num(i.replacementQty), 0);
-    const pendingRepl = Math.max(0, rejectedQtyAll - replQty);
+    const replAwaitingQC = report.items.reduce((a, i) => a + num(i.replacementAwaitingQCQty), 0);
+    const pendingRepl = report.items.reduce(
+      (sum, item) => sum + Math.max(0, num(item.pendingReplacementQty ?? (num(item.rejectedQty) - num(item.replacementQty)))),
+      0
+    );
     return (
       <div className="content-block">
         <div className="block-header">
@@ -1640,7 +2044,9 @@ const RejectionsTab = ({ flash, tick, onTick }) => {
           <div>
             <strong>Replacement:</strong>{' '}
             {pendingRepl > 0
-              ? `${replQty} of ${rejectedQtyAll} replaced · ${pendingRepl} still outstanding`
+              ? `${replQty} of ${rejectedQtyAll} received · ${pendingRepl} pending${replAwaitingQC ? ` · ${replAwaitingQC} awaiting QC` : ''}`
+              : replAwaitingQC > 0
+                ? `All ${replQty} units received · ${replAwaitingQC} awaiting QC`
               : replQty > 0
                 ? `All ${replQty} units replaced${report.replacementReceiptNumber ? ` (${report.replacementReceiptNumber})` : ''}`
                 : 'Not replaced yet'}
@@ -1648,7 +2054,11 @@ const RejectionsTab = ({ flash, tick, onTick }) => {
           <div><strong>Quality remarks:</strong> {report.qualityRemarks || '—'}</div>
         </div>
 
-        <div
+        {report.readOnlyProjection ? (
+          <p className="muted-text" style={{ margin: '12px 0 0' }}>
+            Read-only view derived from the PostgreSQL Quality Check; a separate Rejection Report record has not been persisted.
+          </p>
+        ) : <div
           style={{
             padding: '12px 14px',
             borderRadius: '10px',
@@ -1676,21 +2086,23 @@ const RejectionsTab = ({ flash, tick, onTick }) => {
               A Debit Note requires the Material Arrival (or a material receipt / tax invoice) for this rejection first.
             </div>
           )}
-        </div>
+        </div>}
 
         <div className="history-table-wrapper" style={{ marginTop: '14px' }}>
           <table className="history-table">
             <thead>
-              <tr><th>SL.No</th><th>Material</th><th>Received Qty</th><th>Rejected Qty</th><th>Reason</th><th>Remarks</th></tr>
+              <tr><th>SL.No</th><th>Material</th><th>Lot No.</th><th>Received Qty</th><th>Accepted Qty</th><th>Rejected Qty</th><th>Reason</th><th>Remarks</th></tr>
             </thead>
             <tbody>
               {report.items.map((it, idx) => (
                 <tr key={idx}>
                   <td>{idx + 1}</td>
                   <td><strong>{it.materialName}</strong></td>
+                  <td>{it.lotNumber || '—'}</td>
                   <td>{num(it.receivedQty)}</td>
+                  <td>{num(it.acceptedQty)}</td>
                   <td style={{ color: '#b91c1c', fontWeight: 700 }}>{num(it.rejectedQty)}</td>
-                  <td>{it.reason}</td>
+                  <td>{it.reason || 'Not recorded'}</td>
                   <td>{it.remarks || '—'}</td>
                 </tr>
               ))}
@@ -1813,9 +2225,15 @@ const RejectionsTab = ({ flash, tick, onTick }) => {
     <div className="content-block">
       <div className="block-header">
         <h3 className="block-title">Rejection Reports ({reports.length})</h3>
-        <span className="muted-text">Quality Check → Rejection Report → Store → Purchase → Vendor</span>
+        <span className="muted-text">PostgreSQL Quality Checks with rejected material</span>
       </div>
       <RecordSearchBar value={search} onChange={setSearch} placeholder="Search rejection report, PO, QC, receipt, vendor..." label="Search rejection reports" />
+      {loading && <p role="status">Loading rejection data from PostgreSQL…</p>}
+      {loadErrors.length > 0 && (
+        <p role="alert" style={{ color: '#b91c1c', fontWeight: 600 }}>
+          Rejection report data is incomplete: {loadErrors.join(' ')}
+        </p>
+      )}
       {debitNoteLoadError && (
         <p role="alert" style={{ color: '#b45309', fontWeight: 600 }}>
           Debit Note data may be out of date: {debitNoteLoadError}
@@ -1825,58 +2243,34 @@ const RejectionsTab = ({ flash, tick, onTick }) => {
         <table className="history-table">
             <thead>
               <tr>
-                <th>Report No</th><th>Date</th><th>QC No</th><th>Receipt</th><th>PO</th><th>Vendor</th><th>Rejected Qty</th><th>Debited Qty</th><th>Debit Note</th><th>Replacement</th><th>Status</th><th>Action</th>
+                <th>Rejection Report No.</th><th>Quality Check No.</th><th>Material Receipt No.</th><th>Purchase Order No.</th><th>Vendor</th>
+                <th>Material</th><th>Lot No.</th><th>Received Qty</th><th>Accepted Qty</th><th>Rejected Qty</th><th>Replacement</th>
+                <th>Rejection Reason</th><th>Inspection Date</th><th>Action</th>
               </tr>
             </thead>
             <tbody>
-              {filteredReports.length === 0 ? (
-                <tr><td colSpan="12" className="no-history-row">{reports.length ? 'No rejection reports match your search.' : 'No rejection reports yet.'}</td></tr>
+              {visibleRows.length === 0 ? (
+                <tr><td colSpan="14" className="no-history-row">
+                  {loading ? 'Loading rejection data…' : reports.length ? 'No rejection reports match your search.' : 'No completed Quality Checks with rejected material.'}
+                </td></tr>
               ) : (
-                filteredReports.map((r) => {
-                  const dn = getDebitNoteSummaryForRejection(r.rejectionNumber);
-                  const rejectedQty = r.items.reduce((a, i) => a + num(i.rejectedQty), 0);
-                  const replacementQty = r.items.reduce((a, i) => a + num(i.replacementQty), 0);
-                  const pendingReplacement = Math.max(0, rejectedQty - replacementQty);
+                visibleRows.map(({ record, item, key }) => {
                   return (
-                    <tr key={r.rejectionNumber}>
-                      <td><strong>{r.rejectionNumber}</strong></td>
-                      <td>{r.rejectionDate}</td>
-                      <td>{r.qcNumber}</td>
-                      <td>{r.receiptNumber}</td>
-                      <td>{r.poNumber}</td>
-                      <td>{r.vendor || '—'}</td>
-                      <td style={{ color: '#b91c1c', fontWeight: 700 }}>{rejectedQty}</td>
-                      <td>{num(dn.totalClaimedQty)}</td>
-                      <td>
-                        {dn.count > 0 ? (
-                          <button
-                            className="button-small button-secondary"
-                            onClick={() => navigate('/debit-notes', { state: { openDebitNote: dn.numbers[0].debitNoteNumber } })}
-                          >
-                            {debitNoteLabels(dn.numbers).join(', ')}
-                          </button>
-                        ) : (
-                          '—'
-                        )}
-                      </td>
-                      <td>
-                        {pendingReplacement > 0 ? (
-                          <span className="status-badge st-replacement">
-                            {replacementQty} received · {pendingReplacement} pending
-                          </span>
-                        ) : replacementQty > 0 ? (
-                          <span className="status-badge st-approved">Replaced ({replacementQty})</span>
-                        ) : (
-                          <span className="status-badge st-draft">Not replaced</span>
-                        )}
-                        {r.replacementReceiptNumber && (
-                          <div style={{ marginTop: 4, fontSize: 11, color: '#475569' }}>
-                            {r.replacementReceiptNumber}
-                          </div>
-                        )}
-                      </td>
-                      <td><span className={badgeClass(r.status)}>{r.status}</span></td>
-                      <td><button className="button-small button-secondary" onClick={() => setOpenNo(r.rejectionNumber)}>Open</button></td>
+                    <tr key={key}>
+                      <td><strong>{record.rejectionNumber}</strong></td>
+                      <td>{record.qcNumber || '—'}</td>
+                      <td>{record.receiptNumber || '—'}</td>
+                      <td>{record.poNumber || '—'}</td>
+                      <td>{record.vendor || '—'}</td>
+                      <td>{item.materialName || item.materialCode || '—'}</td>
+                      <td>{item.lotNumber || '—'}</td>
+                      <td>{num(item.receivedQty)}</td>
+                      <td>{num(item.acceptedQty)}</td>
+                      <td style={{ color: '#b91c1c', fontWeight: 700 }}>{num(item.rejectedQty)}</td>
+                      <td>{num(item.replacementReceivedQty ?? item.replacementQty)} received · {num(item.pendingReplacementQty ?? (num(item.rejectedQty) - num(item.replacementQty)))} pending</td>
+                      <td>{item.reason || 'Not recorded'}</td>
+                      <td>{record.inspectionDate || record.rejectionDate || '—'}</td>
+                      <td><button className="button-small button-secondary" onClick={() => setOpenNo(record.rejectionNumber)}>View</button></td>
                     </tr>
                   );
                 })

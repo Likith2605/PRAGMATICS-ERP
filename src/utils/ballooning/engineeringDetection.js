@@ -31,7 +31,7 @@ const hasIndependentNominal = (raw) => {
     !/^\s*(?:±|\+\/-|\+-)/.test(text);
 };
 
-export const enhanceDetections = (items, pageWidth = 0, pageHeight = 0, unitScale = 1) => {
+export const enhanceDetections = (items, pageWidth = 0, pageHeight = 0, unitScale = 1, includeProvenance = false) => {
   if (!items || items.length === 0) return [];
 
   /*
@@ -181,6 +181,10 @@ export const enhanceDetections = (items, pageWidth = 0, pageHeight = 0, unitScal
       centerY: box.y + box.height / 2,
       vertical: clusterVertical,
       confidence,
+      ...(includeProvenance ? {
+        sourceHint: base.source,
+        ocrConfidenceHint: base.ocrConfidence ?? null
+      } : {}),
       frags
     });
   }

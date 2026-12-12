@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ballooning ground-truth review</title>
+  <style>
+    :root { color-scheme: light; font-family: Segoe UI, sans-serif; color: #172033; background: #f3f5f8; }
+    body { margin: 0; }
+    header { background: #172033; color: white; padding: 16px 22px; }
+    header h1 { margin: 0 0 6px; font-size: 20px; }
+    header p { margin: 0; color: #d4dbea; font-size: 13px; }
+    main { display: grid; grid-template-columns: minmax(340px, 42%) 1fr; gap: 16px; padding: 16px; }
+    section { background: white; border: 1px solid #d5dbe5; border-radius: 8px; padding: 14px; min-width: 0; }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+    select, input, button { font: inherit; }
+    select, input { border: 1px solid #b8c2d1; border-radius: 4px; padding: 6px; min-width: 0; }
+    button { border: 0; border-radius: 4px; padding: 7px 10px; cursor: pointer; background: #2456a6; color: white; }
+    button.secondary { background: #536174; }
+    button.accept { background: #18764b; }
+    button.reject { background: #a64a1f; }
+    button.delete { background: #a83232; }
+    button:disabled { opacity: .55; cursor: default; }
+    #previewWrap { position: relative; display: inline-block; line-height: 0; max-width: 100%; }
+    #preview { display: block; max-width: 100%; max-height: 72vh; }
+    #overlay { position: absolute; inset: 0; width: 100%; height: 100%; cursor: default; touch-action: none; }
+    #overlay.draw-mode { cursor: crosshair; }
+    #drawingHint, #status { color: #46546a; font-size: 13px; line-height: 1.4; }
+    #items { display: grid; gap: 10px; }
+    .item { border: 1px solid #d5dbe5; border-left: 5px solid #9a6a13; border-radius: 5px; padding: 10px; }
+    .item.dimension { border-left-color: #18764b; }
+    .item.not_dimension { border-left-color: #a83232; opacity: .8; }
+    .item h3 { margin: 0 0 8px; font-size: 14px; }
+    .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+    .fields label { display: grid; gap: 3px; color: #46546a; font-size: 11px; }
+    .fields input, .fields select { width: 100%; box-sizing: border-box; }
+    .bbox { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+    .meta { color: #58667a; font-size: 11px; margin: 6px 0; }
+    @media (max-width: 900px) { main { grid-template-columns: 1fr; } #preview { max-height: 60vh; } }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Ballooning ground-truth review</h1>
+    <p>Review every detected candidate, correct the callout fields, exclude false detections, and draw boxes for missed dimensions.</p>
+  </header>
+  <main>
+    <section>
+      <div class="toolbar">
+        <label for="drawingSelect">Drawing</label>
+        <select id="drawingSelect"></select>
+        <button id="drawButton" class="secondary" type="button">Draw missed dimension</button>
+      </div>
+      <div id="previewWrap">
+        <img id="preview" alt="Drawing preview">
+        <canvas id="overlay"></canvas>
+      </div>
+      <p id="drawingHint">Boxes use PDF page points. The preview shows page 1; each candidate includes its page number.</p>
+      <p id="status" role="status"></p>
+      <div class="toolbar">
+        <button id="chooseFolder" class="secondary" type="button">Choose repository folder</button>
+        <button id="saveButton" type="button">Save expected.json</button>
+      </div>
+      <p id="saveHint" class="meta">Run this page from the local Vite server. In a supported browser, choose the repository folder to write directly into the fixture; otherwise the page downloads expected.json.</p>
+    </section>
+    <section>
+      <div class="toolbar">
+        <strong id="reviewSummary">Loading drafts…</strong>
+      </div>
+      <div id="items"></div>
+    </section>
+  </main>
+  <script type="module">
+    const typeOptions = [
+      'Dimension', 'Diameter', 'Radius', 'Thread', 'Angle', 'Fit', 'GD&T', 'Surface Finish'
+    ];
+    const select = document.querySelector('#drawingSelect');
+    const image = document.querySelector('#preview');
+    const canvas = document.querySelector('#overlay');
+    const context = canvas.getContext('2d');
+    const itemsElement = document.querySelector('#items');
+    const statusElement = document.querySelector('#status');
+    const summaryElement = document.querySelector('#reviewSummary');
+    const previewWrap = document.querySelector('#previewWrap');
+    let fixtures = [];
+    let currentFixture = null;
+    let currentItems = [];
+    let previewScale = 2;
+    let directoryHandle = null;
+    let drawingMode = false;
+    let dragStart = null;
+    let manualIndex = 0;
+
+    const pointFromEvent = (event) => {
+      const rect = canvas.getBoundingClientRect();
+      return {
+        x: (event.clientX - rect.left) * canvas.width / rect.width,
+        y: (event.clientY - rect.top) * canvas.height / rect.height
+      };
+    };
+
+    const drawBoxes = () => {
+      context.clearRect(0, 0, canvas.width, canvas.height);
+      currentItems.forEach((item, index) => {
+        const box = item.bbox || {};
+        const x = Number(box.x || 0) * previewScale;
+        const y = Number(box.y || 0) * previewScale;
+        const width = Number(box.width || 0) * previewScale;
+        const height = Number(box.height || 0) * previewScale;
+        context.strokeStyle = item.status === 'not_dimension' ? '#b52222' :
+          item.status === 'dimension' ? '#11834f' : '#f09a18';
+        context.lineWidth = Math.max(2, canvas.width / 1000);
+        context.strokeRect(x, y, width, height);
+        context.fillStyle = context.strokeStyle;
+        context.fillRect(x, Math.max(0, y - 22), 24, 21);
+        context.fillStyle = '#fff';
+        context.font = 'bold 15px Segoe UI, sans-serif';
+        context.fillText(String(index + 1), x + 7, Math.max(15, y - 7));
+      });
+    };
+
+    const resizeOverlay = () => {
+      if (!image.naturalWidth) return;
+      canvas.width = image.naturalWidth;
+      canvas.height = image.naturalHeight;
+      canvas.style.width = `${image.clientWidth}px`;
+      canvas.style.height = `${image.clientHeight}px`;
+      previewWrap.style.width = `${image.clientWidth}px`;
+      drawBoxes();
+    };
+
+    const makeField = (labelText, value, onChange, type = 'text') => {
+      const label = document.createElement('label');
+      label.textContent = labelText;
+      const input = document.createElement('input');
+      input.type = type;
+      if (type === 'number') input.step = 'any';
+      input.value = value == null ? '' : String(value);
+      input.addEventListener('input', () => onChange(input.value));
+      label.append(input);
+      return label;
+    };
+
+    const renderItems = () => {
+      itemsElement.replaceChildren();
+      const pending = currentItems.filter((item) => item.status === 'pending').length;
+      summaryElement.textContent = `${currentFixture?.id || ''}: ${currentItems.length} candidates, ${pending} pending review`;
+
+      currentItems.forEach((item, index) => {
+        const card = document.createElement('article');
+        card.className = `item ${item.status}`;
+        const heading = document.createElement('h3');
+        heading.textContent = `${index + 1}. ${item.status.replace('_', ' ')}`;
+        card.append(heading);
+
+        const fields = document.createElement('div');
+        fields.className = 'fields';
+        fields.append(
+          makeField('Text as drawn', item.text, (value) => { item.text = value; drawBoxes(); }),
+          makeField('Nominal', item.nominal, (value) => { item.nominal = value; }),
+          makeField('Upper tolerance', item.upperTolerance, (value) => { item.upperTolerance = value; }),
+          makeField('Lower tolerance', item.lowerTolerance, (value) => { item.lowerTolerance = value; })
+        );
+
+        const typeLabel = document.createElement('label');
+        typeLabel.textContent = 'Type';
+        const typeSelect = document.createElement('select');
+        typeOptions.forEach((type) => {
+          const option = document.createElement('option');
+          option.value = type;
+          option.textContent = type;
+          typeSelect.append(option);
+        });
+        typeSelect.value = typeOptions.includes(item.type) ? item.type : 'Dimension';
+        typeSelect.addEventListener('change', () => { item.type = typeSelect.value; });
+        typeLabel.append(typeSelect);
+        fields.append(typeLabel, makeField('Page', item.page, (value) => { item.page = value; }, 'number'));
+
+        const bbox = document.createElement('div');
+        bbox.className = 'bbox';
+        for (const key of ['x', 'y', 'width', 'height']) {
+          bbox.append(makeField(`Box ${key} (pt)`, item.bbox?.[key], (value) => {
+            item.bbox = { ...item.bbox, [key]: value };
+            drawBoxes();
+          }, 'number'));
+        }
+        fields.append(bbox);
+        card.append(fields);
+
+        const meta = document.createElement('p');
+        meta.className = 'meta';
+        const confidence = item.ocrConfidence == null ? 'unavailable' : `${item.ocrConfidence}%`;
+        meta.textContent = `Source: ${item.source || 'unknown'} · OCR confidence: ${confidence} · detector score: ${item.rankingScore ?? 'unavailable'}`;
+        card.append(meta);
+
+        const actions = document.createElement('div');
+        actions.className = 'actions';
+        const accept = document.createElement('button');
+        accept.className = 'accept';
+        accept.textContent = 'Accept dimension';
+        accept.type = 'button';
+        accept.addEventListener('click', () => { item.status = 'dimension'; renderItems(); drawBoxes(); });
+        const notDimension = document.createElement('button');
+        notDimension.className = 'reject';
+        notDimension.textContent = 'Mark not a dimension';
+        notDimension.type = 'button';
+        notDimension.addEventListener('click', () => { item.status = 'not_dimension'; renderItems(); drawBoxes(); });
+        const remove = document.createElement('button');
+        remove.className = 'delete';
+        remove.textContent = 'Delete candidate';
+        remove.type = 'button';
+        remove.addEventListener('click', () => { currentItems.splice(index, 1); renderItems(); drawBoxes(); });
+        actions.append(accept, notDimension, remove);
+        card.append(actions);
+        itemsElement.append(card);
+      });
+
+      drawBoxes();
+    };
+
+    const loadFixture = async () => {
+      const fixture = fixtures.find((item) => item.id === select.value);
+      if (!fixture) return;
+      currentFixture = fixture;
+      previewScale = fixture.previewScale || 2;
+      const previewLoaded = new Promise((resolve, reject) => {
+        image.onload = resolve;
+        image.onerror = reject;
+      });
+      image.src = `../tests/fixtures/ballooning/${fixture.id}/preview.png`;
+      await previewLoaded;
+      resizeOverlay();
+
+      const draftResponse = await fetch(`../tests/fixtures/ballooning/${fixture.id}/expected.draft.json`, { cache: 'no-store' });
+      if (!draftResponse.ok) throw new Error(`Could not load draft for ${fixture.id}`);
+      const draft = await draftResponse.json();
+      currentItems = (draft.dimensions || []).map((item) => ({ ...item, status: item.status || 'pending' }));
+
+      try {
+        const expectedResponse = await fetch(`../tests/fixtures/ballooning/${fixture.id}/expected.json`, { cache: 'no-store' });
+        if (expectedResponse.ok && (expectedResponse.headers.get('content-type') || '').includes('json')) {
+          const expected = await expectedResponse.json();
+          currentItems = [
+            ...(expected.dimensions || []).map((item) => ({ ...item, status: 'dimension' })),
+            ...(expected.excluded || []).map((item) => ({ ...item, status: 'not_dimension' }))
+          ];
+        }
+      } catch {
+        // A missing expected.json means this fixture is still at draft stage.
+      }
+
+      statusElement.textContent = `Loaded ${fixture.sourceFile}. Review all candidates before saving.`;
+      renderItems();
+    };
+
+    const chooseRepositoryFolder = async () => {
+      if (!window.showDirectoryPicker) {
+        statusElement.textContent = 'Direct folder writes are unavailable in this browser; Save will download expected.json.';
+        return;
+      }
+      directoryHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
+      statusElement.textContent = `Selected repository folder: ${directoryHandle.name}`;
+    };
+
+    const serializeExpected = () => {
+      const pending = currentItems.filter((item) => item.status === 'pending');
+      if (pending.length > 0) {
+        throw new Error(`Review ${pending.length} pending candidate(s): accept, mark not a dimension, or delete each one before saving.`);
+      }
+      const asExpected = (item) => ({
+        id: item.id,
+        text: String(item.text || ''),
+        type: item.type || 'Dimension',
+        nominal: item.nominal === '' || item.nominal == null ? null :
+          (Number.isFinite(Number(item.nominal)) ? Number(item.nominal) : String(item.nominal)),
+        upperTolerance: item.upperTolerance === '' ? null : String(item.upperTolerance),
+        lowerTolerance: item.lowerTolerance === '' ? null : String(item.lowerTolerance),
+        page: Number(item.page || 1),
+        bbox: Object.fromEntries(['x', 'y', 'width', 'height'].map((key) => [
+          key,
+          Number(item.bbox?.[key] || 0)
+        ]))
+      });
+      return {
+        schemaVersion: 1,
+        reviewStatus: 'reviewed',
+        reviewedAt: new Date().toISOString(),
+        drawing: {
+          id: currentFixture.id,
+          sourceFile: currentFixture.sourceFile
+        },
+        dimensions: currentItems.filter((item) => item.status === 'dimension').map(asExpected),
+        excluded: currentItems.filter((item) => item.status === 'not_dimension').map((item) => ({
+          ...asExpected(item),
+          reason: 'not_dimension'
+        }))
+      };
+    };
+
+    const saveExpected = async () => {
+      try {
+        const expected = serializeExpected();
+        const contents = JSON.stringify(expected, null, 2) + '\n';
+        if (directoryHandle) {
+          const tests = await directoryHandle.getDirectoryHandle('tests');
+          const fixturesDirectory = await tests.getDirectoryHandle('fixtures');
+          const ballooningDirectory = await fixturesDirectory.getDirectoryHandle('ballooning');
+          const drawingDirectory = await ballooningDirectory.getDirectoryHandle(currentFixture.id);
+          const fileHandle = await drawingDirectory.getFileHandle('expected.json', { create: true });
+          const writable = await fileHandle.createWritable();
+          await writable.write(contents);
+          await writable.close();
+          statusElement.textContent = `Saved tests/fixtures/ballooning/${currentFixture.id}/expected.json`;
+        } else {
+          const blob = new Blob([contents], { type: 'application/json' });
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = 'expected.json';
+          link.click();
+          URL.revokeObjectURL(url);
+          statusElement.textContent = 'Downloaded expected.json. Move it into the matching fixture directory.';
+        }
+      } catch (error) {
+        statusElement.textContent = error.message;
+      }
+    };
+
+    document.querySelector('#drawButton').addEventListener('click', () => {
+      drawingMode = !drawingMode;
+      canvas.classList.toggle('draw-mode', drawingMode);
+      statusElement.textContent = drawingMode
+        ? `Drag a box on page ${currentFixture.previewPage || 1} to add a missed dimension.`
+        : 'Box drawing cancelled.';
+    });
+    document.querySelector('#chooseFolder').addEventListener('click', chooseRepositoryFolder);
+    document.querySelector('#saveButton').addEventListener('click', saveExpected);
+    select.addEventListener('change', () => loadFixture().catch((error) => { statusElement.textContent = error.message; }));
+    image.addEventListener('load', resizeOverlay);
+    window.addEventListener('resize', resizeOverlay);
+
+    canvas.addEventListener('pointerdown', (event) => {
+      if (!drawingMode) return;
+      dragStart = pointFromEvent(event);
+      canvas.setPointerCapture(event.pointerId);
+    });
+    canvas.addEventListener('pointerup', (event) => {
+      if (!drawingMode || !dragStart) return;
+      const end = pointFromEvent(event);
+      const left = Math.min(dragStart.x, end.x) / previewScale;
+      const top = Math.min(dragStart.y, end.y) / previewScale;
+      const width = Math.abs(end.x - dragStart.x) / previewScale;
+      const height = Math.abs(end.y - dragStart.y) / previewScale;
+      dragStart = null;
+      if (width < 1 || height < 1) return;
+      manualIndex += 1;
+      currentItems.push({
+        id: `manual-${manualIndex}`,
+        text: '',
+        type: 'Dimension',
+        nominal: '',
+        upperTolerance: '',
+        lowerTolerance: '',
+        page: currentFixture.previewPage || 1,
+        bbox: { x: left, y: top, width, height },
+        source: 'manual',
+        ocrConfidence: null,
+        rankingScore: null,
+        status: 'dimension'
+      });
+      drawingMode = false;
+      canvas.classList.remove('draw-mode');
+      statusElement.textContent = 'Added a manually drawn dimension. Enter its text and values, then save.';
+      renderItems();
+    });
+
+    const manifestResponse = await fetch('../tests/fixtures/ballooning/index.json', { cache: 'no-store' });
+    if (!manifestResponse.ok) throw new Error('Run scripts/draft-ground-truth.mjs first to create fixture drafts.');
+    fixtures = await manifestResponse.json();
+    fixtures.forEach((fixture) => {
+      const option = document.createElement('option');
+      option.value = fixture.id;
+      option.textContent = `${fixture.sourceFile} (${fixture.dimensions} candidates)`;
+      select.append(option);
+    });
+    await loadFixture();
+  </script>
+</body>
+</html>

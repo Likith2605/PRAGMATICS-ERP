@@ -61,6 +61,9 @@ assert.equal(reused.reportDocument.id, stored.id);
 
 const qcPage = readFileSync('src/pages/QualityCheckPage.jsx', 'utf8');
 assert.match(qcPage, /key=\{inspectTarget\}/, 'focus/refresh does not remount the inspection form');
+assert.match(qcPage, /receiptLineNumber: Number\(r\.receiptLineNumber\)/, 'inspection lines retain their PostgreSQL receipt-line reference');
+assert.match(qcPage, /value=\{l\.lotNumber \|\| ''\}[\s\S]*?readOnly/, 'Production sees the Store-entered Lot No without editing it');
+assert.match(qcPage, /findExistingInspectionLine\(r, existingItems\)/, 'saved inspection results are matched by receipt line or exact material/batch/lot');
 assert.match(qcPage, /saveWorkflowDocument\(file,\s*\{\s*scope:\s*'workflow'/);
 assert.match(qcPage, /qualityCheckUpload:\s*true/);
 assert.match(qcPage, /Read text from image/);
@@ -70,6 +73,11 @@ assert.match(workflow, /inspectionImages = \[\]/);
 assert.match(workflow, /inspectionImages: inspectionImages \|\| existing\?\.inspectionImages/);
 
 const receiptRoutes = readFileSync('server/materialReceiptRoutes.js', 'utf8');
+assert.match(receiptRoutes, /SELECT receipt_number,line_number,material_code,material_name,unit,ordered_qty,received_qty,accepted_qty,rejected_qty,batch_number,internal_batch_id,lot_number/);
+assert.match(receiptRoutes, /receiptLineNumber: Number\(row\.line_number\)/, 'receipt APIs hydrate the Lot No from normalized receipt lines');
+assert.match(receiptRoutes, /lotNumber: String\(firstPresent\(row\.lot_number, storedLine\.lotNumber, storedLine\.lot_number, storedLine\.lotNo\)/, 'receipt line reads prefer PostgreSQL and tolerate legacy JSON aliases');
+assert.match(receiptRoutes, /receivedQty: Number\(row\.received_qty\)/, 'receipt line quantities are normalized from PostgreSQL');
+assert.match(receiptRoutes, /Number\(candidate\.line_number\) === requestedLineNumber/, 'receipt inspection validates its exact source line');
 assert.match(receiptRoutes, /router\.post\('\/material-receipt-quality-checks\/:qcNumber\/report'/);
 assert.match(receiptRoutes, /authorize\(req,\s*'production\.qc\.manage'\)/);
 assert.match(receiptRoutes, /reportHistory/);
@@ -77,5 +85,7 @@ assert.match(receiptRoutes, /reportHistory/);
 const fileRoutes = readFileSync('server/fileRoutes.js', 'utf8');
 assert.match(fileRoutes, /Requires production\.qc\.manage to upload Quality Check files/);
 assert.match(fileRoutes, /receipt\.view.*production\.qc\.view.*production\.qc\.manage/);
+assert.match(workflow, /findInspectionReceiptLine\(receipt\.items \|\| \[\], l\)/, 'QC saves identify the receipt line instead of matching material names alone');
+assert.match(workflow, /receiptLineNumber: Number\(l\.receiptLineNumber\)/, 'QC saves preserve the linked receipt line number');
 
 console.log('Incoming Quality Check PDF, report reuse, attachment and permission checks passed.');

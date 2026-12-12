@@ -37,6 +37,7 @@ const PROCUREMENT_DOCUMENT_CATEGORIES = new Set([
     'price_comparison',
     'approval'
 ]);
+const VYAVASTHA_MACHINERY_FILE_SCOPE = 'vyavastha-machinery-asset';
 
 // Accepts URL-encoded ids (encodeURIComponent output may contain %XX).
 const SAFE_ID = /^[A-Za-z0-9._:%-]{1,160}$/;
@@ -433,6 +434,8 @@ router.get('/:id/content', async(req, res) => {
     const result = await getPool().query('SELECT * FROM file_blobs WHERE id=$1', [id]);
     if (!result.rowCount) throw notFound(`File '${id}' not found`);
     const row = result.rows[0];
+    if (row.scope === VYAVASTHA_MACHINERY_FILE_SCOPE) throw notFound(`File '${id}' not found`);
+    if (row.scope === 'hr-employee') throw notFound(`File '${id}' not found`);
     await authorizeProcurementDocumentRead(req, row);
     authorizeQualityCheckFileRead(req, row);
     if (row.scope === 'drawing') {
@@ -466,6 +469,8 @@ router.get('/:id', async(req, res) => {
     const result = await getPool().query('SELECT * FROM file_blobs WHERE id = $1', [id]);
     if (!result.rowCount) throw notFound(`File '${id}' not found`);
     const row = result.rows[0];
+    if (row.scope === VYAVASTHA_MACHINERY_FILE_SCOPE) throw notFound(`File '${id}' not found`);
+    if (row.scope === 'hr-employee') throw notFound(`File '${id}' not found`);
     await authorizeProcurementDocumentRead(req, row);
     authorizeQualityCheckFileRead(req, row);
     if (row.scope === 'drawing') {
@@ -490,10 +495,22 @@ const upsert = async(req, res) => {
     const fileName = String(body.fileName || 'document').slice(0, 300);
     const mimeType = String(body.mimeType || 'application/octet-stream').slice(0, 150);
     const scope = String(body.scope || 'generic').slice(0, 60);
+    if (scope === VYAVASTHA_MACHINERY_FILE_SCOPE) {
+        throw forbidden('Machinery asset attachments must be uploaded through their asset record.');
+    }
+    if (scope === 'hr-employee') {
+        throw forbidden('Use the HR employee document endpoint to upload employee documents.');
+    }
     if (scope === 'procurement') {
         throw forbidden('Use the procurement document upload endpoint to create procurement attachments.');
     }
     const existing = await getPool().query('SELECT scope FROM file_blobs WHERE id=$1', [id]);
+    if (existing.rows[0]?.scope === 'hr-employee') {
+        throw forbidden('Employee documents can only be changed through the HR employee document endpoint.');
+    }
+    if (existing.rows[0]?.scope === VYAVASTHA_MACHINERY_FILE_SCOPE) {
+        throw forbidden('Machinery asset attachments can only be changed through their asset record.');
+    }
     if (existing.rows[0]?.scope === 'procurement') {
         throw forbidden('Procurement documents are immutable; upload a new document instead.');
     }
@@ -572,8 +589,14 @@ router.delete('/:id', requireAdmin, async(req, res) => {
     const id = validateId(req.params.id);
     const reason = String(req.body?.reason || '').trim();
     if (!reason) throw badRequest('A reason is required to delete a stored file.');
-    const prior = await getPool().query('SELECT file_name FROM file_blobs WHERE id=$1', [id]);
+    const prior = await getPool().query('SELECT file_name,scope FROM file_blobs WHERE id=$1', [id]);
     if (!prior.rowCount) return res.json({ success: true, deleted: false });
+    if (prior.rows[0].scope === 'hr-employee') {
+        throw forbidden('Employee documents can only be deleted through the HR employee document endpoint.');
+    }
+    if (prior.rows[0].scope === VYAVASTHA_MACHINERY_FILE_SCOPE) {
+        throw forbidden('Machinery asset attachments can only be deleted through their asset record.');
+    }
     const references = await getPool().query(
         `SELECT EXISTS(SELECT 1 FROM module_records WHERE data::text LIKE $1) AS referenced`, [`%${id}%`]
     );

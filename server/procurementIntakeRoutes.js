@@ -3,9 +3,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { getPool } from './database.js';
 import { hasPermissionForRole } from './departmentAccess.js';
 import { requireAdmin, safeAuditValues } from './auth.js';
+import { reconcileDebitNoteNotifications } from './debitNoteNotifications.js';
 import { measurePurchaseOrder, reconcilePurchaseOrderProgress } from './purchaseOrderReconciliation.js';
 import { postStockMovement } from './stockLedger.js';
 import { writeAudit } from './productionSupport.js';
+import { sendEmail } from './emailTransport.js';
+import { validateEmail } from '../shared/fieldValidation.js';
 
 const router = express.Router();
 const definitions = {
@@ -358,11 +361,14 @@ const writeQuotationRevisionEvent = (client, req, {
   revisionNumber,
   eventType,
   reason = '',
+  purchaseRemarks = '',
+  rejectionReason = '',
   eventKey
 }) => client.query(
   `INSERT INTO vendor_quotation_revision_events
-     (quotation_number,revision_number,event_type,actor_id,actor_email,actor_name,reason,event_key)
-   VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+     (quotation_number,revision_number,event_type,actor_id,actor_email,actor_name,actor_department,
+      actor_role,reason,purchase_remarks,rejection_reason,event_key)
+   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
    ON CONFLICT (event_key) DO NOTHING`,
   [
     quotationNumber,
@@ -371,7 +377,11 @@ const writeQuotationRevisionEvent = (client, req, {
     req.user?.id || null,
     req.user?.email || '',
     req.user?.name || req.user?.username || req.user?.email || '',
+    req.user?.department || req.user?.activeDepartment || '',
+    req.user?.role || req.user?.roleKey || '',
     reason,
+    purchaseRemarks,
+    rejectionReason,
     eventKey
   ]
 );
@@ -618,31 +628,48 @@ router.post('/supplier-invoices', async (req, res) => {
     await client.query('BEGIN');
     const retry = await client.query('SELECT * FROM supplier_invoices WHERE create_token=$1 FOR UPDATE', [token]);
     if (retry.rowCount) { await client.query('COMMIT'); return res.json({ record: supplierInvoiceView(retry.rows[0]), duplicate: true }); }
-    const duplicate = await client.query('SELECT 1 FROM supplier_invoices WHERE invoice_number=$1', [number]);
-    if (duplicate.rowCount) throw conflict(`Supplier Invoice ${number} already exists.`);
     const po = optionalReference(record.poRef || record.payload.invoiceDetails.poReference);
+    const receiptNumber = optionalReference(record.receiptNumber);
+    const vendor = String(record.vendor || record.payload.vendorDetails.companyName || record.payload.vendorDetails.vendorName).trim();
+    const duplicate = await client.query('SELECT * FROM supplier_invoices WHERE invoice_number=$1 FOR UPDATE', [number]);
+    let existingInvoice = duplicate.rows[0] || null;
+    if (existingInvoice && (!receiptNumber || (existingInvoice.receipt_number && existingInvoice.receipt_number !== receiptNumber))) {
+      throw conflict(`Supplier Invoice ${number} already exists.`);
+    }
     let linkedPurchaseOrder = null;
     if (po) {
       const linkedPO = await client.query('SELECT * FROM purchase_orders WHERE po_number=$1 AND deleted_at IS NULL FOR UPDATE', [po]);
       linkedPurchaseOrder = linkedPO.rows[0] || null;
       if (!linkedPurchaseOrder) throw conflict(`Purchase Order ${po} is not present in PostgreSQL.`);
-      if (String(linkedPurchaseOrder.vendor_name).trim().toLowerCase() !== String(record.vendor || record.payload.vendorDetails.companyName || record.payload.vendorDetails.vendorName).trim().toLowerCase()) {
+      if (String(linkedPurchaseOrder.vendor_name).trim().toLowerCase() !== vendor.toLowerCase()) {
         throw conflict(`Supplier Invoice vendor does not match Purchase Order ${po}.`);
       }
     }
-    const receiptNumber = optionalReference(record.receiptNumber);
     let linkedReceipt = null;
     if (receiptNumber) {
       const receiptResult = await client.query('SELECT * FROM material_receipts WHERE receipt_number=$1 AND deleted_at IS NULL FOR UPDATE', [receiptNumber]);
       linkedReceipt = receiptResult.rows[0] || null;
       if (!linkedReceipt) throw conflict(`Material Receipt ${receiptNumber} is not present in PostgreSQL.`);
       if (linkedReceipt.po_number !== po) throw conflict(`Material Receipt ${receiptNumber} is not linked to Purchase Order ${po}.`);
-      if (String(linkedReceipt.vendor_name).trim().toLowerCase() !== String(record.vendor || record.payload.vendorDetails.companyName || record.payload.vendorDetails.vendorName).trim().toLowerCase()) throw conflict(`Supplier Invoice vendor does not match Material Receipt ${receiptNumber}.`);
-      if (linkedReceipt.payload.supplierInvoiceNumber && linkedReceipt.payload.supplierInvoiceNumber !== number) throw conflict(`Material Receipt ${receiptNumber} already has Supplier Invoice ${linkedReceipt.payload.supplierInvoiceNumber}.`);
-      const receiptOwner = await client.query('SELECT invoice_number FROM supplier_invoices WHERE receipt_number=$1 AND deleted_at IS NULL AND invoice_number<>$2', [receiptNumber, number]);
+      if (String(linkedReceipt.vendor_name).trim().toLowerCase() !== vendor.toLowerCase()) throw conflict(`Supplier Invoice vendor does not match Material Receipt ${receiptNumber}.`);
+      if (existingInvoice && (existingInvoice.po_number !== po || String(existingInvoice.vendor_name).trim().toLowerCase() !== vendor.toLowerCase())) {
+        throw conflict(`Existing Supplier Invoice ${existingInvoice.invoice_number} does not match Purchase Order ${po} and supplier ${vendor}.`);
+      }
+      if (existingInvoice?.receipt_number && existingInvoice.receipt_number !== receiptNumber) throw conflict(`Supplier Invoice ${existingInvoice.invoice_number} is linked to another Material Receipt.`);
+      const linkedNumber = existingInvoice?.invoice_number || number;
+      if (linkedReceipt.payload.supplierInvoiceNumber && linkedReceipt.payload.supplierInvoiceNumber !== linkedNumber) {
+        throw conflict(`Material Receipt ${receiptNumber} already has Supplier Invoice ${linkedReceipt.payload.supplierInvoiceNumber}.`);
+      }
+      const receiptOwner = await client.query('SELECT invoice_number FROM supplier_invoices WHERE receipt_number=$1 AND deleted_at IS NULL AND invoice_number<>$2', [receiptNumber, linkedNumber]);
       if (receiptOwner.rowCount) throw conflict(`Material Receipt ${receiptNumber} is already billed by Supplier Invoice ${receiptOwner.rows[0].invoice_number}.`);
+      const billNumber = String(record.payload.invoiceDetails.supplierInvoiceNumber || '').trim();
+      const existingBillNumber = String(existingInvoice?.payload?.payload?.invoiceDetails?.supplierInvoiceNumber || '').trim();
+      if (existingInvoice && existingBillNumber.toLowerCase() !== billNumber.toLowerCase()) {
+        throw conflict(`Existing Supplier Invoice ${existingInvoice.invoice_number} is for a different Supplier Bill.`);
+      }
       const receiptItems = linkedReceipt.payload.items || [];
-      for (const invoiceLine of record.payload.items || []) {
+      const invoiceItems = existingInvoice?.payload?.payload?.items || record.payload.items || [];
+      for (const invoiceLine of invoiceItems) {
         const receiptLine = receiptItems.find((item) => String(item.materialCode || item.itemCode || '').toLowerCase() === String(invoiceLine.itemCode || invoiceLine.materialCode || '').toLowerCase() || String(item.materialName || item.itemName || '').toLowerCase() === String(invoiceLine.itemName || invoiceLine.materialName || '').toLowerCase());
         if (!receiptLine || Number(invoiceLine.quantity || 0) > Number(receiptLine.receivedQty || 0) + 1e-9) throw conflict(`Supplier Invoice quantity exceeds receipt quantity for ${invoiceLine.itemName || invoiceLine.materialName || 'an item'}.`);
       }
@@ -650,12 +677,64 @@ router.post('/supplier-invoices', async (req, res) => {
     const billNumber = String(record.payload.invoiceDetails.supplierInvoiceNumber || '').trim();
     if (billNumber) {
       const duplicateBill = await client.query(
-        "SELECT invoice_number FROM supplier_invoices WHERE deleted_at IS NULL AND lower(payload->'payload'->'invoiceDetails'->>'supplierInvoiceNumber')=lower($1) AND invoice_number<>$2",
+        "SELECT * FROM supplier_invoices WHERE deleted_at IS NULL AND lower(payload->'payload'->'invoiceDetails'->>'supplierInvoiceNumber')=lower($1) AND invoice_number<>$2 FOR UPDATE",
         [billNumber, number]
       );
-      if (duplicateBill.rowCount) throw conflict(`Supplier Bill ${billNumber} is already recorded on Supplier Invoice ${duplicateBill.rows[0].invoice_number}.`);
+      if (duplicateBill.rowCount) {
+        const existingBill = duplicateBill.rows[0];
+        if (!receiptNumber || existingBill.receipt_number || existingBill.po_number !== po ||
+          String(existingBill.vendor_name).trim().toLowerCase() !== vendor.toLowerCase()) {
+          throw conflict(`Supplier Bill ${billNumber} is already recorded on Supplier Invoice ${existingBill.invoice_number}.`);
+        }
+        existingInvoice = existingBill;
+        const storedBillNumber = String(existingInvoice.payload?.payload?.invoiceDetails?.supplierInvoiceNumber || '').trim();
+        if (storedBillNumber.toLowerCase() !== billNumber.toLowerCase()) {
+          throw conflict(`Existing Supplier Invoice ${existingInvoice.invoice_number} is for a different Supplier Bill.`);
+        }
+      }
     }
-    const vendor = String(record.vendor || record.payload.vendorDetails.companyName || record.payload.vendorDetails.vendorName).trim();
+    if (existingInvoice) {
+      const linkedNumber = existingInvoice.invoice_number;
+      if (!linkedReceipt) throw conflict(`Material Receipt ${receiptNumber} is required to link the existing Supplier Invoice.`);
+      if (linkedReceipt.payload.supplierInvoiceNumber && linkedReceipt.payload.supplierInvoiceNumber !== linkedNumber) {
+        throw conflict(`Material Receipt ${receiptNumber} already has Supplier Invoice ${linkedReceipt.payload.supplierInvoiceNumber}.`);
+      }
+      const invoicePayload = { ...existingInvoice.payload, receiptNumber, updatedAt: new Date().toISOString() };
+      const linked = await client.query(
+        `UPDATE supplier_invoices
+            SET po_number=$2,receipt_number=$3,payload=$4::jsonb,version=version+1,updated_at=now(),updated_by=$5
+          WHERE invoice_number=$1 RETURNING *`,
+        [linkedNumber, po, receiptNumber, JSON.stringify(invoicePayload), req.user.email]
+      );
+      await supplierInvoiceAudit(client, req, linkedNumber, 'LINK_MATERIAL_RECEIPT', existingInvoice.payload, invoicePayload);
+      const before = linkedReceipt.payload;
+      const after = {
+        ...before,
+        supplierInvoiceNumber: linkedNumber,
+        supplierInvoiceAt: new Date().toISOString(),
+        supplierInvoiceBy: req.user.name || req.user.email,
+        history: [...(before.history || []), { action: 'Existing Supplier Invoice linked', details: `Bill ${billNumber} | PO ${po}`, at: new Date().toISOString() }]
+      };
+      const receiptUpdate = await client.query(
+        'UPDATE material_receipts SET payload=$2::jsonb,version=version+1,updated_at=now(),updated_by=$3 WHERE receipt_number=$1 RETURNING *',
+        [receiptNumber, JSON.stringify(after), req.user.email]
+      );
+      await client.query(
+        `INSERT INTO material_receipt_audit(receipt_number,actor_id,actor_email,actor_role,action,before_values,after_values)
+         VALUES($1,$2,$3,$4,'SUPPLIER_INVOICE_LINK',$5::jsonb,$6::jsonb)`,
+        [receiptNumber, req.user?.id || null, req.user?.email || '', req.user?.role || req.user?.roleKey || '',
+          JSON.stringify(safeAuditValues(before)), JSON.stringify(safeAuditValues(after))]
+      );
+      const reconciled = po ? await reconcilePurchaseOrderProgress(client, req, po, `Supplier Invoice ${linkedNumber} linked`) : null;
+      await reconcileDebitNoteNotifications(client, { receiptNumber, actorEmail: req.user.email });
+      await client.query('COMMIT');
+      return res.json({
+        record: supplierInvoiceView(linked.rows[0]),
+        purchaseOrder: reconciled ? poView(reconciled.record) : null,
+        receipt: { ...receiptUpdate.rows[0].payload, version: Number(receiptUpdate.rows[0].version) },
+        duplicate: true
+      });
+    }
     const settledRecord = supplierInvoiceSettled({ ...record, receiptNumber });
     const status = settledRecord.status;
     const inserted = await client.query('INSERT INTO supplier_invoices(invoice_number,po_number,receipt_number,vendor_name,status,payload,create_token,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$8) RETURNING *', [number, po || null, receiptNumber || null, vendor, status, JSON.stringify({ ...settledRecord, version: 1 }), token, req.user.email]);
@@ -677,6 +756,12 @@ router.post('/supplier-invoices', async (req, res) => {
     }
     const reconciled = po ? await reconcilePurchaseOrderProgress(client, req, po, `Supplier Invoice ${number}`) : null;
     if (reconciled) confirmedPO = poView(reconciled.record);
+    if (receiptNumber) {
+      await reconcileDebitNoteNotifications(client, {
+        receiptNumber,
+        actorEmail: req.user.email
+      });
+    }
     await client.query('COMMIT'); res.status(201).json({ record: supplierInvoiceView(inserted.rows[0]), purchaseOrder: confirmedPO, receipt: confirmedReceipt });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
 });
@@ -1478,7 +1563,8 @@ router.get('/vendor-quotations/:number/revisions', async (req, res) => {
     [quotationNumber]
   );
   const events = await getPool().query(
-    `SELECT revision_number,event_type,actor_email,actor_name,reason,created_at
+    `SELECT revision_number,event_type,actor_email,actor_name,actor_department,actor_role,
+            reason,purchase_remarks,rejection_reason,created_at
      FROM vendor_quotation_revision_events WHERE quotation_number=$1
      ORDER BY id`,
     [quotationNumber]
@@ -1495,19 +1581,36 @@ router.get('/vendor-quotations/:number/revisions', async (req, res) => {
     [quotationNumber]
   );
   const eventsByRevision = new Map();
+  const activity = events.rows.map((event) => ({
+    revisionNumber: Number(event.revision_number),
+    type: event.event_type,
+    actorEmail: event.actor_email,
+    actorName: event.actor_name,
+    actorDepartment: event.actor_department,
+    actorRole: event.actor_role,
+    reason: event.reason,
+    purchaseRemarks: event.purchase_remarks,
+    rejectionReason: event.rejection_reason,
+    at: event.created_at?.toISOString?.() || event.created_at
+  }));
   for (const event of events.rows) {
     const list = eventsByRevision.get(Number(event.revision_number)) || [];
     list.push({
       type: event.event_type,
       actorEmail: event.actor_email,
       actorName: event.actor_name,
+      actorDepartment: event.actor_department,
+      actorRole: event.actor_role,
       reason: event.reason,
+      purchaseRemarks: event.purchase_remarks,
+      rejectionReason: event.rejection_reason,
       at: event.created_at?.toISOString?.() || event.created_at
     });
     eventsByRevision.set(Number(event.revision_number), list);
   }
   res.json({
     activeRevisionNumber: Number(quotation.rows[0].active_revision_number || 0),
+    activity,
     revisions: revisions.rows.map((revision) => ({
       revisionNumber: Number(revision.revision_number),
       snapshot: revision.snapshot,
@@ -1529,58 +1632,340 @@ router.get('/vendor-quotations/:number/revisions', async (req, res) => {
 });
 
 router.post('/vendor-quotations/:number/revision-requests', async (req, res) => {
-  authorize(req, ['vendor_quotation.revision']);
+  const permissions = ['vendor_quotation.revision.request', 'vendor_quotation.revision'];
+  authorize(req, permissions);
+  const isAdmin = req.user?.roleKey === 'admin' || req.user?.activeDepartment === 'Admin';
+  const hasPurchaseRole = req.user?.activeDepartment === 'Purchase Department'
+    && ['purchase_manager', 'purchase_employee'].includes(req.user?.roleKey);
+  if (isAdmin || !hasPurchaseRole) {
+    throw Object.assign(new Error('Only Purchase users can mark a revision request as sent.'), { status: 403 });
+  }
   const quotationNumber = String(req.params.number || '').trim();
-  const reason = String(req.body?.reason || '').trim().slice(0, 2000);
-  if (!reason) throw bad('A reason is required to request a quotation revision.');
+  const purchaseRemarks = String(req.body?.purchaseRemarks || '').trim();
+  if (purchaseRemarks.length > 2000) throw bad('Purchase remarks cannot exceed 2,000 characters.');
   const client = await getPool().connect();
   try {
     await client.query('BEGIN');
-    const quotation = await client.query(
+    const selected = await client.query(
       'SELECT * FROM vendor_quotations WHERE quotation_number=$1 AND deleted_at IS NULL FOR UPDATE',
       [quotationNumber]
     );
-    if (!quotation.rowCount) throw Object.assign(new Error('Vendor Quotation not found.'), { status: 404 });
-    const row = quotation.rows[0];
-    if (row.status !== 'Rejected') throw conflict('A revision can only be requested for a rejected Vendor Quotation.');
-    const revisionNumber = Number(row.active_revision_number || 0);
+    if (!selected.rowCount) throw Object.assign(new Error('Vendor Quotation not found.'), { status: 404 });
+    const quotation = selected.rows[0];
+    if (quotation.status !== 'Rejected') throw conflict('A revision request can only be marked as sent for a rejected Vendor Quotation.');
+    const revisionNumber = Number(quotation.active_revision_number || 0);
     const latest = await client.query(
       `SELECT event_type,reason FROM vendor_quotation_revision_events
        WHERE quotation_number=$1 AND revision_number=$2 ORDER BY id DESC LIMIT 1`,
       [quotationNumber, revisionNumber]
     );
     if (latest.rows[0]?.event_type === 'REQUESTED') {
-      if (latest.rows[0].reason !== reason) throw conflict('A revision request already exists for this rejected revision.');
       await client.query('COMMIT');
-      return res.json({ requested: true, duplicate: true, revisionNumber });
+      return res.json({ status: 'Revision Requested', revisionNumber, duplicate: true });
     }
     if (latest.rows[0]?.event_type !== 'REJECTED') {
-      throw conflict('Only the latest rejected quotation revision can be sent for revision.');
+      throw conflict('Only the latest rejected quotation revision can be marked as sent.');
     }
+    const rejectionReason = String(quotation.payload?.rejectionReason || latest.rows[0]?.reason || '');
     await writeQuotationRevisionEvent(client, req, {
       quotationNumber,
       revisionNumber,
       eventType: 'REQUESTED',
-      reason,
-      eventKey: `vendor-quotation-revision-requested:${quotationNumber}:${revisionNumber}`
+      reason: purchaseRemarks || 'Revision request marked as sent.',
+      purchaseRemarks,
+      rejectionReason,
+      eventKey: `vendor-quotation-revision-requested:${quotationNumber}:${revisionNumber}:${randomUUID()}`
     });
-    await audit(client, req, 'vendorQuotation', quotationNumber, 'REVISION_REQUESTED',
-      row.payload, row.payload, reason);
+    await audit(client, req, 'vendorQuotation', quotationNumber, 'REVISION_REQUEST_MARKED_SENT', {
+      status: 'Rejected',
+      revisionNumber,
+      rejectionReason
+    }, {
+      status: 'Revision Requested',
+      revisionNumber,
+      purchaseRemarks
+    });
     await client.query('COMMIT');
-    res.json({ requested: true, duplicate: false, revisionNumber });
+    res.status(201).json({ status: 'Revision Requested', revisionNumber, duplicate: false });
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;
-  } finally { client.release(); }
+  } finally {
+    client.release();
+  }
+});
+
+router.post('/vendor-enquiries/:number/emails', async (req, res) => {
+  authorize(req, ['vendor_enquiry.create']);
+  const enquiryNumber = String(req.params.number || '').trim();
+  const subject = String(req.body?.subject || '').trim();
+  const body = String(req.body?.body || '').trim();
+  const idempotencyKey = String(req.body?.idempotencyKey || req.get('idempotency-key') || '').trim();
+  const rawDocumentIds = req.body?.documentIds ?? [];
+  if (!subject || subject.length > 500) throw bad('An email subject of 1–500 characters is required.');
+  if (!body || body.length > 50000) throw bad('Email content of 1–50,000 characters is required.');
+  if (!/^[A-Za-z0-9._:-]{8,120}$/.test(idempotencyKey)) throw bad('A valid email idempotency key is required.');
+  if (!Array.isArray(rawDocumentIds) || rawDocumentIds.length > 10) throw bad('Select no more than 10 procurement documents.');
+  const documentIds = [...new Set(rawDocumentIds.map((id) => String(id || '').trim()).filter(Boolean))];
+  if (documentIds.length !== rawDocumentIds.length) throw bad('Document IDs must be non-empty and unique.');
+
+  const client = await getPool().connect();
+  let emailRecord;
+  let mailMessage;
+  try {
+    await client.query('BEGIN');
+    const selected = await client.query(
+      `SELECT enquiry.*,followup.parent_enquiry_number,followup.source_quotation_number
+       FROM vendor_enquiry_followups followup
+       JOIN vendor_enquiries enquiry
+         ON enquiry.enquiry_number=followup.followup_enquiry_number
+       WHERE followup.followup_enquiry_number=$1 AND enquiry.deleted_at IS NULL
+       FOR UPDATE OF enquiry`,
+      [enquiryNumber]
+    );
+    if (!selected.rowCount) throw Object.assign(new Error('Follow-up Vendor Enquiry not found.'), { status: 404 });
+    const enquiry = selected.rows[0];
+    const vendorId = enquiry.vendor_id || enquiry.payload?.vendorId;
+    const vendorName = enquiry.vendor_name || enquiry.payload?.vendorName;
+    const vendorResult = await client.query(
+      `SELECT id::text AS id,name,email FROM vendors
+       WHERE deleted_at IS NULL
+         AND (($1<>'' AND (id::text=$1 OR vendor_code=$1))
+           OR ($1='' AND lower(name)=lower($2)))
+       ORDER BY id LIMIT 2`,
+      [String(vendorId || '').trim(), String(vendorName || '').trim()]
+    );
+    if (vendorResult.rowCount !== 1) {
+      throw conflict(vendorResult.rowCount ? 'The Vendor Master match is ambiguous.' : 'The linked Vendor Master record could not be found.');
+    }
+    const vendor = vendorResult.rows[0];
+    if (validateEmail(vendor.email, { required: true })) {
+      throw conflict(`Vendor ${vendor.name} does not have a valid email address in Vendor Master.`);
+    }
+    const requestHash = createHash('sha256').update(canonical({
+      enquiryNumber,
+      recipient: vendor.email,
+      subject,
+      body,
+      documentIds
+    })).digest('hex');
+    const previous = await client.query(
+      'SELECT id,status,request_hash,provider_message_id,created_at,sent_at FROM procurement_email_history WHERE idempotency_key=$1 FOR UPDATE',
+      [idempotencyKey]
+    );
+    if (previous.rowCount) {
+      const row = previous.rows[0];
+      if (row.request_hash !== requestHash) throw conflict('This email idempotency key was already used for different content.');
+      await client.query('COMMIT');
+      if (row.status === 'SENT') {
+        return res.json({
+          email: {
+            id: row.id,
+            status: row.status,
+            providerMessageId: row.provider_message_id,
+            createdAt: row.created_at,
+            sentAt: row.sent_at
+          },
+          duplicate: true
+        });
+      }
+      return res.status(409).json({
+        error: `This email attempt is already ${row.status.toLowerCase()}. Use a new email attempt to retry.`,
+        email: { id: row.id, status: row.status }
+      });
+    }
+    const relatedEnquiries = [enquiryNumber, enquiry.parent_enquiry_number].filter(Boolean);
+    const relatedQuotations = [enquiry.source_quotation_number].filter(Boolean);
+    const attachments = documentIds.length
+      ? await client.query(
+        `SELECT document.id,blob.file_name,blob.mime_type,blob.size_bytes,blob.content
+         FROM procurement_documents document
+         JOIN file_blobs blob ON blob.id=document.id
+         WHERE document.id=ANY($1::text[]) AND blob.scope='procurement'
+           AND (document.enquiry_number=ANY($2::text[]) OR document.quotation_number=ANY($3::text[]))
+         ORDER BY document.uploaded_at,document.id`,
+        [documentIds, relatedEnquiries, relatedQuotations]
+      )
+      : { rows: [] };
+    if (attachments.rows.length !== documentIds.length) {
+      throw Object.assign(new Error('One or more selected documents are not linked to this Vendor Enquiry or Quotation.'), { status: 403 });
+    }
+    if (attachments.rows.reduce((total, attachment) => total + Number(attachment.size_bytes || 0), 0) > 20 * 1024 * 1024) {
+      throw bad('Email attachments cannot exceed 20 MB in total.');
+    }
+    const emailId = randomUUID();
+    const inserted = await client.query(
+      `INSERT INTO procurement_email_history
+         (id,email_type,enquiry_number,vendor_id,vendor_name,recipient_email,subject,body,
+          sent_by,sent_by_name,sent_by_department,status,idempotency_key,request_hash)
+       VALUES($1,'vendor_enquiry',$2,$3,$4,$5,$6,$7,$8,$9,$10,'PENDING',$11,$12)
+       RETURNING id,status,created_at,sent_at`,
+      [emailId, enquiryNumber, vendor.id, vendor.name, vendor.email, subject, body,
+        req.user?.email || '', req.user?.name || req.user?.username || req.user?.email || '',
+        req.user?.department || req.user?.activeDepartment || '', idempotencyKey, requestHash]
+    );
+    for (const attachment of attachments.rows) {
+      await client.query('INSERT INTO procurement_email_attachments(email_id,document_id) VALUES($1,$2)', [emailId, attachment.id]);
+    }
+    await audit(client, req, 'vendorEnquiry', enquiryNumber, 'EMAIL_PENDING', null, { emailId, status: 'PENDING', recipient: vendor.email, subject });
+    await client.query('COMMIT');
+    emailRecord = inserted.rows[0];
+    mailMessage = {
+      to: vendor.email,
+      subject,
+      text: body,
+      attachments: attachments.rows.map((attachment) => ({
+        filename: attachment.file_name,
+        contentType: attachment.mime_type,
+        content: attachment.content
+      }))
+    };
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+
+  const recordEmailDelivery = async (status, providerMessageId = '', errorMessage = '') => {
+    const outcomeClient = await getPool().connect();
+    try {
+      await outcomeClient.query('BEGIN');
+      await outcomeClient.query(
+        `UPDATE procurement_email_history
+         SET status=$2,provider_message_id=$3,sent_at=CASE WHEN $2='SENT' THEN now() ELSE sent_at END,
+             error_message=$4
+         WHERE id=$1 AND status='PENDING'`,
+        [emailRecord.id, status, providerMessageId, errorMessage]
+      );
+      await audit(
+        outcomeClient,
+        req,
+        'vendorEnquiry',
+        enquiryNumber,
+        status === 'SENT' ? 'EMAIL_SENT' : 'EMAIL_FAILED',
+        { status: 'PENDING' },
+        { emailId: emailRecord.id, status, providerMessageId: providerMessageId || null, error: errorMessage || '' }
+      );
+      await outcomeClient.query('COMMIT');
+    } catch (error) {
+      await outcomeClient.query('ROLLBACK');
+      throw error;
+    } finally {
+      outcomeClient.release();
+    }
+  };
+
+  let delivery;
+  try {
+    delivery = await sendEmail(mailMessage);
+    const recipient = String(mailMessage.to).toLowerCase();
+    const rejected = Array.isArray(delivery?.rejected) && delivery.rejected.some((address) => String(address).toLowerCase() === recipient);
+    const accepted = Array.isArray(delivery?.accepted)
+      ? delivery.accepted.some((address) => String(address).toLowerCase() === recipient)
+      : !rejected;
+    if (!accepted || rejected) throw new Error('SMTP server did not accept the vendor recipient.');
+  } catch (error) {
+    const message = String(error?.message || 'Email delivery failed.').slice(0, 1000);
+    await recordEmailDelivery('FAILED', '', message);
+    return res.status(502).json({
+      error: message.slice(0, 500),
+      email: { id: emailRecord.id, status: 'FAILED' }
+    });
+  }
+  await recordEmailDelivery('SENT', String(delivery?.messageId || '').slice(0, 1000));
+  res.status(201).json({
+    email: {
+      id: emailRecord.id,
+      status: 'SENT',
+      providerMessageId: delivery?.messageId || null,
+      createdAt: emailRecord.created_at,
+      sentAt: new Date().toISOString()
+    },
+    duplicate: false
+  });
+});
+
+router.get('/vendor-enquiries/:number/emails', async (req, res) => {
+  authorize(req, ['purchase_request.view']);
+  const enquiryNumber = String(req.params.number || '').trim();
+  const enquiry = await getPool().query(
+    'SELECT enquiry_number FROM vendor_enquiries WHERE enquiry_number=$1 AND deleted_at IS NULL',
+    [enquiryNumber]
+  );
+  if (!enquiry.rowCount) throw Object.assign(new Error('Vendor Enquiry not found.'), { status: 404 });
+  const result = await getPool().query(
+    `SELECT email.id,email.email_type,email.quotation_number,email.enquiry_number,email.revision_number,
+            email.vendor_id,email.vendor_name,email.recipient_email,email.subject,email.body,email.sent_by,
+            email.sent_by_name,email.sent_by_department,email.status,email.provider_message_id,
+            email.error_message,email.created_at,email.sent_at,
+            COALESCE(
+              jsonb_agg(jsonb_build_object(
+                'id',document.id,'fileName',blob.file_name,'mimeType',blob.mime_type,
+                'sizeBytes',blob.size_bytes,'category',document.category
+              ) ORDER BY document.uploaded_at,document.id)
+              FILTER (WHERE document.id IS NOT NULL),
+              '[]'::jsonb
+            ) AS attachments
+     FROM procurement_email_history email
+     LEFT JOIN procurement_email_attachments email_attachment ON email_attachment.email_id=email.id
+     LEFT JOIN procurement_documents document ON document.id=email_attachment.document_id
+     LEFT JOIN file_blobs blob ON blob.id=document.id
+     WHERE email.enquiry_number=$1 AND email.email_type='vendor_enquiry'
+     GROUP BY email.id
+     ORDER BY email.created_at DESC,email.id`,
+    [enquiryNumber]
+  );
+  res.json({ records: result.rows.map((row) => ({
+    id: row.id,
+    type: row.email_type,
+    quotationNumber: row.quotation_number,
+    enquiryNumber: row.enquiry_number,
+    revisionNumber: row.revision_number == null ? null : Number(row.revision_number),
+    vendorId: row.vendor_id,
+    vendorName: row.vendor_name,
+    recipientEmail: row.recipient_email,
+    subject: row.subject,
+    body: row.body,
+    sentBy: row.sent_by,
+    sentByName: row.sent_by_name,
+    sentByDepartment: row.sent_by_department,
+    status: row.status,
+    providerMessageId: row.provider_message_id,
+    error: row.error_message,
+    createdAt: row.created_at?.toISOString?.() || row.created_at,
+    sentAt: row.sent_at?.toISOString?.() || row.sent_at || null,
+    attachments: row.attachments
+  })) });
 });
 
 router.post('/vendor-quotations/:number/revisions', async (req, res) => {
-  authorize(req, ['vendor_quotation.revision']);
+  authorize(req, ['vendor_quotation.revision.submit', 'vendor_quotation.revision']);
   const quotationNumber = String(req.params.number || '').trim();
   const token = String(req.body?.submissionToken || '');
   if (!/^[A-Za-z0-9._:-]{8,120}$/.test(token)) throw bad('A valid revision submission idempotency token is required.');
   const patch = sanitizePayload('vendorQuotation', req.body?.data);
-  const requestHash = createHash('sha256').update(canonical(patch)).digest('hex');
+  const pdfInput = req.body?.revisedPdf || {};
+  const pdfName = String(pdfInput.fileName || '').trim().slice(0, 300);
+  const pdfMimeType = String(pdfInput.mimeType || '').trim().toLowerCase();
+  const pdfBase64 = String(pdfInput.contentBase64 || '').replace(/\s+/g, '');
+  if (!pdfName.toLowerCase().endsWith('.pdf') || pdfMimeType !== 'application/pdf') {
+    throw bad('A revised Vendor Quotation PDF is required.');
+  }
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(pdfBase64) || pdfBase64.length % 4 !== 0 || !pdfBase64) {
+    throw bad('A valid base64 revised quotation PDF is required.');
+  }
+  const pdfContent = Buffer.from(pdfBase64, 'base64');
+  const maxFileBytes = Number(process.env.MAX_FILE_BYTES) || 50 * 1024 * 1024;
+  if (!pdfContent.length || pdfContent.length > maxFileBytes) {
+    throw Object.assign(new Error(`Revised quotation PDF must be between 1 and ${maxFileBytes} bytes.`), { status: 413 });
+  }
+  if (pdfContent.subarray(0, Math.min(pdfContent.length, 1024)).indexOf(Buffer.from('%PDF-')) < 0 ||
+      pdfContent.subarray(Math.max(0, pdfContent.length - 1024)).indexOf(Buffer.from('%%EOF')) < 0) {
+    throw bad('The revised quotation file does not have a valid PDF signature.');
+  }
+  const pdfChecksum = createHash('sha256').update(pdfContent).digest('hex');
+  const requestHash = createHash('sha256').update(canonical({ patch, pdfChecksum })).digest('hex');
   const version = Number(req.body?.version);
   if (!Number.isInteger(version) || version < 1) throw bad('The PostgreSQL version last read is required.');
   const client = await getPool().connect();
@@ -1652,6 +2037,33 @@ router.post('/vendor-quotations/:number/revisions', async (req, res) => {
         req.user.email, submittedAt]
     );
     void submitted;
+    const documentId = randomUUID();
+    const uploadedBy = String(req.user?.username || req.user?.email || req.user?.id || 'unknown').slice(0, 160);
+    const documentMetadata = {
+      procurementDocument: true,
+      enquiryNumber: current.enquiry_number,
+      quotationNumber,
+      revisionNumber: nextRevisionNumber,
+      category: 'revised_vendor_quotation'
+    };
+    await client.query(
+      `INSERT INTO file_blobs
+         (id,file_name,mime_type,size_bytes,scope,metadata,content,checksum_sha256,uploaded_by,created_at,updated_at)
+       VALUES($1,$2,'application/pdf',$3,'procurement',$4::jsonb,$5::bytea,$6,$7,now(),now())`,
+      [documentId, pdfName, pdfContent.length, JSON.stringify(documentMetadata), pdfContent, pdfChecksum, uploadedBy]
+    );
+    await client.query(
+      `INSERT INTO procurement_documents
+         (id,enquiry_number,quotation_number,revision_number,category,uploaded_by)
+       VALUES($1,$2,$3,$4,'revised_vendor_quotation',$5)`,
+      [documentId, current.enquiry_number, quotationNumber, nextRevisionNumber, uploadedBy]
+    );
+    await client.query(
+      `INSERT INTO erp_audit_log(user_id,email,role,module,record_id,record_label,action,reason,after_values)
+       VALUES($1,$2,$3,'Procurement Documents',$4,$5,'UPLOAD','Revised Vendor Quotation PDF uploaded',$6::jsonb)`,
+      [String(req.user?.id || ''), String(req.user?.email || ''), String(req.user?.role || ''),
+        documentId, pdfName, JSON.stringify(documentMetadata)]
+    );
     const updated = await client.query(
       `UPDATE vendor_quotations
        SET active_revision_number=$2,status='Received',payload=$3::jsonb,
@@ -1680,7 +2092,7 @@ router.post('/vendor-quotations/:number/revisions', async (req, res) => {
 });
 
 router.post('/vendor-enquiries/:number/follow-ups', async (req, res) => {
-  authorize(req, ['vendor_quotation.revision']);
+  authorize(req, ['vendor_enquiry.followup.create', 'vendor_quotation.revision']);
   const parentEnquiryNumber = String(req.params.number || '').trim();
   const sourceQuotationNumber = String(req.body?.sourceQuotationNumber || '').trim();
   const reason = String(req.body?.reason || '').trim().slice(0, 2000);
@@ -2341,6 +2753,7 @@ router.put('/:kind/:id', async (req, res) => {
         revisionNumber,
         eventType: quotationDecision === 'approved' ? 'APPROVED' : 'REJECTED',
         reason: quotationDecision === 'rejected' ? merged.rejectionReason : '',
+        rejectionReason: quotationDecision === 'rejected' ? merged.rejectionReason : '',
         eventKey: `vendor-quotation-revision-${quotationDecision}:${req.params.id}:${revisionNumber}`
       });
       await writeVendorQuotationNotification(client, req, merged, quotationDecision, revisionNumber);

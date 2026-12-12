@@ -6,7 +6,21 @@ import { generateRouteCardPDF } from '../services/pdfGenerator.js';
 import { getFullProjectData, getProjectNameForId } from '../utils/projectTracker.js';
 import { hasPermission, getMyEmployeeId, isRole, getCurrentUserInfo, isAdmin } from '../utils/permissions.js';
 
-import { normalizeRouteCard, routeCardBlank, emptyProcess, formatDateDMY, toDateTimeLocalValue, formatDateTimeDMY, STANDARD_PROCESSES } from '../utils/routeCard.js';
+import {
+  normalizeRouteCard,
+  routeCardBlank,
+  emptyProcess,
+  formatDateDMY,
+  toDateTimeLocalValue,
+  formatDateTimeDMY,
+  STANDARD_PROCESSES,
+  makeMachineSnapshot,
+  resolveRouteMachine,
+  routingOperationKey,
+  setRouteMachine,
+  syncOperationMachinesFromRouting,
+  updateRouteMachineById
+} from '../utils/routeCard.js';
 import MachineSearchSelect from '../components/MachineSearchSelect.jsx';
 import EmployeeSearchSelect from '../components/EmployeeSearchSelect.jsx';
 import WorkflowNavigator from '../components/WorkflowNavigator.jsx';
@@ -15,7 +29,6 @@ import ProjectIdAutocomplete from '../components/ProjectIdAutocomplete.jsx';
 import { getDrawingInfo, openDrawing, attachDrawing } from '../utils/drawingLookup.js';
 import { deleteWorkflowDocument, openWorkflowDocument } from '../utils/workflowFiles.js';
 import VendorMasterAutocomplete from '../components/VendorMasterAutocomplete.jsx';
-import { findMachine, machineDisplay } from '../utils/storeService.js';
 import { listMasters } from '../services/masterApi.js';
 import { getMaterialRequests } from '../services/storeApi.js';
 import {
@@ -344,8 +357,8 @@ const makeInitialFormData = () => ({
     issueSlipNo: ''
   },
   operations: {
-    turning: { status: 'Pending', machine: 'CNC Lathe 1', operator: '', notes: '' },
-    millingGrinding: { status: 'Pending', machine: 'VMC Machine 1', operator: '', notes: '' },
+    turning: { status: 'Pending', machine: '', operator: '', notes: '' },
+    millingGrinding: { status: 'Pending', machine: '', operator: '', notes: '' },
     setupApproval: { approved: false, approvedBy: '', approvalDate: '' },
     machineProcess: { status: 'Pending', processType: 'Drilling / Wire Cutting', details: '' },
     heatTreatment: {
@@ -382,20 +395,26 @@ const makeInitialFormData = () => ({
 const normalizeProductionCard = (record = {}) => {
   const normalized = normalizeRouteCard(record);
   const defaults = makeInitialFormData();
+  const processes = normalized.processes.map((process) => ({
+    ...process,
+    operationKey: process.operationKey || routingOperationKey(process.process)
+  }));
+  const operations = {
+    ...defaults.operations,
+    ...(normalized.operations || {}),
+    turning: { ...defaults.operations.turning, ...(normalized.operations?.turning || {}) },
+    millingGrinding: { ...defaults.operations.millingGrinding, ...(normalized.operations?.millingGrinding || {}) },
+    setupApproval: { ...defaults.operations.setupApproval, ...(normalized.operations?.setupApproval || {}) },
+    machineProcess: { ...defaults.operations.machineProcess, ...(normalized.operations?.machineProcess || {}) },
+    heatTreatment: { ...defaults.operations.heatTreatment, ...(normalized.operations?.heatTreatment || {}) }
+  };
   return {
     ...defaults,
     ...normalized,
+    processes,
     attachments: Array.isArray(normalized.attachments) ? normalized.attachments : [],
     rawMaterial: { ...defaults.rawMaterial, ...(normalized.rawMaterial || {}) },
-    operations: {
-      ...defaults.operations,
-      ...(normalized.operations || {}),
-      turning: { ...defaults.operations.turning, ...(normalized.operations?.turning || {}) },
-      millingGrinding: { ...defaults.operations.millingGrinding, ...(normalized.operations?.millingGrinding || {}) },
-      setupApproval: { ...defaults.operations.setupApproval, ...(normalized.operations?.setupApproval || {}) },
-      machineProcess: { ...defaults.operations.machineProcess, ...(normalized.operations?.machineProcess || {}) },
-      heatTreatment: { ...defaults.operations.heatTreatment, ...(normalized.operations?.heatTreatment || {}) }
-    },
+    operations: syncOperationMachinesFromRouting(processes, operations),
     qualityControl: {
       ...defaults.qualityControl,
       ...(normalized.qualityControl || {}),
@@ -405,6 +424,43 @@ const normalizeProductionCard = (record = {}) => {
     finishing: { ...defaults.finishing, ...(normalized.finishing || {}) }
   };
 };
+
+const ProcessMachineAssignments = ({ processes = [], resolveMachine }) => (
+  <div
+    data-testid="process-machine-assignments"
+    style={{ display: 'grid', gap: '8px', margin: '12px 0 16px' }}
+  >
+    {!processes.length ? (
+      <div className="muted-text">No process routing operations have been added.</div>
+    ) : processes.map((process, index) => {
+      const machine = resolveMachine(process.machineId, process.machineSnapshot);
+      return (
+        <div
+          key={process.id}
+          data-routing-operation-id={process.id}
+          style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', alignItems: 'center', flexWrap: 'wrap', padding: '9px 11px', border: '1px solid #e2e8f0', borderRadius: '6px', background: '#fff' }}
+        >
+          <strong>{`Operation ${process.sequenceNumber || index + 1}: ${process.process || 'Process not selected'}`}</strong>
+          {machine ? (
+            <span>
+              <strong>{machine.machineId}</strong> · {machine.name || 'Machine name unavailable'}
+              {[machine.type, machine.workCenter, machine.location].filter(Boolean).length > 0 && (
+                <span className="muted-text"> · {[machine.type, machine.workCenter, machine.location].filter(Boolean).join(' · ')}</span>
+              )}
+              {machine.status !== 'Active' && (
+                <span role="status" style={{ marginLeft: '8px', color: '#b45309', fontWeight: 600 }}>
+                  {machine.status}
+                </span>
+              )}
+            </span>
+          ) : (
+            <span className="muted-text">Machine not assigned</span>
+          )}
+        </div>
+      );
+    })}
+  </div>
+);
 
 const INITIAL_JOB_CARDS = [];
 
@@ -424,6 +480,8 @@ const ProductionPage = () => {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [machineMasterError, setMachineMasterError] = useState('');
+  const [machineMaster, setMachineMaster] = useState([]);
+  const [machineMasterStatus, setMachineMasterStatus] = useState('loading');
   const [salesOrders, setSalesOrders] = useState([]);
   const [customerPOs, setCustomerPOs] = useState([]);
   const [selectedJC, setSelectedJC] = useState(null);
@@ -440,6 +498,8 @@ const ProductionPage = () => {
 
   // Form State for Create / Edit Job Card
   const [formData, setFormData] = useState(makeInitialFormData());
+  const resolveMachine = (machineId, snapshot) =>
+    resolveRouteMachine(machineId, snapshot, machineMaster, machineMasterStatus);
 
   // Role context & employee identity
   const currentUserInfo = getCurrentUserInfo();
@@ -589,8 +649,18 @@ const ProductionPage = () => {
   useEffect(() => {
     let active = true;
     listMasters('machines')
-      .then(() => { if (active) setMachineMasterError(''); })
-      .catch((error) => { if (active) setMachineMasterError(`Machine master could not be loaded from PostgreSQL: ${error.message}`); });
+      .then((machines) => {
+        if (!active) return;
+        setMachineMaster(machines);
+        setMachineMasterStatus('ready');
+        setMachineMasterError('');
+      })
+      .catch((error) => {
+        if (!active) return;
+        setMachineMaster([]);
+        setMachineMasterStatus('error');
+        setMachineMasterError(`Machine master could not be loaded from PostgreSQL: ${error.message}`);
+      });
     return () => { active = false; };
   }, []);
 
@@ -865,16 +935,17 @@ const ProductionPage = () => {
         [opKey]: { ...prev.operations[opKey], ...updates }
       };
 
-      const matchesOp = (pName) => {
-        if (opKey === 'turning') return pName === 'Turning / Facing (CNC / Lathe)';
-        if (opKey === 'millingGrinding') return pName === 'Milling (VMC)' || pName === 'Surface Grinding' || pName === 'Cylindrical Grinding';
-        if (opKey === 'heatTreatment') return pName === 'Heat Treatment';
-        if (opKey === 'machineProcess') return pName === 'Wire Cutting / Sparking (EDM)' || pName === 'Drilling / Reaming / Tapping' || pName === 'Deburring / Chamfering';
+      const matchesOp = (process) => {
+        if (opKey === 'turning' || opKey === 'millingGrinding') {
+          return String(process.id || '') === String(nextOperations[opKey]?.routingOperationId || '');
+        }
+        if (opKey === 'heatTreatment') return process.process === 'Heat Treatment';
+        if (opKey === 'machineProcess') return process.process === 'Wire Cutting / Sparking (EDM)' || process.process === 'Drilling / Reaming / Tapping' || process.process === 'Deburring / Chamfering';
         return false;
       };
 
-      const nextProcesses = (Array.isArray(prev.processes) ? [...prev.processes] : []).map((p) => {
-        if (matchesOp(p.process)) {
+      let nextProcesses = (Array.isArray(prev.processes) ? [...prev.processes] : []).map((p) => {
+        if (matchesOp(p)) {
           const synced = { ...p };
           if (updates.status !== undefined) {
             if (opKey === 'heatTreatment') {
@@ -885,7 +956,6 @@ const ProductionPage = () => {
               synced.status = updates.status;
             }
           }
-          if (updates.machineId !== undefined) synced.machineId = updates.machineId;
           if (updates.operatorId !== undefined) synced.operatorId = updates.operatorId;
           if (updates.operator !== undefined) synced.operator = updates.operator;
           if (updates.inspectorId !== undefined) synced.operatorId = updates.inspectorId;
@@ -894,10 +964,18 @@ const ProductionPage = () => {
         }
         return p;
       });
+      if (updates.machineId !== undefined) {
+        nextProcesses = updateRouteMachineById(
+          nextProcesses,
+          nextOperations[opKey]?.routingOperationId,
+          updates.machineId ? updates.machineSnapshot : null
+        );
+      }
+      const syncedOperations = syncOperationMachinesFromRouting(nextProcesses, nextOperations);
 
       return {
         ...prev,
-        operations: nextOperations,
+        operations: syncedOperations,
         processes: nextProcesses
       };
     });
@@ -953,32 +1031,22 @@ const ProductionPage = () => {
     setFormData((prev) => {
       const list = Array.isArray(prev.processes) ? [...prev.processes] : [];
       if (!list[idx]) list[idx] = emptyProcess();
-      let updatedRow = { ...list[idx], [field]: value };
+      let updatedRow = field === 'machine'
+        ? setRouteMachine(list[idx], value)
+        : { ...list[idx], [field]: value };
+      if (field === 'process') {
+        updatedRow.operationKey = routingOperationKey(value);
+      }
 
-      // When selecting a process, if row has no machine/operator, auto-pull from section
-      if (field === 'process' && value) {
-        if (value === 'Turning / Facing (CNC / Lathe)') {
-          if (prev.operations?.turning?.machineId && !updatedRow.machineId) {
-            updatedRow.machineId = prev.operations.turning.machineId;
-          }
-          if (prev.operations?.turning?.operatorId && !updatedRow.operatorId) {
-            updatedRow.operatorId = prev.operations.turning.operatorId;
-            updatedRow.operator = prev.operations.turning.operator;
-          }
-          if (prev.operations?.turning?.status && (!updatedRow.status || updatedRow.status === 'Pending')) {
-            updatedRow.status = prev.operations.turning.status;
-          }
-        } else if (value === 'Milling (VMC)' || value === 'Surface Grinding' || value === 'Cylindrical Grinding') {
-          if (prev.operations?.millingGrinding?.machineId && !updatedRow.machineId) {
-            updatedRow.machineId = prev.operations.millingGrinding.machineId;
-          }
-          if (prev.operations?.millingGrinding?.operatorId && !updatedRow.operatorId) {
-            updatedRow.operatorId = prev.operations.millingGrinding.operatorId;
-            updatedRow.operator = prev.operations.millingGrinding.operator;
-          }
-          if (prev.operations?.millingGrinding?.status && (!updatedRow.status || updatedRow.status === 'Pending')) {
-            updatedRow.status = prev.operations.millingGrinding.status;
-          }
+      // Keep operator and status defaults when a known routing stage is selected.
+      if (field === 'process' && updatedRow.operationKey) {
+        const sectionOperation = prev.operations?.[updatedRow.operationKey];
+        if (sectionOperation?.operatorId && !updatedRow.operatorId) {
+          updatedRow.operatorId = sectionOperation.operatorId;
+          updatedRow.operator = sectionOperation.operator;
+        }
+        if (sectionOperation?.status && (!updatedRow.status || updatedRow.status === 'Pending')) {
+          updatedRow.status = sectionOperation.status;
         }
       }
 
@@ -1004,19 +1072,17 @@ const ProductionPage = () => {
       let nextQC = prev.qualityControl ? { ...prev.qualityControl } : {};
 
       const procName = updatedRow.process;
-      if (procName === 'Turning / Facing (CNC / Lathe)') {
+      if (updatedRow.operationKey === 'turning') {
         nextOperations.turning = {
           ...nextOperations.turning,
           ...(field === 'status' ? { status: value } : {}),
-          ...(field === 'machineId' ? { machineId: value, machine: value ? `${value} - ${findMachine(value)?.name || value}` : '' } : {}),
           ...(field === 'operatorId' ? { operatorId: value } : {}),
           ...(field === 'operator' ? { operator: value } : {})
         };
-      } else if (procName === 'Milling (VMC)' || procName === 'Surface Grinding' || procName === 'Cylindrical Grinding') {
+      } else if (updatedRow.operationKey === 'millingGrinding') {
         nextOperations.millingGrinding = {
           ...nextOperations.millingGrinding,
           ...(field === 'status' ? { status: value } : {}),
-          ...(field === 'machineId' ? { machineId: value, machine: value ? `${value} - ${findMachine(value)?.name || value}` : '' } : {}),
           ...(field === 'operatorId' ? { operatorId: value } : {}),
           ...(field === 'operator' ? { operator: value } : {})
         };
@@ -1081,7 +1147,7 @@ const ProductionPage = () => {
       return {
         ...prev,
         processes: list,
-        operations: nextOperations,
+        operations: syncOperationMachinesFromRouting(list, nextOperations),
         finishing: nextFinishing,
         qualityControl: nextQC
       };
@@ -1092,7 +1158,12 @@ const ProductionPage = () => {
     setFormData((prev) => {
       const list = Array.isArray(prev.processes) ? [...prev.processes] : [];
       list.splice(idx, 1);
-      return { ...prev, processes: list.length ? list : [emptyProcess()] };
+      const processes = list.length ? list : [emptyProcess()];
+      return {
+        ...prev,
+        processes,
+        operations: syncOperationMachinesFromRouting(processes, prev.operations || {})
+      };
     });
   };
 
@@ -1553,7 +1624,20 @@ const ProductionPage = () => {
             </div>
 
             <div className="history-table-wrapper">
-              <table className="history-table">
+              <table className="history-table production-job-cards-table">
+                <colgroup>
+                  <col style={{ width: '10%' }} />
+                  <col style={{ width: '8%' }} />
+                  <col style={{ width: '8%' }} />
+                  <col style={{ width: '13%' }} />
+                  <col style={{ width: '7%' }} />
+                  <col style={{ width: '8%' }} />
+                  <col style={{ width: '6%' }} />
+                  <col style={{ width: '11%' }} />
+                  <col style={{ width: '7%' }} />
+                  <col style={{ width: '7%' }} />
+                  <col style={{ width: '15%' }} />
+                </colgroup>
                 <thead>
                   <tr>
                     <th>Job Card No.</th>
@@ -1566,7 +1650,6 @@ const ProductionPage = () => {
                     <th>Current Operation</th>
                     <th>QC Status</th>
                     <th>Status</th>
-                    <th>Assigned To</th>
                     <th>Action</th>
                   </tr>
                 </thead>
@@ -1687,37 +1770,7 @@ const ProductionPage = () => {
                             </span>
                           </td>
                           <td>
-                            {(() => {
-                              const myAssignedProcesses = (jc.processes || []).filter(isProcessAssignedToMe);
-                              return (
-                                <>
-                                  {jc.assignedTo ? (
-                                    <>
-                                      <span style={{ fontSize: '12px', fontWeight: '600', color: '#1e293b' }}>{jc.assignedTo}</span>
-                                      <div style={{ fontSize: '11px', color: '#64748b' }}>{jc.assignedToEmpId}</div>
-                                    </>
-                                  ) : (
-                                    <span style={{ fontSize: '12px', color: '#94a3b8' }}>Unassigned (Lead)</span>
-                                  )}
-                                  {myAssignedProcesses.length > 0 && (
-                                    <div style={{ marginTop: '4px' }}>
-                                      <span style={{ background: '#dbeafe', color: '#1e40af', border: '1px solid #bfdbfe', padding: '2px 6px', borderRadius: '8px', fontSize: '11px', fontWeight: '700', display: 'inline-block' }}>
-                                        <UserRound size={14} aria-hidden="true" /> Your Task: {myAssignedProcesses.map((p) => p.process).join(', ')}
-                                      </span>
-                                    </div>
-                                  )}
-                                  {!isEmployeeView && jc.processes && jc.processes.some((p) => p.operator) && (
-                                    <div style={{ fontSize: '11px', color: '#475569', marginTop: '3px' }}>
-                                      {jc.processes.filter((p) => p.operator).map((p) => `${p.operator} (${p.process ? p.process.split(' ')[0] : 'Op'})`).slice(0, 3).join(', ')}
-                                      {jc.processes.filter((p) => p.operator).length > 3 && '...'}
-                                    </div>
-                                  )}
-                                </>
-                              );
-                            })()}
-                          </td>
-                          <td>
-                            <div style={{ display: 'flex', gap: '6px' }}>
+                            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                               <button
                                 className="button-small"
                                 onClick={() => navigate(`/production/job-cards/${encodeURIComponent(jc.jobCardNumber)}`)}
@@ -1753,7 +1806,7 @@ const ProductionPage = () => {
                     })
                   ) : (
                     <tr>
-                      <td colSpan={12} className="no-history-row">
+                      <td colSpan={11} className="no-history-row">
                         No Job Cards found in this status. Click "+ Issue Production Job Card".
                       </td>
                     </tr>
@@ -2160,11 +2213,11 @@ const ProductionPage = () => {
                         </td>
                         <td>
                           <MachineSearchSelect
-                            value={proc.machineId ? (findMachine(proc.machineId) || { machineId: proc.machineId, name: proc.machineId }) : null}
+                            value={resolveMachine(proc.machineId, proc.machineSnapshot)}
                             placeholder="Search machine..."
                             portalMenu
                             compact
-                            onChange={(m) => handleProcessChange(idx, 'machineId', m ? m.machineId : '')}
+                            onChange={(machine) => handleProcessChange(idx, 'machine', machine)}
                           />
                         </td>
                         <td>
@@ -2276,6 +2329,7 @@ const ProductionPage = () => {
               <div className="section-heading">
                 <h3>3. Machining Operations & Setup Approvals</h3>
               </div>
+              <ProcessMachineAssignments processes={formData.processes} resolveMachine={resolveMachine} />
 
               {/* Turning Stage */}
               <div id="op-turning" style={{ background: '#f8fafc', padding: '14px', borderRadius: '8px', marginBottom: '14px', border: '1px solid #e2e8f0', transition: 'all 0.3s ease' }}>
@@ -2304,12 +2358,14 @@ const ProductionPage = () => {
                   <div className="field-group">
                     <label>Machine Name</label>
                     <MachineSearchSelect
-                      value={findMachine(formData.operations.turning.machineId || formData.operations.turning.machine) || null}
+                      value={resolveMachine(formData.operations.turning.machineId, formData.operations.turning.machineSnapshot)}
                       placeholder="Search machine..."
                       onChange={(m) =>
                         updateOperationWithSync('turning', {
                           machineId: m ? m.machineId : '',
-                          machine: m ? `${m.machineId} - ${m.name}` : ''
+                          machine: m ? `${m.machineId} - ${m.name}` : '',
+                          machineName: m ? m.name : '',
+                          machineSnapshot: makeMachineSnapshot(m)
                         })
                       }
                     />
@@ -2374,12 +2430,14 @@ const ProductionPage = () => {
                   <div className="field-group">
                     <label>Machine Name</label>
                     <MachineSearchSelect
-                      value={findMachine(formData.operations.millingGrinding.machineId || formData.operations.millingGrinding.machine) || null}
+                      value={resolveMachine(formData.operations.millingGrinding.machineId, formData.operations.millingGrinding.machineSnapshot)}
                       placeholder="Search machine..."
                       onChange={(m) =>
                         updateOperationWithSync('millingGrinding', {
                           machineId: m ? m.machineId : '',
-                          machine: m ? `${m.machineId} - ${m.name}` : ''
+                          machine: m ? `${m.machineId} - ${m.name}` : '',
+                          machineName: m ? m.name : '',
+                          machineSnapshot: makeMachineSnapshot(m)
                         })
                       }
                     />
@@ -3153,17 +3211,23 @@ const ProductionPage = () => {
                   </div>
                   {jobCardItems.length > 0 ? (
                     <table className="route-process-table">
-                      <thead><tr><th>Material</th><th>Required Qty</th><th>Unit</th></tr></thead>
+                      <thead><tr><th>Material Code</th><th>Material</th><th>Description</th><th>Required Qty</th><th>Unit</th><th>Available</th></tr></thead>
                       <tbody>{jobCardItems.map((item, index) => (
                         <tr key={item.id || item.lineNumber || index}>
-                          <td>{item.material_name || item.materialName || item.itemName || item.material_code || item.materialCode || '-'}</td>
+                          <td>{item.item_code || item.itemCode || item.material_code || item.materialCode || '-'}</td>
+                          <td>{item.material_name || item.materialName || item.itemName || '-'}</td>
+                          <td>{item.inventoryDescription || item.description || item.itemDescription || '-'}</td>
                           <td>{item.required_qty ?? item.requiredQty ?? item.quantity ?? '-'}</td>
                           <td>{item.unit || '-'}</td>
+                          <td>{item.inventoryItemFound ? `${item.availableQty ?? 0} ${item.unit || ''}`.trim() : 'Not in Inventory Master'}</td>
                         </tr>
                       ))}</tbody>
                     </table>
                   ) : <span className="muted-text">No material snapshot is available for this Job Card.</span>}
                 </div>
+
+                <h4 style={{ margin: '0 0 8px', fontSize: '13px', color: '#1e293b' }}>Process Routing Machine Assignments</h4>
+                <ProcessMachineAssignments processes={selectedJC.processes} resolveMachine={resolveMachine} />
 
                 {/* Step 1 — Turning */}
                 <div className="jc-step-card">
@@ -3463,7 +3527,14 @@ const ProductionPage = () => {
                               </span>
                             )}
                           </td>
-                          <td>{machineDisplay(p.machineId || p.machineName || p.machineNo)}</td>
+                          <td>
+                            {(() => {
+                              const machine = resolveMachine(p.machineId, p.machineSnapshot);
+                              return machine
+                                ? `${machine.machineId} - ${machine.name || 'Machine name unavailable'}${machine.status !== 'Active' ? ` (${machine.status})` : ''}`
+                                : 'Machine not assigned';
+                            })()}
+                          </td>
                           <td>{p.inputQty === '' || p.inputQty === undefined ? '-' : p.inputQty}</td>
                           <td>{p.outputQty === '' || p.outputQty === undefined ? '-' : p.outputQty}</td>
                           <td>{p.reworkQty === '' || p.reworkQty === undefined ? '-' : p.reworkQty}</td>

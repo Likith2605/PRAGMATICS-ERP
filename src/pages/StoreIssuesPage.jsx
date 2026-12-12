@@ -165,6 +165,13 @@ const StoreIssuesPage = () => {
   }, [location.state]);
 
   useEffect(() => {
+    if (new URLSearchParams(location.search).get('tab') === 'pending') {
+      setTab('pending');
+      setIssuingMrNumber(null);
+    }
+  }, [location.search]);
+
+  useEffect(() => {
     if (viewIssueNumber) setTab('register');
   }, [viewIssueNumber]);
 

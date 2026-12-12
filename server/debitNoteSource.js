@@ -55,6 +55,10 @@ export const num = (value) => {
 };
 const round2 = (value) => Number((Number(value) || 0).toFixed(2));
 export const lineKey = (line) => String(line?.materialCode || line?.itemCode || line?.materialName || line?.itemName || '').trim().toLowerCase();
+const claimLineKey = (line) => {
+  const receiptLineNumber = Number(line?.receiptLineNumber) || 0;
+  return receiptLineNumber ? `receipt-line:${receiptLineNumber}` : lineKey(line);
+};
 
 /** Reads a field from either a flat record, a legacy {payload} record, or a DB row. */
 const deep = (record, field, depth = 4) => {
@@ -111,8 +115,16 @@ const findPurchaseOrder = async (executor, poNumber) => {
 const findReceipt = async (executor, receiptNumber) => {
   const target = text(receiptNumber);
   if (!target) return null;
-  const db = await executor.query('SELECT receipt_number,payload FROM material_receipts WHERE receipt_number=$1 AND deleted_at IS NULL FOR SHARE', [target]);
-  return db.rowCount ? db.rows[0].payload : null;
+  const db = await executor.query('SELECT receipt_number,po_number,invoice_number,vendor_name,payload FROM material_receipts WHERE receipt_number=$1 AND deleted_at IS NULL FOR SHARE', [target]);
+  if (!db.rowCount) return null;
+  const row = db.rows[0];
+  return {
+    ...(row.payload || {}),
+    receiptNumber: row.receipt_number,
+    poNumber: row.po_number,
+    invoiceNumber: row.invoice_number,
+    vendor: row.vendor_name
+  };
 };
 
 const findArrival = async (executor, arrivalNumber) => {
@@ -124,41 +136,102 @@ const findArrival = async (executor, arrivalNumber) => {
 const findQualityCheck = async (executor, qcNumber) => {
   const target = text(qcNumber);
   if (!target) return null;
-  const db = await executor.query('SELECT qc_number,payload FROM material_receipt_inspections WHERE qc_number=$1 FOR SHARE', [target]);
-  if (db.rowCount) return db.rows[0].payload;
+  const db = await executor.query(
+    `SELECT q.qc_number,q.receipt_number,q.status,q.payload,r.po_number,r.invoice_number,r.vendor_name
+       FROM material_receipt_inspections q
+       JOIN material_receipts r ON r.receipt_number=q.receipt_number
+      WHERE q.qc_number=$1 AND r.deleted_at IS NULL
+      FOR SHARE OF q,r`,
+    [target]
+  );
+  if (db.rowCount) {
+    const row = db.rows[0];
+    const lines = await executor.query(
+      `SELECT qi.line_number,qi.receipt_line_number,qi.material_code,qi.material_name,qi.unit,
+              qi.received_qty,qi.accepted_qty,qi.rejected_qty,qi.rework_qty,qi.payload,
+              ri.batch_number,ri.lot_number
+         FROM material_receipt_inspection_items qi
+         LEFT JOIN material_receipt_items ri
+           ON ri.receipt_number=qi.receipt_number AND ri.line_number=qi.receipt_line_number
+        WHERE qi.qc_number=$1 ORDER BY qi.line_number`,
+      [target]
+    );
+    return {
+      ...(row.payload || {}),
+      qcNumber: row.qc_number,
+      receiptNumber: row.receipt_number,
+      poNumber: row.po_number,
+      invoiceNumber: row.invoice_number,
+      vendor: row.vendor_name,
+      status: row.status,
+      items: lines.rows.map((line) => ({
+        ...(line.payload || {}),
+        qcLineNumber: Number(line.line_number),
+        receiptLineNumber: Number(line.receipt_line_number),
+        materialCode: line.material_code,
+        materialName: line.material_name,
+        unit: line.unit,
+        receivedQty: Number(line.received_qty),
+        acceptedQty: Number(line.accepted_qty),
+        rejectedQty: Number(line.rejected_qty),
+        reworkQty: Number(line.rework_qty),
+        batchNumber: line.batch_number || '',
+        lotNumber: line.lot_number || ''
+      }))
+    };
+  }
   return findByNumber(await moduleRows(executor, 'qualityChecks'), target, ['qcNumber', 'reference']);
 };
 
 const findPOItem = (poItems, line) => {
   const code = text(line.materialCode || line.itemCode).toLowerCase();
-  return poItems.find((item) => code && text(item.itemCode || item.materialCode).toLowerCase() === code) ||
-    poItems.find((item) => text(item.itemName || item.materialName).toLowerCase() === text(line.materialName || line.itemName).toLowerCase()) ||
-    null;
+  if (code) {
+    const matches = poItems.filter((item) =>
+      text(item.itemCode || item.materialCode).toLowerCase() === code
+    );
+    return matches.length === 1 ? matches[0] : null;
+  }
+  const name = text(line.materialName || line.itemName).toLowerCase();
+  const matches = poItems.filter((item) =>
+    name && text(item.itemName || item.materialName).toLowerCase() === name
+  );
+  return matches.length === 1 ? matches[0] : null;
 };
 
 /** Quantities claimed by active Debit Notes, excluding one note being edited. */
-const debitedQuantities = async (executor, rejectionNumber, excludeNumber = '') => {
+const debitedQuantities = async (executor, rejectionNumbers, qcNumber = '', excludeNumber = '') => {
   const result = await executor.query(
-    `SELECT i.payload,i.debit_qty,n.status,n.debit_note_number
+    `SELECT i.payload,i.receipt_line_number,i.material_code,i.debit_qty,n.status,n.debit_note_number
        FROM debit_note_items i
        JOIN debit_notes n ON n.debit_note_number=i.debit_note_number
-      WHERE n.rejection_number=$1 AND n.deleted_at IS NULL
-        AND n.status = ANY($2::text[]) AND n.debit_note_number <> $3
+      WHERE (n.rejection_number=ANY($1::text[]) OR ($2<>'' AND n.payload->>'qcNumber'=$2))
+        AND n.deleted_at IS NULL AND n.status = ANY($3::text[]) AND n.debit_note_number <> $4
       FOR SHARE OF i,n`,
-    [rejectionNumber, [...RESERVED_STATUSES], excludeNumber || '__none__']
+    [rejectionNumbers, qcNumber, [...RESERVED_STATUSES], excludeNumber || '__none__']
   );
   const claimed = new Map();
   const draftClaimed = new Map();
+  const unlocatedClaimed = new Map();
+  const unlocatedDraftClaimed = new Map();
   const draftNoteNumbers = new Set();
   for (const row of result.rows) {
-    const key = lineKey(row.payload || {});
+    const receiptLineNumber = Number(row.receipt_line_number || row.payload?.receiptLineNumber);
+    const key = receiptLineNumber
+      ? `receipt-line:${receiptLineNumber}`
+      : lineKey(row.payload || { materialCode: row.material_code });
     claimed.set(key, num(claimed.get(key)) + num(row.debit_qty));
+    if (!receiptLineNumber) {
+      unlocatedClaimed.set(key, num(unlocatedClaimed.get(key)) + num(row.debit_qty));
+    }
     if (row.status === DN_STATUS.DRAFT) {
       draftClaimed.set(key, num(draftClaimed.get(key)) + num(row.debit_qty));
+      if (!receiptLineNumber) {
+        unlocatedDraftClaimed.set(key, num(unlocatedDraftClaimed.get(key)) + num(row.debit_qty));
+      }
       draftNoteNumbers.add(String(row.debit_note_number));
     }
   }
-  return { claimed, draftClaimed, draftNoteNumbers: [...draftNoteNumbers].sort() };
+  return { claimed, draftClaimed, unlocatedClaimed, unlocatedDraftClaimed, draftNoteNumbers: [...draftNoteNumbers].sort() };
 };
 
 /**
@@ -171,15 +244,43 @@ export const buildDebitNoteContext = async (executor, rejectionNumber, {
   requireSource = true,
   requirePO = true
 } = {}) => {
-  const report = await findRejectionReport(executor, rejectionNumber);
-  if (!report) throw notFound(`Rejection Report ${rejectionNumber} not found.`);
+  let report = await findRejectionReport(executor, rejectionNumber);
+  let sourceType = 'rejectionReport';
+  if (!report) {
+    const qc = await findQualityCheck(executor, rejectionNumber);
+    if (!qc || !Array.isArray(qc.items) || !qc.items.some((line) => num(line.rejectedQty) > 0)) {
+      throw notFound(`Rejection Report or rejected Quality Check ${rejectionNumber} not found.`);
+    }
+    sourceType = 'qualityCheck';
+    report = {
+      rejectionNumber: qc.qcNumber,
+      rejectionDate: qc.inspectionDate || '',
+      qcNumber: qc.qcNumber,
+      receiptNumber: qc.receiptNumber || '',
+      poNumber: qc.poNumber || '',
+      vendor: qc.vendor || '',
+      invoiceNumber: qc.invoiceNumber || '',
+      items: qc.items.filter((line) => num(line.rejectedQty) > 0)
+    };
+  }
 
-  const [arrival, receipt, qc, claims] = await Promise.all([
-    report.arrivalNumber ? findArrival(executor, report.arrivalNumber) : Promise.resolve(null),
-    report.receiptNumber ? findReceipt(executor, report.receiptNumber) : Promise.resolve(null),
-    report.qcNumber ? findQualityCheck(executor, report.qcNumber) : Promise.resolve(null),
-    debitedQuantities(executor, text(deep(report, 'rejectionNumber')), excludeNumber)
-  ]);
+  const qcNumber = text(deep(report, 'qcNumber'));
+  const linkedReports = qcNumber
+    ? await executor.query(
+      `SELECT record_id FROM module_records
+        WHERE storage_key='rejectionReports' AND lower(data->>'qcNumber')=lower($1)`,
+      [qcNumber]
+    )
+    : { rows: [] };
+  const sourceNumbers = [...new Set([
+    text(deep(report, 'rejectionNumber')),
+    qcNumber,
+    ...linkedReports.rows.map((row) => text(row.record_id))
+  ].filter(Boolean))];
+  const arrival = report.arrivalNumber ? await findArrival(executor, report.arrivalNumber) : null;
+  const receipt = report.receiptNumber ? await findReceipt(executor, report.receiptNumber) : null;
+  const qc = qcNumber ? await findQualityCheck(executor, qcNumber) : null;
+  const claims = await debitedQuantities(executor, sourceNumbers, qcNumber, excludeNumber);
   if (requireSource && !arrival && !receipt) {
     throw conflict(
       `Rejection Report ${rejectionNumber} is not linked to a Material Arrival. Record the arrival that delivered the rejected material before raising a Debit Note.`
@@ -191,12 +292,26 @@ export const buildDebitNoteContext = async (executor, rejectionNumber, {
   if (requirePO && !po) throw conflict(`Purchase Order ${poNumber || '(not linked)'} not found — original PO pricing is required.`);
 
   const poItems = asList(deep(po?.record, 'items'));
-  const lines = asList(deep(report, 'items'))
+  const sourceLines = Array.isArray(qc?.items) && qc.items.length
+    ? qc.items
+    : asList(deep(report, 'items'));
+  const lineMultiplicity = new Map();
+  for (const line of sourceLines) {
+    const key = lineKey(line);
+    lineMultiplicity.set(key, (lineMultiplicity.get(key) || 0) + 1);
+  }
+  const lines = sourceLines
     .map((line) => {
       const rejectedQty = num(deep(line, 'rejectedQty') ?? line.rejectedQty);
-      const key = lineKey(line);
-      const debitedQty = num(claims.claimed.get(key));
-      const draftQty = num(claims.draftClaimed.get(key));
+      const key = claimLineKey(line);
+      const legacyKey = lineKey(line);
+      const ambiguousLegacyClaim = (lineMultiplicity.get(legacyKey) || 0) > 1 &&
+        num(claims.unlocatedClaimed.get(legacyKey)) > 0;
+      const lineClaimedQty = (key === legacyKey ? 0 : num(claims.claimed.get(key))) +
+        (ambiguousLegacyClaim ? 0 : num(claims.unlocatedClaimed.get(legacyKey)));
+      const draftQty = (key === legacyKey ? 0 : num(claims.draftClaimed.get(key))) +
+        (ambiguousLegacyClaim ? 0 : num(claims.unlocatedDraftClaimed.get(legacyKey)));
+      const debitedQty = Math.max(0, round2(lineClaimedQty - draftQty));
       const poItem = findPOItem(poItems, line);
       const rawPrice = poItem ? (poItem.unitPrice ?? poItem.rate ?? poItem.price) : undefined;
       const rawGst = poItem ? (poItem.gst ?? poItem.gstRate ?? poItem.gstPercent) : undefined;
@@ -207,10 +322,13 @@ export const buildDebitNoteContext = async (executor, rejectionNumber, {
         unit: text(deep(line, 'unit') || poItem?.unit || 'Nos'),
         hsnSac: text(poItem?.hsnSac || poItem?.hsn || ''),
         reason: text(deep(line, 'reason') || deep(line, 'rejectionReason')),
+        receiptLineNumber: Number(deep(line, 'receiptLineNumber')) || undefined,
+        lotNumber: text(deep(line, 'lotNumber')),
+        claimMappingAmbiguous: ambiguousLegacyClaim,
         rejectedQty,
         debitedQty,
         draftQty,
-        remainingQty: Math.max(0, round2(rejectedQty - debitedQty)),
+        remainingQty: ambiguousLegacyClaim ? 0 : Math.max(0, round2(rejectedQty - lineClaimedQty)),
         unitPrice: num(rawPrice),
         gstPercent: num(rawGst),
         priceMissing: !poItem || rawPrice === '' || rawPrice === null || rawPrice === undefined,
@@ -220,18 +338,35 @@ export const buildDebitNoteContext = async (executor, rejectionNumber, {
     })
     .filter((line) => line.rejectedQty > 0);
 
+  const invoiceNumber = text(deep(receipt, 'invoiceNumber') || deep(report, 'invoiceNumber') ||
+    deep(arrival, 'invoiceNumber') || deep(qc, 'invoiceNumber'));
+  const taxInvoiceDocument = asList(receipt?.documents).some((document) =>
+    Boolean(text(document?.id)) && /^(tax invoice|supplier invoice)$/i.test(text(document?.kind))
+  );
+  const linkedSupplierInvoice = receipt?.receiptNumber
+    ? await executor.query(
+      `SELECT invoice_number,payload
+         FROM supplier_invoices
+        WHERE receipt_number=$1 AND po_number=$2 AND lower(vendor_name)=lower($3)
+          AND deleted_at IS NULL
+        ORDER BY created_at DESC LIMIT 1 FOR SHARE`,
+      [receipt.receiptNumber, receipt.poNumber, receipt.vendor || '']
+    )
+    : { rows: [] };
+  const linkedSupplierBill = linkedSupplierInvoice.rows.some((row) => {
+    const payload = row.payload || {};
+    const billNumber = text(payload.payload?.invoiceDetails?.supplierInvoiceNumber);
+    return invoiceNumber && billNumber.toLowerCase() === invoiceNumber.toLowerCase();
+  });
+  const invoiceLinked = Boolean(invoiceNumber && (taxInvoiceDocument || linkedSupplierBill));
   const vendorDetails = deep(po?.record, 'vendorDetails') || {};
   const vendor = text(
     deep(report, 'vendor') || deep(arrival, 'vendor') || deep(receipt, 'vendor') ||
     vendorDetails.companyName || vendorDetails.vendorName
   );
-  const invoiceNumber = text(
-    deep(report, 'invoiceNumber') || deep(receipt, 'invoiceNumber') ||
-    deep(arrival, 'invoiceNumber') || deep(qc, 'invoiceNumber')
-  );
-
   return {
     rejection: report,
+    sourceType,
     rejectionNumber: text(deep(report, 'rejectionNumber')),
     rejectionDate: text(deep(report, 'rejectionDate')),
     qc,
@@ -252,13 +387,17 @@ export const buildDebitNoteContext = async (executor, rejectionNumber, {
       address: text(vendorDetails.address || deep(arrival, 'vendorAddress') || deep(receipt, 'vendorAddress'))
     },
     invoiceNumber,
+    invoiceLinked,
+    invoicePendingReason: invoiceLinked ? '' : 'A linked supplier tax invoice is required before creating a Debit Note.',
     invoiceDate: text(deep(receipt, 'invoiceDate')),
     lines,
     draftNoteNumbers: claims.draftNoteNumbers,
     reservedByDraftQty: round2(lines.reduce((sum, line) => sum + line.draftQty, 0)),
     totalRejectedQty: round2(lines.reduce((sum, line) => sum + line.rejectedQty, 0)),
     totalDebitedQty: round2(lines.reduce((sum, line) => sum + line.debitedQty, 0)),
+    totalClaimedQty: round2(lines.reduce((sum, line) => sum + line.debitedQty + line.draftQty, 0)),
     totalRemainingQty: round2(lines.reduce((sum, line) => sum + line.remainingQty, 0)),
+    claimMappingAmbiguous: lines.some((line) => line.claimMappingAmbiguous),
     fullyDebited: lines.length > 0 && lines.every((line) => line.remainingQty <= 0)
   };
 };
@@ -286,17 +425,22 @@ export const validateAndBuildDebitNote = async (executor, input, actor = {}, opt
 
   const context = await buildDebitNoteContext(executor, rejectionNumber, options);
   if (!context.lines.length) throw bad(`Rejection Report ${rejectionNumber} has no rejected quantity.`);
+  if (!context.invoiceLinked) throw conflict(context.invoicePendingReason);
 
   const requested = asList(input?.items).filter((item) => num(item?.debitQty) > 0);
   if (!requested.length) throw bad('Enter a debit quantity for at least one material.');
 
   const seen = new Set();
   const items = requested.map((requestedItem) => {
-    const key = lineKey(requestedItem);
-    const line = context.lines.find((candidate) => lineKey(candidate) === key);
+    const requestedLineNumber = Number(requestedItem.receiptLineNumber) || 0;
+    const key = requestedLineNumber ? `receipt-line:${requestedLineNumber}` : lineKey(requestedItem);
+    const line = context.lines.find((candidate) => requestedLineNumber
+      ? Number(candidate.receiptLineNumber) === requestedLineNumber
+      : lineKey(candidate) === key);
     if (!line) throw bad(`"${text(requestedItem.materialName || requestedItem.materialCode) || key}" is not a rejected line on Rejection Report ${rejectionNumber}.`);
-    if (seen.has(key)) throw bad(`"${line.materialName}" is listed twice on the Debit Note.`);
-    seen.add(key);
+    const claimKey = claimLineKey(line);
+    if (seen.has(claimKey)) throw bad(`"${line.materialName}" is listed twice on the Debit Note.`);
+    seen.add(claimKey);
 
     const debitQty = num(requestedItem.debitQty);
     if (!Number.isFinite(debitQty) || debitQty <= 0) throw bad(`Debit quantity for "${line.materialName}" must be greater than zero.`);
@@ -312,6 +456,8 @@ export const validateAndBuildDebitNote = async (executor, input, actor = {}, opt
       materialCode: line.materialCode,
       materialName: line.materialName,
       unit: line.unit,
+      receiptLineNumber: line.receiptLineNumber,
+      lotNumber: line.lotNumber,
       hsnSac: line.hsnSac,
       reason: line.reason,
       rejectedQty: line.rejectedQty,
@@ -333,7 +479,7 @@ export const validateAndBuildDebitNote = async (executor, input, actor = {}, opt
   const cgst = round2(totalGST / 2);
   const grandTotal = round2(subtotal + totalGST);
   const claimSignature = items
-    .map((item) => `${lineKey(item)}:${Number(item.debitQty.toFixed(4))}`)
+    .map((item) => `${claimLineKey(item)}:${Number(item.debitQty.toFixed(4))}`)
     .sort()
     .join('|');
   const poDate = text(deep(context.po, 'date') || deep(context.po, 'poDate') || deep(context.po, 'createdAt'));
@@ -433,9 +579,9 @@ export const insertDebitNoteItems = async (executor, number, items) => {
   await executor.query('DELETE FROM debit_note_items WHERE debit_note_number=$1', [number]);
   for (const [index, item] of asList(items).entries()) {
     await executor.query(
-      `INSERT INTO debit_note_items(debit_note_number,line_number,material_code,material_name,debit_qty,unit_price,taxable_amount,gst_rate,gst_amount,total_amount,unit,payload)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb)`,
-      [number, index + 1, text(item.materialCode), text(item.materialName), num(item.debitQty), num(item.unitPrice),
+      `INSERT INTO debit_note_items(debit_note_number,line_number,receipt_line_number,material_code,material_name,debit_qty,unit_price,taxable_amount,gst_rate,gst_amount,total_amount,unit,payload)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb)`,
+      [number, index + 1, Number(item.receiptLineNumber) || null, text(item.materialCode), text(item.materialName), num(item.debitQty), num(item.unitPrice),
         num(item.amount), num(item.gstPercent), num(item.gstAmount), num(item.lineTotal), text(item.unit) || 'Nos', JSON.stringify(item)]
     );
   }

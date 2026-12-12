@@ -3,9 +3,9 @@ import autoTableImport from "jspdf-autotable";
 import html2canvas from "html2canvas";
 import { normalizeRouteCard, formatDateDMY, formatDateTimeDMY } from "../utils/routeCard.js";
 import { machineDisplay } from "../utils/storeService.js";
-import { computePOTotals, poAmountInWords } from "../utils/poTemplate.js";
+import { poAmountInWords } from "../utils/poTemplate.js";
 import { CLAIM_DRAWBACK_LINE, usdAmountInWords } from "../utils/exportInvoiceService.js";
-import { getPOByRef, getPOProgress, getSalesOrderByRef, getQualityCheckForIndent } from "../utils/workflowService.js";
+import { getPOByRef, getSalesOrderByRef, getQualityCheckForIndent } from "../utils/workflowService.js";
 import { getReportCompanyProfile } from '../utils/reportData.js';
 import { getCompanyLegalName, getCompanyLogoDataUri, NEUTRAL_LOGO_DATA_URI as logoUrl } from '../utils/companyBranding.js';
 import { getCurrentUser } from '../utils/auth.js';
@@ -174,6 +174,102 @@ const drawStandardDocumentHeader = async (pdf, company, title, reference = '', m
     return ruleY + (reference ? 27 : 22);
   };
   return { y: draw(), draw };
+};
+
+const drawPurchaseIndentHeader = async (pdf, company, preparedBy = '') => {
+  const M = 14;
+  const W = pdf.internal.pageSize.getWidth();
+  const generatedAt = new Date().toLocaleString('en-IN');
+  const logo = await loadImage(company.logoUrl || getCompanyLogoDataUri() || logoUrl);
+  const leftWidth = 82;
+  const middleX = M + 89;
+  const middleWidth = 66;
+  const logoWidth = 25;
+  const companyName = String(company.companyName || getCompanyLegalName() || '').trim();
+  pdf.setFont('helvetica', 'bold');
+  pdf.setFontSize(12.5);
+  const companyNameLines = companyName ? pdf.splitTextToSize(companyName, leftWidth) : [];
+  pdf.setFont('helvetica', 'normal');
+  pdf.setFontSize(7.2);
+  const addressLines = company.address ? pdf.splitTextToSize(String(company.address), leftWidth) : [];
+  const leftDetails = [
+    ...addressLines,
+    company.gstin && `GSTIN: ${company.gstin}`,
+    company.phone && `Phone: ${company.phone}`
+  ].filter(Boolean);
+  const middleDetails = [
+    company.email && `Email: ${company.email}`,
+    company.state && `State: ${company.state}`,
+    company.website,
+    company.pan && `PAN: ${company.pan}`
+  ].filter(Boolean).flatMap((line) => pdf.splitTextToSize(String(line), middleWidth));
+  const companyNameY = 6.5;
+  const companyNameLineHeight = 5.2;
+  const leftDetailsY = companyNameY + companyNameLines.length * companyNameLineHeight + 1.5;
+  const middleDetailsY = 8;
+  const detailsLineHeight = 3.1;
+  const leftContentBottom = leftDetails.length
+    ? leftDetailsY + (leftDetails.length - 1) * detailsLineHeight
+    : companyNameY + Math.max(0, companyNameLines.length - 1) * companyNameLineHeight;
+  const middleContentBottom = middleDetails.length
+    ? middleDetailsY + (middleDetails.length - 1) * detailsLineHeight
+    : 0;
+  const boxHeight = Math.max(24, leftContentBottom, middleContentBottom) + 4;
+  const titleY = 16;
+  const boxY = 22;
+  let contentY = boxY + boxHeight + 9.5;
+
+  const draw = () => {
+    pdf.setTextColor(0, 0, 0);
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(16);
+    pdf.text('PURCHASE INDENT', W / 2, titleY, { align: 'center' });
+
+    pdf.setDrawColor(0, 0, 0);
+    pdf.setLineWidth(0.35);
+    pdf.rect(M, boxY, W - 2 * M, boxHeight, 'S');
+
+    pdf.setTextColor(15, 23, 42);
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(12.5);
+    if (companyNameLines.length) pdf.text(companyNameLines, M + 3, boxY + companyNameY);
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(7.2);
+    if (leftDetails.length) pdf.text(leftDetails, M + 3, boxY + leftDetailsY);
+    if (middleDetails.length) pdf.text(middleDetails, middleX, boxY + middleDetailsY);
+
+    if (logo?.dataUrl) {
+      const maxHeight = Math.min(17, boxHeight - 6);
+      const width = Math.min(logoWidth, maxHeight / logo.ratio);
+      const height = width * logo.ratio;
+      pdf.addImage(logo.dataUrl, 'PNG', W - M - logoWidth + (logoWidth - width) / 2,
+        boxY + (boxHeight - height) / 2, width, height);
+    }
+
+    pdf.setTextColor(71, 85, 105);
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(7.2);
+    const meta = ['Purchase Indent report', `Generated ${generatedAt}`, preparedBy && `Prepared by ${preparedBy}`]
+      .filter(Boolean).join(' | ');
+    const metaY = boxY + boxHeight + 4;
+    pdf.text(pdf.splitTextToSize(meta, W - 2 * M), M, metaY);
+    contentY = metaY + 5.5;
+    return contentY;
+  };
+
+  return { get y() { return contentY; }, draw };
+};
+
+const addPurchaseIndentPageBorders = (pdf) => {
+  const pageCount = pdf.internal.getNumberOfPages();
+  const W = pdf.internal.pageSize.getWidth();
+  const H = pdf.internal.pageSize.getHeight();
+  for (let page = 1; page <= pageCount; page += 1) {
+    pdf.setPage(page);
+    pdf.setDrawColor(0, 0, 0);
+    pdf.setLineWidth(0.35);
+    pdf.rect(8, 6, W - 16, H - 12);
+  }
 };
 
 const addStandardDocumentFooters = (pdf, companyName, documentName) => {
@@ -1191,6 +1287,26 @@ export const generateDebitNotePDF = async (note, options = {}) => {
   }
 };
 
+const formatPurchaseIndentDateTime = (value) => {
+  if (!value) return '';
+  const formatted = formatDateTimeDMY(value);
+  const isoMatch = formatted.match(/^(\d{2}-\d{2}-\d{4})\s+(\d{1,2}):(\d{2})$/);
+  if (isoMatch) {
+    const hour = Number(isoMatch[2]);
+    return `${isoMatch[1]}, ${String(hour % 12 || 12).padStart(2, '0')}:${isoMatch[3]} ${hour >= 12 ? 'PM' : 'AM'}`;
+  }
+  const existingMatch = String(value).trim().match(
+    /^(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4}),?\s+(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)$/i
+  );
+  if (!existingMatch) return formatted;
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const month = months.findIndex((name) => name.toLowerCase() === existingMatch[2].toLowerCase()) + 1;
+  if (!month) return formatted;
+  const date = `${String(existingMatch[1]).padStart(2, '0')}-${String(month).padStart(2, '0')}-${existingMatch[3]}`;
+  const hour = Number(existingMatch[4]) % 12 || 12;
+  return `${date}, ${String(hour).padStart(2, '0')}:${existingMatch[5]} ${existingMatch[6].toUpperCase()}`;
+};
+
 /** Purchase Indent document output; reads the supplied workflow record only. */
 export const generatePurchaseIndentPDF = async (indent, options = {}) => {
   try {
@@ -1203,68 +1319,104 @@ export const generatePurchaseIndentPDF = async (indent, options = {}) => {
     const W = pdf.internal.pageSize.getWidth();
     const H = pdf.internal.pageSize.getHeight();
     const M = 14;
-    const header = await drawStandardDocumentHeader(pdf, company, 'PURCHASE INDENT',
-      `${indent.indentNumber || ''}${indent.indentDate ? ` | ${indent.indentDate}` : ''}`,
-      'Purchase Indent', indent.createdBy || '');
+    const header = await drawPurchaseIndentHeader(pdf, company, indent.createdBy || '');
     let y = header.y;
 
-    const infoRows = [
-      ['Requirement / PR Reference', indent.requirementNumber], ['Sales Order Number', indent.soNumber],
-      ['Customer', indent.customer || customer.companyName || customer.customerName],
-      ['Production Job', indent.productionJob], ['Required Date', indent.requiredDate],
+    const customerRows = [
+      ['Customer Name', customer.companyName || customer.customerName],
+      ['Complete Address', customer.address],
+      ['State', customer.state],
+      ['GSTIN', customer.gstin || customer.gstNumber],
+      ['Contact Number', customer.phone || customer.contactNumber],
+      ['Email', customer.email]
+    ];
+    const indentRows = [
+      ['Indent Number', indent.indentNumber],
+      ['Indent Date', formatDateDMY(indent.indentDate)],
+      ['PR Reference', indent.requirementNumber],
+      ['Sales Order Number', indent.soNumber],
+      ['Required Date', formatDateDMY(indent.requiredDate)],
       ['Created By', [indent.createdBy, indent.createdByDept].filter(Boolean).join(' · ')],
-      ['Submitted At', indent.submittedAt],
-      ['Approval Status', indent.adminApprovedAt ? 'Approved' : (indent.status || 'Pending')],
-      ['Approved By', indent.adminApprovedBy], ['Approved At', indent.adminApprovedAt],
-      ['Approval Remarks', indent.adminApprovedRemarks], ['QC Status', qc?.status || indent.qcStatus],
-      ['QC Number', qc?.qcNumber || indent.qcNumber], ['QC Inspector', qc?.inspector],
-      ['QC Inspection Date', qc?.inspectionDate], ['QC Sent At', indent.sentToQCAt], ['QC Remarks', qc?.remarks]
-    ].filter(([, value]) => value !== undefined && value !== null && String(value).trim() !== '');
-    autoTable(pdf, {
-      startY: y, head: [['Document Information', 'Recorded Value']],
-      body: infoRows.map(([label, value]) => [label, String(value)]),
-      theme: 'grid', margin: { left: M, right: M, top: 52, bottom: 18 },
-      styles: { font: 'helvetica', fontSize: 8, cellPadding: 2, lineColor: [203, 213, 225], lineWidth: 0.2, overflow: 'linebreak', valign: 'top' },
-      headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255], fontStyle: 'bold' },
-      columnStyles: { 0: { cellWidth: 52, fontStyle: 'bold' } },
-      showHead: 'everyPage', rowPageBreak: 'avoid',
-      didDrawPage: ({ pageNumber }) => {
-        if (pdf.internal.getCurrentPageInfo().pageNumber > 1) { header.draw(); return; }
-        if (pageNumber > 1) {
-          pdf.setFont('helvetica', 'bold'); pdf.setFontSize(8); pdf.setTextColor(51, 65, 85);
-          pdf.text(`${cname}  ·  PURCHASE INDENT ${indent.indentNumber || ''}`, M, 12);
-          pdf.setDrawColor(203, 213, 225); pdf.line(M, 16, W - M, 16);
-        }
-      }
-    });
-    y = (pdf.lastAutoTable?.finalY || y) + 7;
+      ['Submitted At', formatPurchaseIndentDateTime(indent.submittedAt)],
+      ['Approval Status', indent.adminApprovedAt ? 'Approved' : (indent.status || 'Pending')]
+    ];
+    const panelGap = 3;
+    const panelWidth = (W - 2 * M - panelGap) / 2;
+    const panelPadding = 4;
+    const panelHeaderHeight = 8;
+    const panelTopPadding = 3.5;
+    const panelBottomPadding = 3.5;
+    const panelRowGap = 1.2;
+    const panelLineHeight = 3.4;
+    const panelFontSize = 7.3;
+    const layoutPanelRows = (rows) => {
+      const contentWidth = panelWidth - 2 * panelPadding;
+      return rows.map(([label, value]) => {
+        const labelText = `${label}:`;
+        pdf.setFont('helvetica', 'bold');
+        pdf.setFontSize(panelFontSize);
+        const labelWidth = pdf.getTextWidth(labelText);
+        const valueWidth = contentWidth - labelWidth - 2;
+        const displayValue = value !== undefined && value !== null && String(value).trim() ? String(value) : '-';
+        const valueLines = pdf.splitTextToSize(displayValue, valueWidth);
+        return {
+          labelText,
+          labelWidth,
+          valueLines,
+          height: Math.max(panelLineHeight, valueLines.length * panelLineHeight)
+        };
+      });
+    };
+    const customerLayout = layoutPanelRows(customerRows);
+    const indentLayout = layoutPanelRows(indentRows);
+    const panelBodyHeight = (rows) => rows.reduce((height, row) => height + row.height, 0) +
+      Math.max(0, rows.length - 1) * panelRowGap;
+    const panelHeight = panelHeaderHeight + panelTopPadding +
+      Math.max(panelBodyHeight(customerLayout), panelBodyHeight(indentLayout)) + panelBottomPadding;
+    if (y + panelHeight > H - 19) {
+      pdf.addPage();
+      y = header.y;
+    }
+
+    const drawDetailsPanel = (x, title, rows) => {
+      pdf.setDrawColor(0, 0, 0);
+      pdf.setLineWidth(0.35);
+      pdf.rect(x, y, panelWidth, panelHeight);
+      pdf.line(x, y + panelHeaderHeight, x + panelWidth, y + panelHeaderHeight);
+      pdf.setTextColor(0, 0, 0);
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(8.5);
+      pdf.text(title, x + panelPadding, y + 5.3);
+
+      let rowY = y + panelHeaderHeight + panelTopPadding + 2.5;
+      rows.forEach(({ labelText, labelWidth, valueLines, height }) => {
+        pdf.setTextColor(0, 0, 0);
+        pdf.setFont('helvetica', 'bold');
+        pdf.setFontSize(panelFontSize);
+        pdf.text(labelText, x + panelPadding, rowY);
+        pdf.setFont('helvetica', 'normal');
+        pdf.text(valueLines, x + panelPadding + labelWidth + 2, rowY);
+        rowY += height + panelRowGap;
+      });
+    };
+    drawDetailsPanel(M, 'Customer Details', customerLayout);
+    drawDetailsPanel(M + panelWidth + panelGap, 'Indent Details', indentLayout);
+    y += panelHeight + 6;
 
     if (qc?.items?.length) {
-      if (y > H - 48) { pdf.addPage(); header.draw(); y = 52; }
+      if (y > H - 48) { pdf.addPage(); y = header.y; }
       autoTable(pdf, {
         startY: y, head: [['QC Material', 'UOM', 'Inspected Qty', 'Passed Qty', 'Rejected Qty', 'Result']],
         body: qc.items.map((line) => [line.materialName || line.materialCode || '', line.unit || '', line.receivedQty ?? '', line.acceptedQty ?? '', line.rejectedQty ?? '', line.result || '']),
-        theme: 'grid', margin: { left: M, right: M, top: 52, bottom: 18 },
-        styles: { font: 'helvetica', fontSize: 7.5, cellPadding: 1.7, lineColor: [203, 213, 225], lineWidth: 0.15, overflow: 'linebreak' },
-        headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255], fontStyle: 'bold' },
-        showHead: 'everyPage', rowPageBreak: 'avoid',
-        didDrawPage: () => { if (pdf.internal.getCurrentPageInfo().pageNumber > 1) header.draw(); }
+        theme: 'grid', margin: { left: M, right: M, top: header.y, bottom: 18 },
+        styles: { font: 'helvetica', fontSize: 7.5, cellPadding: 1.7, lineColor: [0, 0, 0], lineWidth: 0.25, textColor: [0, 0, 0], overflow: 'linebreak' },
+        headStyles: { fillColor: [240, 243, 255], textColor: [0, 0, 0], lineColor: [0, 0, 0], fontStyle: 'bold', lineWidth: 0.25 },
+        showHead: 'everyPage', rowPageBreak: 'avoid'
       });
       y = (pdf.lastAutoTable?.finalY || y) + 6;
     }
 
-    const customerLines = [customer.companyName || customer.customerName, customer.address, customer.state,
-      customer.gstin || customer.gstNumber, customer.phone || customer.contactNumber, customer.email].filter(Boolean);
-    if (customerLines.length) {
-      if (y > H - 35) { pdf.addPage(); header.draw(); y = 52; }
-      pdf.setFont('helvetica', 'bold'); pdf.setFontSize(9); pdf.setTextColor(15, 23, 42);
-      pdf.text('Customer Details', M, y); y += 4;
-      pdf.setFont('helvetica', 'normal'); pdf.setFontSize(8);
-      customerLines.forEach((line) => { const wrapped = pdf.splitTextToSize(String(line), W - 2 * M); pdf.text(wrapped, M, y); y += wrapped.length * 3.5; });
-      y += 3;
-    }
-
-    if (y > H - 48) { pdf.addPage(); header.draw(); y = 52; }
+    if (y > H - 48) { pdf.addPage(); y = header.y; }
     const itemRows = (indent.items || []).map((item, index) => [
       String(index + 1), item.materialCode || '', item.materialName || '',
       [item.description, item.specification, item.drawingNo, item.remarks].filter(Boolean).join('\n'), item.unit || '',
@@ -1274,20 +1426,11 @@ export const generatePurchaseIndentPDF = async (indent, options = {}) => {
     autoTable(pdf, {
       startY: y, head: [['#', 'Code', 'Material', 'Description / Specification', 'UOM', 'Required', 'Ordered', 'Available', 'Purchase Qty', 'Required Date', 'Source']],
       body: itemRows,
-      theme: 'grid', margin: { left: M, right: M, top: 52, bottom: 18 },
-      styles: { font: 'helvetica', fontSize: 6.8, cellPadding: 1.7, lineColor: [203, 213, 225], lineWidth: 0.15, overflow: 'linebreak', valign: 'top' },
-      headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255], fontStyle: 'bold', halign: 'center' },
-      alternateRowStyles: { fillColor: [248, 250, 252] },
-      columnStyles: { 0: { cellWidth: 7, halign: 'center' }, 1: { cellWidth: 17 }, 2: { cellWidth: 27 }, 3: { cellWidth: 32 }, 4: { cellWidth: 10, halign: 'center' }, 5: { cellWidth: 13, halign: 'right' }, 6: { cellWidth: 12, halign: 'right' }, 7: { cellWidth: 13, halign: 'right' }, 8: { cellWidth: 15, halign: 'right' }, 9: { cellWidth: 18 }, 10: { cellWidth: 17 } },
-      showHead: 'everyPage', rowPageBreak: 'avoid',
-      didDrawPage: ({ pageNumber }) => {
-        if (pdf.internal.getCurrentPageInfo().pageNumber > 1) { header.draw(); return; }
-        if (pageNumber > 1) {
-          pdf.setFont('helvetica', 'bold'); pdf.setFontSize(8); pdf.setTextColor(51, 65, 85);
-          pdf.text(`${cname}  ·  PURCHASE INDENT ${indent.indentNumber || ''}`, M, 12);
-          pdf.setDrawColor(203, 213, 225); pdf.line(M, 16, W - M, 16);
-        }
-      }
+      theme: 'grid', margin: { left: M, right: M, top: header.y, bottom: 18 },
+      styles: { font: 'helvetica', fontSize: 6.8, cellPadding: 1.7, lineColor: [0, 0, 0], lineWidth: 0.25, textColor: [0, 0, 0], overflow: 'linebreak', valign: 'top' },
+      headStyles: { fillColor: [240, 243, 255], textColor: [0, 0, 0], lineColor: [0, 0, 0], lineWidth: 0.25, fontStyle: 'bold', halign: 'center' },
+      columnStyles: { 0: { cellWidth: 7, halign: 'center' }, 1: { cellWidth: 15 }, 2: { cellWidth: 23 }, 3: { cellWidth: 34 }, 4: { cellWidth: 9, halign: 'center' }, 5: { cellWidth: 14, halign: 'right' }, 6: { cellWidth: 13, halign: 'right' }, 7: { cellWidth: 16, halign: 'right' }, 8: { cellWidth: 15, halign: 'right' }, 9: { cellWidth: 17 }, 10: { cellWidth: 19 } },
+      showHead: 'everyPage', rowPageBreak: 'avoid'
     });
     y = (pdf.lastAutoTable?.finalY || y) + 6;
 
@@ -1297,44 +1440,20 @@ export const generatePurchaseIndentPDF = async (indent, options = {}) => {
       ['QC Information', indent.qcRemarks]
     ].filter(([, value]) => value);
     if (textBlocks.length) {
-      if (y > H - 45) { pdf.addPage(); header.draw(); y = 52; }
+      if (y > H - 45) { pdf.addPage(); y = header.y; }
       autoTable(pdf, {
         startY: y, body: textBlocks.map(([label, value]) => [label, String(value)]),
-        theme: 'grid', margin: { left: M, right: M, top: 52, bottom: 18 },
-        styles: { font: 'helvetica', fontSize: 8, cellPadding: 2, lineColor: [203, 213, 225], lineWidth: 0.15, overflow: 'linebreak', valign: 'top' },
+        theme: 'grid', margin: { left: M, right: M, top: header.y, bottom: 18 },
+        styles: { font: 'helvetica', fontSize: 8, cellPadding: 2, lineColor: [0, 0, 0], lineWidth: 0.25, textColor: [0, 0, 0], overflow: 'linebreak', valign: 'top' },
         columnStyles: { 0: { cellWidth: 38, fontStyle: 'bold' } },
-        rowPageBreak: 'avoid',
-        didDrawPage: ({ pageNumber }) => {
-          if (pdf.internal.getCurrentPageInfo().pageNumber > 1) { header.draw(); return; }
-          if (pageNumber > 1) {
-            pdf.setFont('helvetica', 'bold'); pdf.setFontSize(8); pdf.setTextColor(51, 65, 85);
-            pdf.text(`${cname}  |  PURCHASE INDENT ${indent.indentNumber || ''}`, M, 12);
-            pdf.setDrawColor(203, 213, 225); pdf.line(M, 16, W - M, 16);
-          }
-        }
+        rowPageBreak: 'avoid'
       });
       y = (pdf.lastAutoTable?.finalY || y) + 6;
     }
 
-    const history = Array.isArray(indent.history) ? indent.history : [];
-    if (history.length) {
-      if (y > H - 38) { pdf.addPage(); header.draw(); y = 52; }
-      pdf.setFont('helvetica', 'bold'); pdf.setFontSize(9); pdf.text('Approval / Workflow History', M, y); y += 4;
-      autoTable(pdf, {
-        startY: y, head: [['Date / Time', 'Action', 'By', 'Details']],
-        body: history.map((entry) => [entry.at || '', entry.action || '', entry.name || entry.username || entry.user || '', entry.details || '']),
-        theme: 'grid', margin: { left: M, right: M, top: 52, bottom: 18 },
-        styles: { font: 'helvetica', fontSize: 7, cellPadding: 1.6, lineColor: [203, 213, 225], lineWidth: 0.15, overflow: 'linebreak', valign: 'top' },
-        headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255], fontStyle: 'bold' },
-        showHead: 'everyPage', rowPageBreak: 'avoid',
-        didDrawPage: () => { if (pdf.internal.getCurrentPageInfo().pageNumber > 1) header.draw(); }
-      });
-      y = (pdf.lastAutoTable?.finalY || y) + 6;
-    }
-
-    if (y > H - 34) { pdf.addPage(); header.draw(); y = 52; }
-    const signatureY = Math.max(y + 10, H - 32);
-    pdf.setDrawColor(100, 116, 139); pdf.setLineWidth(0.25);
+    if (y + 18 > H - 18) { pdf.addPage(); y = header.y; }
+    const signatureY = y + 6;
+    pdf.setDrawColor(0, 0, 0); pdf.setLineWidth(0.3);
     pdf.line(M, signatureY, M + 54, signatureY);
     pdf.line(W - M - 54, signatureY, W - M, signatureY);
     pdf.setFont('helvetica', 'bold'); pdf.setFontSize(8);
@@ -1342,10 +1461,15 @@ export const generatePurchaseIndentPDF = async (indent, options = {}) => {
     pdf.text('Approved By', W - M, signatureY + 4, { align: 'right' });
     pdf.setFont('helvetica', 'normal'); pdf.setFontSize(7.5);
     if (indent.createdBy) pdf.text(String(indent.createdBy), M, signatureY + 8);
-    const approver = [indent.adminApprovedBy, indent.adminApprovedAt].filter(Boolean).join(' · ');
+    const approver = [indent.adminApprovedBy, formatPurchaseIndentDateTime(indent.adminApprovedAt)].filter(Boolean).join(' · ');
     if (approver) pdf.text(approver, W - M, signatureY + 8, { align: 'right' });
+    for (let page = 1; page <= pdf.internal.getNumberOfPages(); page += 1) {
+      pdf.setPage(page);
+      header.draw();
+    }
     addStandardDocumentFooters(pdf, cname, `Purchase Indent ${indent.indentNumber || ''}`);
     addVyavasthaFooter(pdf);
+    addPurchaseIndentPageBorders(pdf);
 
     if (options.returnBase64) return pdf.output('datauristring').split(',')[1];
     if (options.preview) return pdf.output('bloburl');
@@ -1370,17 +1494,14 @@ export const generatePurchaseIndentPDF = async (indent, options = {}) => {
 
 export const generateMaterialReceiptPDF = async (receipt, options = {}) => {
   try {
-    const company = getReportCompanyProfile();
+    const company = getStandardDocumentCompany();
     const cname = company.companyName || getCompanyLegalName();
-    const caddr = company.address || '';
-    const cphone = company.phone || '';
-    const cemail = company.email || '';
-    const cgstin = company.gstin || getReportCompanyProfile().gstin || '';
 
     const poPayload = getPOByRef(receipt?.poNumber)?.payload || {};
     const poItems = Array.isArray(poPayload.items) ? poPayload.items : [];
-    const vendor = poPayload.vendorDetails?.companyName || receipt?.vendor || '-';
-    const vendorGstin = poPayload.vendorDetails?.gstNumber || poPayload.vendorDetails?.gstin || '';
+    const vendorDetails = poPayload.vendorDetails || {};
+    const vendor = vendorDetails.companyName || receipt?.vendor || '-';
+    const vendorGstin = vendorDetails.gstNumber || vendorDetails.gstin || '';
 
     const matchPoItem = (line) =>
       poItems.find(
@@ -1407,246 +1528,327 @@ export const generateMaterialReceiptPDF = async (receipt, options = {}) => {
     const W = pdf.internal.pageSize.getWidth();
     const H = pdf.internal.pageSize.getHeight();
     const M = 12;
-
-    /* ---- letterhead: configured logo left, company block centred ---- */
-    pdf.setTextColor(0, 0, 0);
-    let y = 11;
-    const logo = await loadImage(getCompanyLogoDataUri() || logoUrl);
-    if (logo && logo.dataUrl) {
-      const logoW = 34;
-      const logoH = Math.min(22, logoW * logo.ratio);
-      pdf.addImage(logo.dataUrl, 'PNG', M, y, logoW, logoH);
-    }
-    pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(15);
-    pdf.text(cname, W / 2, y + 6, { align: 'center' });
-    let cy = y + 11;
-    if (caddr) {
-      pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(8);
-      const addrLines = pdf.splitTextToSize(caddr, W - 2 * M - 76);
-      pdf.text(addrLines, W / 2, cy, { align: 'center' });
-      cy += addrLines.length * 3.6;
-    }
-    const contactLine = [`Ph: ${cphone}`, cemail && `Email: ${cemail}`, cgstin && `GSTIN: ${cgstin}`]
-      .filter(Boolean)
-      .join('  |  ');
-    if (contactLine) {
-      pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(7.5);
-      pdf.text(contactLine, W / 2, cy, { align: 'center' });
-      cy += 4;
-    }
-    y = Math.max(y + 24, cy);
-    pdf.setLineWidth(0.5);
-    pdf.line(M, y, W - M, y);
-    y += 8;
-
-    /* ---- title + status ---- */
-    pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(13);
-    pdf.text('TAX INVOICE / MATERIAL RECEIPT', W / 2, y, { align: 'center' });
-    y += 6;
+    const usableWidth = W - 2 * M;
+    const titleY = 15;
+    const pageHeaderY = titleY + 8;
+    const logo = await loadImage(company.logoUrl || getCompanyLogoDataUri() || logoUrl);
+    const companyAddress = String(company.address || '').trim();
+    const companyContact = [
+      company.phone && `Phone: ${company.phone}`,
+      company.email && `Email: ${company.email}`,
+      company.gstin && `GSTIN: ${company.gstin}`
+    ].filter(Boolean).join('  |  ');
+    const companyTextWidth = usableWidth - 39;
+    const companyNameLines = pdf.splitTextToSize(String(cname || ''), companyTextWidth);
     pdf.setFont('helvetica', 'normal');
-    pdf.setFontSize(8.5);
-    pdf.text(
-      `Receipt ${receipt?.receiptNumber || '-'}  ·  ${receipt?.receiptDate || ''}  ·  Status: ${
-        receipt?.status || '-'
-      }${receipt?.postedToInventory ? '  ·  Added to inventory' : ''}`,
-      W / 2,
-      y,
-      { align: 'center' }
+    pdf.setFontSize(7.1);
+    const addressLines = companyAddress ? pdf.splitTextToSize(companyAddress, companyTextWidth) : [];
+    const contactLines = companyContact ? pdf.splitTextToSize(companyContact, companyTextWidth) : [];
+    const companyTextX = M + 5;
+    const companyHeaderHeight = Math.max(
+      32,
+      7 + companyNameLines.length * 4.8 + addressLines.length * 3.1 + contactLines.length * 3.1 + 4
     );
-    y += 9;
+    const contentTop = pageHeaderY + companyHeaderHeight;
 
-    /* ---- supplier (left) + receipt meta (right) ---- */
-    pdf.setFontSize(9.5);
-    pdf.text('Supplier / Vendor:', M, y);
-    y += 5;
-    pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(11);
-    pdf.text(vendor, M, y);
-    y += 5;
-    pdf.setFont('helvetica', 'normal');
-    pdf.setFontSize(8.5);
-    if (vendorGstin) {
-      pdf.text(`GSTIN: ${vendorGstin}`, M, y);
-      y += 4;
-    }
-    const leftLines = [
-      receipt?.dcNumber ? `DC: ${receipt.dcNumber}${receipt.dcDate ? ` · ${receipt.dcDate}` : ''}` : '',
-      receipt?.vehicleNumber ? `Vehicle: ${receipt.vehicleNumber}` : '',
-      receipt?.deliveredBy ? `Delivered by: ${receipt.deliveredBy}` : '',
-      receipt?.transporter ? `Transporter: ${receipt.transporter}` : ''
-    ].filter(Boolean);
-    leftLines.forEach((t) => {
-      pdf.text(t, M, y);
-      y += 4;
-    });
-
-    /* `label  value` row inside a fixed-width column (value shrinks, then
-       truncates, so a long value never runs into its own label). */
-    const kvRow = (x, rowY, w, label, value, opt = {}) => {
-      const size = opt.size || 8.5;
-      const labelW = opt.labelW || w * 0.46;
-      const gap = 1.6;
-      const valueW = w - labelW - gap;
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(size);
-      pdf.text(String(label), x, rowY);
-      let val = value === undefined || value === null || value === '' ? '-' : String(value);
-      pdf.setFont('helvetica', 'normal');
-      let s = size;
-      while (s > 5 && pdf.getTextWidth(val) > valueW) s -= 0.25;
-      if (pdf.getTextWidth(val) > valueW) {
-        while (val.length > 1 && pdf.getTextWidth(`${val}...`) > valueW) val = val.slice(0, -1);
-        val = `${val}...`;
+    const drawPageHeader = () => {
+      if (logo?.dataUrl) {
+        const logoW = Math.min(28, (companyHeaderHeight - 8) / logo.ratio);
+        const logoH = logoW * logo.ratio;
+        pdf.addImage(
+          logo.dataUrl,
+          'PNG',
+          M + usableWidth - 3 - logoW,
+          pageHeaderY + (companyHeaderHeight - logoH) / 2,
+          logoW,
+          logoH
+        );
       }
-      pdf.setFontSize(s);
-      if (opt.align === 'right') pdf.text(val, x + w, rowY, { align: 'right' });
-      else pdf.text(val, x + labelW + gap, rowY);
-      pdf.setFontSize(size);
+
+      pdf.setTextColor(0, 0, 0);
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(13.5);
+      pdf.text(companyNameLines, companyTextX, pageHeaderY + 7);
+      let companyY = pageHeaderY + 7 + companyNameLines.length * 4.8;
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(7.1);
+      if (addressLines.length) {
+        pdf.text(addressLines, companyTextX, companyY);
+        companyY += addressLines.length * 3.1;
+      }
+      if (contactLines.length) pdf.text(contactLines, companyTextX, companyY + 0.3);
+
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(16.5);
+      pdf.text('TAX INVOICE / MATERIAL RECEIPT', W / 2, titleY, { align: 'center' });
     };
 
-    const metaW = 74;
-    const metaX = W - M - metaW;
-    let my = y - 5;
-    const meta = [
-      ['Receipt No:', receipt?.receiptNumber],
-      ['Receipt Date:', receipt?.receiptDate],
-      ['PO No:', receipt?.poNumber],
-      ['Vendor Invoice No:', receipt?.invoiceNumber],
-      ['Invoice Date:', receipt?.invoiceDate],
-      ['DC No / Date:', receipt?.dcNumber ? `${receipt.dcNumber} ${receipt.dcDate || ''}` : ''],
-      ['Vehicle:', receipt?.vehicleNumber],
-      ['Project:', receipt?.projectId],
-      ['Sales Order:', receipt?.soNumber],
-      ['Indent No:', receipt?.indentNumber],
-      ['Quality Check:', receipt?.qcNumber],
-      ['Inventory Posted:', receipt?.postedToInventory ? 'Yes' : 'No'],
-      ...(receipt?.isReplacement ? [['Replacement For:', receipt.rejectionNumber || receipt.originalReceiptNumber]] : []),
-      ...(receipt?.debitNoteNumber ? [['Debit Note:', receipt.debitNoteNumber]] : [])
+    const displayValue = (value) => {
+      if (value === undefined || value === null || String(value).trim() === '') return '—';
+      return String(value);
+    };
+    const qcRecord = options.qcRecord || {};
+    const supplierAddress = vendorDetails.address || vendorDetails.billingAddress || receipt?.vendorAddress || '';
+    const supplierRows = [
+      ['Supplier / Vendor', vendor],
+      ['Vendor GSTIN', vendorGstin],
+      ...(supplierAddress ? [['Address', supplierAddress]] : []),
+      ['Delivered By', receipt?.deliveredBy],
+      ['Contact Number', receipt?.contactNumber],
+      ['Transporter', receipt?.transporter]
     ];
-    meta.forEach(([label, value]) => {
-      kvRow(metaX, my, metaW, label, value, { size: 8.5, labelW: 32 });
-      my += 4.4;
-    });
-    y = Math.max(y + 6, my + 4);
+    const receiptRows = [
+      ['Receipt Number', receipt?.receiptNumber],
+      ['Receipt Date', receipt?.receiptDate],
+      ['Purchase Order Number', receipt?.poNumber],
+      ['Vendor Invoice Number', receipt?.invoiceNumber],
+      ['Invoice Date', receipt?.invoiceDate],
+      ['DC Number', receipt?.dcNumber],
+      ['DC Date', receipt?.dcDate],
+      ['Vehicle Details', receipt?.vehicleNumber],
+      ['Project ID', receipt?.projectId],
+      ['Sales Order Number', receipt?.soNumber],
+      ['Purchase Indent Number', receipt?.indentNumber],
+      ['Quality Check Reference', receipt?.qcNumber],
+      ['Quality Check Status', qcRecord.status || receipt?.qcStatus],
+      ['Inventory Posted', receipt?.postedToInventory || receipt?.inventoryPosted ? 'Yes' : 'No'],
+      ...(receipt?.isReplacement ? [['Replacement For', receipt.rejectionNumber || receipt.originalReceiptNumber]] : []),
+      ...(receipt?.debitNoteNumber ? [['Debit Note Number', receipt.debitNoteNumber]] : [])
+    ];
 
-    /* ---- remarks ---- */
-    if (receipt?.remarks) {
+    const panelGap = 0;
+    const panelWidth = (usableWidth - panelGap) / 2;
+    const panelPadding = 3;
+    const panelHeaderHeight = 8;
+    const rowLineHeight = 3.3;
+    const panelLabelWidth = 31;
+    const layoutPanelRows = (entries) => entries.map(([label, value]) => {
+      const labelText = `${label}:`;
       pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(9);
-      pdf.text('Remarks:', M, y);
+      pdf.setFontSize(7);
+      const labelLines = pdf.splitTextToSize(labelText, panelLabelWidth);
       pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(8.5);
-      const remLines = pdf.splitTextToSize(receipt.remarks, W - 2 * M - 24);
-      pdf.text(remLines, M + 24, y);
-      y += remLines.length * 4 + 3;
-    }
-    y += 3;
+      pdf.setFontSize(7.5);
+      const valueLines = pdf.splitTextToSize(
+        displayValue(value),
+        panelWidth - 2 * panelPadding - panelLabelWidth - 2
+      );
+      return {
+        labelLines,
+        valueLines,
+        height: Math.max(labelLines.length, valueLines.length, 1) * rowLineHeight + 0.8
+      };
+    });
+    const supplierLayout = layoutPanelRows(supplierRows);
+    const receiptLayout = layoutPanelRows(receiptRows);
+    const panelBodyHeight = (rows) => rows.reduce((height, row) => height + row.height, 0);
+    const panelHeight = panelHeaderHeight + 3 +
+      Math.max(panelBodyHeight(supplierLayout), panelBodyHeight(receiptLayout)) + 3;
+    const panelTop = contentTop;
+    const drawPanel = (x, title, rows) => {
+      pdf.setDrawColor(0, 0, 0);
+      pdf.setLineWidth(0.3);
+      pdf.setFillColor(255, 255, 255);
+      pdf.rect(x, panelTop, panelWidth, panelHeaderHeight, 'F');
+      pdf.line(x, panelTop + panelHeaderHeight, x + panelWidth, panelTop + panelHeaderHeight);
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(8.6);
+      pdf.setTextColor(0, 0, 0);
+      pdf.text(title, x + panelPadding, panelTop + 5.4);
 
-    /* ---- materials table: quantity + Batch / Lot + shelf life + value ---- */
+      let rowY = panelTop + panelHeaderHeight + 3.3;
+      rows.forEach(({ labelLines, valueLines, height }) => {
+        pdf.setFont('helvetica', 'bold');
+        pdf.setFontSize(7);
+        pdf.text(labelLines, x + panelPadding, rowY);
+        pdf.setFont('helvetica', 'normal');
+        pdf.setFontSize(7.5);
+        pdf.text(valueLines, x + panelPadding + panelLabelWidth + 2, rowY);
+        rowY += height;
+      });
+    };
+    drawPanel(M, 'SUPPLIER / DELIVERY DETAILS', supplierLayout);
+    drawPanel(M + panelWidth + panelGap, 'RECEIPT DETAILS', receiptLayout);
+    const panelBottom = panelTop + panelHeight;
+
+    const tableHead = [[
+      'Sl', 'Material / Description', 'Unit', 'PO Qty', 'Received\nQty',
+      'Batch\nNumber', 'Lot\nNumber', 'Manufacturing\nDate', 'Expiry\nDate', 'Rate',
+      'Taxable\nAmount', 'Total'
+    ]];
     autoTable(pdf, {
-      startY: y,
-      head: [['Sl', 'Material', 'Unit', 'PO Qty', 'Recd', 'Batch No', 'Lot No', 'Mfg / Expiry', 'Rate', 'Taxable', 'Total']],
-      body: rows.map((r, i) => [
-        String(i + 1),
-        `${r.line.materialName || '-'}${r.gstPct ? `\nGST ${r.gstPct}%` : ''}`,
-        r.line.unit || 'Nos',
-        Number(r.line.orderedQty || 0).toFixed(0),
-        r.qty.toFixed(0),
-        r.line.batchNumber || '—',
-        r.line.lotNumber || '—',
-        `${r.line.mfgDate || '—'}\n${r.line.expiryDate || '—'}`,
-        money(r.rate),
-        money(r.taxable),
-        money(r.total)
-      ]),
-      styles: { font: 'helvetica', fontSize: 7.5, cellPadding: 1.6, lineColor: [180, 180, 180], lineWidth: 0.1 },
-      headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255], fontStyle: 'bold', halign: 'center' },
-      alternateRowStyles: { fillColor: [248, 250, 252] },
+      startY: panelBottom,
+      head: tableHead,
+      tableWidth: usableWidth,
+      body: rows.map((row, index) => {
+        const poItem = matchPoItem(row.line);
+        const description = row.line.description || row.line.materialDescription || poItem?.description || poItem?.specification;
+        const materialCode = row.line.materialCode
+          ? String(row.line.materialCode).replace(/(.{14})(?=.)/g, '$1\n')
+          : '';
+        const materialText = [
+          materialCode && `Code: ${materialCode}`,
+          row.line.materialName || '-',
+          description,
+          row.gstPct ? `GST ${row.gstPct}%` : ''
+        ].filter(Boolean).join('\n');
+        return [
+          String(index + 1),
+          materialText,
+          row.line.unit || 'Nos',
+          Number(row.line.orderedQty || poItem?.quantity || 0).toFixed(0),
+          row.qty.toFixed(0),
+          row.line.batchNumber || '—',
+          row.line.lotNumber || '—',
+          row.line.mfgDate || '—',
+          row.line.expiryDate || '—',
+          money(row.rate),
+          money(row.taxable),
+          money(row.total)
+        ];
+      }),
+      theme: 'grid',
+      margin: { left: M, right: M, top: contentTop, bottom: 18 },
+      styles: { font: 'helvetica', fontSize: 7, cellPadding: 1.2, minCellWidth: 0, minReadableWidth: 2.5, lineColor: [0, 0, 0], lineWidth: 0.25, textColor: [0, 0, 0], overflow: 'linebreak', valign: 'top' },
+      headStyles: { fillColor: [240, 243, 255], textColor: [0, 0, 0], lineColor: [0, 0, 0], fontStyle: 'bold', fontSize: 6.5, halign: 'center', valign: 'middle' },
       columnStyles: {
-        0: { cellWidth: 8, halign: 'center' },
-        1: { cellWidth: 40 },
-        2: { cellWidth: 11, halign: 'center' },
-        3: { cellWidth: 12, halign: 'right' },
-        4: { cellWidth: 12, halign: 'right' },
-        5: { cellWidth: 21 },
-        6: { cellWidth: 19 },
-        7: { cellWidth: 24 },
-        8: { cellWidth: 12, halign: 'right' },
-        9: { cellWidth: 14, halign: 'right' },
-        10: { cellWidth: 13, halign: 'right' }
+        0: { cellWidth: 6, halign: 'center' },
+        1: { cellWidth: 42 },
+        2: { cellWidth: 7, halign: 'center' },
+        3: { cellWidth: 9, halign: 'right' },
+        4: { cellWidth: 13, halign: 'right' },
+        5: { cellWidth: 16 },
+        6: { cellWidth: 14 },
+        7: { cellWidth: 26 },
+        8: { cellWidth: 16 },
+        9: { cellWidth: 9, halign: 'right' },
+        10: { cellWidth: 17, halign: 'right' },
+        11: { cellWidth: 11, halign: 'right' }
       },
       showHead: 'everyPage',
       rowPageBreak: 'avoid'
     });
 
-    /* ---- totals ---- */
-    let ty = (pdf.lastAutoTable?.finalY || y) + 7;
-    const totalW = 66;
-    const totalX = W - M - totalW;
-    [
-      ['Taxable Amount', money(subtotal)],
-      ['Total GST', money(totalGST)]
-    ].forEach(([label, value]) => {
-      kvRow(totalX, ty, totalW, label, value, { size: 8.5, labelW: 32, align: 'right' });
-      ty += 4.4;
-    });
-    pdf.setDrawColor(0, 0, 0);
-    pdf.setLineWidth(0.4);
-    pdf.line(totalX, ty, W - M, ty);
-    ty += 5;
-    kvRow(totalX, ty, totalW, 'Total Invoice Value', `INR ${money(grandTotal)}`, {
-      size: 10,
-      labelW: 32,
-      align: 'right'
-    });
-    ty += 6;
+    const qcApprovedBy = qcRecord.approvedBy || qcRecord.adminApprovedBy || receipt?.qcApprovedBy || '';
+    const qcApprovedAt = qcRecord.approvedAt || qcRecord.adminApprovedAt || receipt?.qcApprovedAt || '';
+    const qcDetails = [
+      (receipt?.qcNumber || qcRecord.qcNumber) && `Quality Check: ${receipt?.qcNumber || qcRecord.qcNumber}`,
+      (qcRecord.status || receipt?.qcStatus) && `Status: ${qcRecord.status || receipt.qcStatus}`,
+      (qcRecord.inspector || receipt?.inspector) && `Inspector: ${qcRecord.inspector || receipt.inspector}`,
+      (qcRecord.inspectionDate || receipt?.inspectionDate) && `Inspection Date: ${qcRecord.inspectionDate || receipt.inspectionDate}`,
+      qcApprovedBy && `Approved By: ${qcApprovedBy}`,
+      qcApprovedAt && `Approved At: ${qcApprovedAt}`,
+      `Inventory Posting: ${receipt?.postedToInventory || receipt?.inventoryPosted ? 'Posted' : 'Pending'}`
+    ].filter(Boolean);
 
+    const amountWords = poAmountInWords(grandTotal);
+    const totalW = 74;
+    const summaryGap = 0;
+    const leftSummaryW = usableWidth - totalW - summaryGap;
+    const summaryBoxPadding = 3;
+    const summaryHeadingHeight = 7;
     pdf.setFont('helvetica', 'normal');
-    pdf.setFontSize(8.5);
-    const words = pdf.splitTextToSize(poAmountInWords(grandTotal), W - 2 * M - 4);
-    pdf.text(words, M, ty);
-    ty += words.length * 4 + 4;
-
-    /* ---- quality / posting note ---- */
-    const qcNote = receipt?.qcNumber
-      ? `Quality Check ${receipt.qcNumber} (${receipt.qcStatus || 'recorded'}) · ${
-          receipt.postedToInventory ? 'material added to inventory' : 'inventory posting pending'
-        }`
-      : 'Quality inspection required before inventory posting.';
-    pdf.setFont('helvetica', 'italic');
     pdf.setFontSize(8);
-    const qcLines = pdf.splitTextToSize(qcNote, W - 2 * M);
-    pdf.text(qcLines, M, ty);
-    ty += qcLines.length * 4 + 3;
-
-    /* ---- signature ---- */
-    const sigY = Math.max(ty + 6, H - 32);
-    pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(9);
-    pdf.text(`For ${cname}`, W - M, sigY, { align: 'right' });
-    pdf.setFont('helvetica', 'normal');
-    pdf.setFontSize(8.5);
-    pdf.text('Store signature', W - M, sigY + 12, { align: 'right' });
-    pdf.setLineWidth(0.3);
-    pdf.line(W - M - 45, sigY + 10, W - M, sigY + 10);
-    pdf.setFontSize(8);
-    pdf.text(`Entered by: ${receipt?.createdBy || '-'}${receipt?.createdAt ? ` · ${receipt.createdAt}` : ''}`, M, sigY + 6);
-    pdf.text(`Generated on: ${new Date().toLocaleString('en-IN')}`, M, sigY + 10);
-
-    /* ---- footer on every page ---- */
-    const pages = pdf.internal.getNumberOfPages();
-    for (let i = 1; i <= pages; i += 1) {
-      pdf.setPage(i);
-      pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(7);
-      pdf.text(`${cname} — Material Receipt ${receipt?.receiptNumber || ''}`, M, H - 8);
-      pdf.text(`Page ${i} of ${pages}`, W - M, H - 8, { align: 'right' });
+    const amountWordLines = pdf.splitTextToSize(amountWords, leftSummaryW - 2 * summaryBoxPadding);
+    const qcTextLines = pdf.splitTextToSize(qcDetails.join('\n'), leftSummaryW - 2 * summaryBoxPadding);
+    const amountWordsHeight = summaryHeadingHeight + Math.max(8, amountWordLines.length * 3.2 + 4);
+    const qcInfoHeight = summaryHeadingHeight + Math.max(8, qcTextLines.length * 3.6 + 4);
+    const totalRowHeight = 7;
+    const totalHeight = totalRowHeight * 3;
+    const leftSummaryHeight = amountWordsHeight + 3 + qcInfoHeight;
+    const summaryHeight = Math.max(leftSummaryHeight, totalHeight);
+    let summaryY = (pdf.lastAutoTable?.finalY || y) + 6;
+    const signatureSpace = 27;
+    if (summaryY + summaryHeight + 6 + signatureSpace > H - 18) {
+      pdf.addPage();
+      summaryY = contentTop;
     }
 
+    const drawSummaryBox = (x, top, width, height, title, lines) => {
+      pdf.setFillColor(255, 255, 255);
+      pdf.rect(x, top, width, summaryHeadingHeight, 'F');
+      pdf.setDrawColor(0, 0, 0);
+      pdf.setLineWidth(0.3);
+      pdf.rect(x, top, width, height);
+      pdf.line(x, top + summaryHeadingHeight, x + width, top + summaryHeadingHeight);
+      pdf.setTextColor(0, 0, 0);
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(8.2);
+      pdf.text(title, x + summaryBoxPadding, top + 4.8);
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(8);
+      pdf.text(lines, x + summaryBoxPadding, top + summaryHeadingHeight + 4.2);
+    };
+
+    drawSummaryBox(M, summaryY, leftSummaryW, amountWordsHeight, 'Amount In Words', amountWordLines);
+    drawSummaryBox(
+      M,
+      summaryY + amountWordsHeight + 3,
+      leftSummaryW,
+      qcInfoHeight,
+      'Quality Check Information',
+      qcTextLines
+    );
+
+    const totalX = M + leftSummaryW + summaryGap;
+    const totalRows = [
+      ['Taxable Amount', money(subtotal)],
+      ['Total GST', money(totalGST)],
+      ['Total Invoice Value', `INR ${money(grandTotal)}`]
+    ];
+    pdf.setDrawColor(0, 0, 0);
+    pdf.setLineWidth(0.25);
+    pdf.setFillColor(255, 255, 255);
+    pdf.rect(totalX, summaryY, totalW, totalHeight, 'F');
+    pdf.setFillColor(226, 232, 240);
+    pdf.rect(totalX, summaryY + totalRowHeight * 2, totalW, totalRowHeight, 'F');
+    pdf.setDrawColor(15, 23, 42);
+    pdf.setLineWidth(0.45);
+    pdf.rect(totalX, summaryY, totalW, totalHeight);
+    pdf.setDrawColor(203, 213, 225);
+    pdf.setLineWidth(0.25);
+    pdf.line(totalX, summaryY + totalRowHeight, totalX + totalW, summaryY + totalRowHeight);
+    pdf.line(totalX, summaryY + totalRowHeight * 2, totalX + totalW, summaryY + totalRowHeight * 2);
+    totalRows.forEach(([label, value], index) => {
+      const rowY = summaryY + index * totalRowHeight;
+      pdf.setTextColor(15, 23, 42);
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(index === 2 ? 9 : 8.2);
+      pdf.text(label, totalX + 3, rowY + 4.7);
+      pdf.text(value, totalX + totalW - 3, rowY + 4.7, { align: 'right' });
+    });
+
+    const signatureY = summaryY + summaryHeight + 6;
+    pdf.setDrawColor(0, 0, 0);
+    pdf.setLineWidth(0.3);
+    pdf.line(W - M - 58, signatureY + 13, W - M, signatureY + 13);
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(8.8);
+    pdf.setTextColor(0, 0, 0);
+    pdf.text('For Pragmatic Engineers', W - M, signatureY + 5, { align: 'right' });
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(8.2);
+    pdf.text('Store signature', W - M, signatureY + 18, { align: 'right' });
+
+    const pageCount = pdf.internal.getNumberOfPages();
+    for (let page = 1; page <= pageCount; page += 1) {
+      pdf.setPage(page);
+      drawPageHeader();
+      if (page === 1) {
+        pdf.setDrawColor(0, 0, 0);
+        pdf.setLineWidth(0.35);
+        pdf.rect(M, pageHeaderY, usableWidth, panelBottom - pageHeaderY);
+        pdf.line(M, panelTop, W - M, panelTop);
+        pdf.line(M + panelWidth, panelTop, M + panelWidth, panelBottom);
+      }
+      pdf.setDrawColor(203, 213, 225);
+      pdf.setLineWidth(0.25);
+      pdf.line(M, H - 13, W - M, H - 13);
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(7);
+      pdf.setTextColor(71, 85, 105);
+      pdf.text(`Page ${page} of ${pageCount}`, W - M, H - 8, { align: 'right' });
+    }
     addVyavasthaFooter(pdf);
 
     if (options.returnBase64) {
@@ -1889,391 +2091,93 @@ const fitLine = (pdf, value, maxW, size, min = 5.2) => {
 };
 
 export const generatePurchaseOrderPDF = async (payload, options = {}) => {
-  try {
-    const po = payload?.poDetails || {};
-    const vendor = payload?.vendorDetails || {};
-    const items = Array.isArray(payload?.items) ? payload.items : [];
-    const company = payload?.companyDetails && Object.keys(payload.companyDetails).length
-      ? payload.companyDetails
-      : getReportCompanyProfile();
-    const cname = company.companyName || getCompanyLegalName();
-    const caddr = company.address || '';
-    const cgstin = company.gstin || getReportCompanyProfile().gstin || '';
-    const pt = computePOTotals(payload?.totals || {}, po);
+  const element = options.element || document.querySelector('.quotation-doc-sheet[data-po-number]');
+  if (!element) throw new Error('Open the Purchase Order preview before generating its PDF.');
+  if (document.fonts?.ready) await document.fonts.ready;
 
-    const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
-    const W = pdf.internal.pageSize.getWidth();
-    const H = pdf.internal.pageSize.getHeight();
-
-    /* geometry taken from the reference "PO to Supplier" sheet (mm) */
-    const FX0 = 9.3;
-    const FX1 = 201.9;
-    const FY0 = 12.9;
-    const FY1 = 282.9;
-    const FW = FX1 - FX0;
-    const FCX = FX0 + FW / 2;
-    const SPLIT = 113.0; /* left (TO) | right (PO details) */
-    const TERM_X = 138.4; /* terms | totals */
-
-    const setF = (style, size, color = [0, 0, 0]) => {
-      pdf.setFont('helvetica', style);
-      pdf.setFontSize(size);
-      pdf.setTextColor(color[0], color[1], color[2]);
-    };
-    const hline = (x1, x2, yy, lw = 0.3) => {
-      pdf.setDrawColor(0, 0, 0);
-      pdf.setLineWidth(lw);
-      pdf.line(x1, yy, x2, yy);
-    };
-    const vline = (x, y1, y2, lw = 0.3) => {
-      pdf.setDrawColor(0, 0, 0);
-      pdf.setLineWidth(lw);
-      pdf.line(x, y1, x, y2);
-    };
-
-    /* ---- title sits above the frame ---- */
-    pdf.setFont('times', 'bold');
-    pdf.setFontSize(12.4);
-    pdf.setTextColor(128, 0, 0);
-    pdf.text('PURCHASE ORDER', FCX, 12.0, { align: 'center' });
-
-    /* =============== section A: GSTIN strip + company block =============== */
-    setF('bold', 6.8);
-    pdf.text('GSTIN No :', FX0 + 0.7, FY0 + 4.4);
-    const gst = fitLine(pdf, cgstin, 45, 6.8);
-    pdf.text(gst.text, FX0 + 18.6, FY0 + 4.4);
-
-    pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(16.6);
-    pdf.setTextColor(0, 0, 128);
-    pdf.text(cname, FCX, FY0 + 13.9, { align: 'center' });
-
-    pdf.setFont('helvetica', 'normal');
-    pdf.setFontSize(9.1);
-    pdf.setTextColor(0, 0, 0);
-    let cy = FY0 + 23.3;
-    const addrLines = caddr ? pdf.splitTextToSize(String(caddr), FW - 26) : [];
-    addrLines.forEach((l) => {
-      pdf.text(l, FCX, cy, { align: 'center' });
-      cy += 5.55;
-    });
-    const mail = company.email ? `E-mail: ${company.email}` : company.phone ? `Phone: ${company.phone}` : '';
-    if (mail) {
-      pdf.text(mail, FCX, cy, { align: 'center' });
-      cy += 5.55;
+  const images = Array.from(element.querySelectorAll('img'));
+  await Promise.all(images.map((image) => {
+    if (image.complete) {
+      if (image.naturalWidth === 0) throw new Error('A Purchase Order image could not be loaded.');
+      return Promise.resolve();
     }
-    const yA = Math.max(48.9, cy - 4.25);
-    hline(FX0, FX1, yA, 0.35);
-
-    /* =============== section B: TO vendor | PO details + Ship To ========== */
-    const topB = yA;
-    const rowLines = [topB + 6.43, topB + 12.42, topB + 18.25, topB + 23.9, topB + 29.7];
-    const poProgress = getPOProgress(po.poNumber);
-    const detailRows = [
-      ['P.O No', po.poNumber || '-'],
-      ['P.O Date', po.poDate || '-'],
-      ['Your Ref No.', po.yourRefNo || po.quotationRef || '-'],
-      ['Your Ref Date', po.yourRefDate || po.quotationDate || '-'],
-      ['Status', poProgress.status || po.poStatus || '-']
-    ];
-    const shipLines = [
-      po.shipToName || '',
-      cname,
-      po.shipToAddress || po.deliveryAddress || '',
-      po.shipToMobile ? `Mobile:  ${po.shipToMobile}` : ''
-    ].filter(Boolean);
-
-    const vName = vendor.companyName || vendor.vendorName || '-';
-    const vAddrLines = vendor.address ? pdf.splitTextToSize(String(vendor.address), SPLIT - FX0 - 8) : [];
-    const leftEnd = vAddrLines.length ? topB + 12.7 + (vAddrLines.length - 1) * 4.5 : topB + 6.4;
-    const shipTop = rowLines[4];
-    const shipEnd = shipTop + 6.6 + Math.max(shipLines.length - 1, 0) * 3.45;
-    const yB = Math.max(95.05, leftEnd + 13.6, shipEnd + 2.4);
-
-    /* right box: 4 detail rows + Ship To block */
-    rowLines.forEach((yy) => hline(SPLIT, FX1, yy, 0.3));
-    vline(SPLIT, topB, yB, 0.35);
-    const labelX = SPLIT + 1.1;
-    const colonX = 137.8;
-    const valX = 140.8;
-    detailRows.forEach(([label, value], i) => {
-      const rTop = i === 0 ? topB : rowLines[i - 1];
-      const baseline = rTop + (rowLines[i] - rTop) / 2 + 1.3;
-      setF('normal', 7.6);
-      pdf.text(label, labelX, baseline);
-      pdf.text(':', colonX, baseline);
-      setF('bold', 7.6);
-      const fit = fitLine(pdf, value, FX1 - 1.5 - valX, 7.6);
-      pdf.setFontSize(fit.size);
-      pdf.text(fit.text, valX, baseline);
+    return new Promise((resolve, reject) => {
+      image.addEventListener('load', resolve, { once: true });
+      image.addEventListener('error', () => reject(new Error('A Purchase Order image could not be loaded.')), { once: true });
     });
-    setF('bold', 7.0);
-    const shipLabel = 'Ship To Address :';
-    pdf.text(shipLabel, labelX, shipTop + 2.8);
-    pdf.setDrawColor(0, 0, 0);
-    pdf.setLineWidth(0.15);
-    pdf.line(labelX, shipTop + 3.55, labelX + pdf.getTextWidth(shipLabel), shipTop + 3.55);
-    let shy = shipTop + 6.6;
-    shipLines.forEach((l) => {
-      setF('bold', 6.0);
-      const fit = fitLine(pdf, l, FX1 - labelX - 2, 6.0);
-      pdf.setFontSize(fit.size);
-      pdf.text(fit.text, labelX + 0.5, shy);
-      shy += 3.45;
-    });
+  }));
 
-    /* left box: TO + vendor + GST / phone / e-mail rows anchored to the bottom */
-    setF('bold', 7.6);
-    pdf.text('TO', FX0 + 0.7, topB + 2.75);
-    const nameFit = fitLine(pdf, String(vName).toUpperCase(), SPLIT - FX0 - 7, 7.6);
-    pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(nameFit.size);
-    pdf.text(nameFit.text, FX0 + 6.2, topB + 6.4);
-    pdf.setFont('helvetica', 'normal');
-    pdf.setFontSize(7.6);
-    let vy = topB + 12.7;
-    vAddrLines.forEach((l) => {
-      pdf.text(l, FX0 + 6.6, vy);
-      vy += 4.5;
-    });
-    const contactRows = [
-      ['GST No', vendor.gstNumber || '-'],
-      ['Phone No', vendor.contactNumber || vendor.phone || '-'],
-      ['Email ID', vendor.email || '-']
-    ];
-    const rowY = [yB - 10.95, yB - 6.45, yB - 2.75];
-    contactRows.forEach(([k, v], i) => {
-      setF('normal', 6.8);
-      pdf.text(k, FX0 + 6.6, rowY[i]);
-      pdf.text(':', FX0 + 22.4, rowY[i]);
-      const fit = fitLine(pdf, v, SPLIT - (FX0 + 25) - 3, 6.8);
-      pdf.setFontSize(fit.size);
-      pdf.text(fit.text, FX0 + 25, rowY[i]);
-    });
-    hline(FX0, FX1, yB, 0.35);
+  const canvas = await html2canvas(element, {
+    scale: 2,
+    useCORS: true,
+    logging: false,
+    backgroundColor: '#ffffff'
+  });
+  if (!canvas.width || !canvas.height) throw new Error('The Purchase Order preview is empty.');
 
-    /* ==================== section C: salutation + intro ==================== */
-    const salY = yB + 3.75;
-    setF('normal', 7.6);
-    pdf.text('Dear Sir/ Madam,', FX0 + 0.6, salY);
-    const intro =
-      'We take pleasure in placing our order with you for the supply of the following items against the ' +
-      'subject PO in accordance with the terms and conditions mentioned.';
-    let iy = salY + 4.55;
-    pdf.splitTextToSize(intro, 124).forEach((l) => {
-      pdf.text(l, FX0 + 0.6, iy);
-      iy += 4.55;
-    });
-    const yCBase = Math.max(116.4, iy + 1.5);
-    const summaryRows = [
-      `Ordered Quantity: ${poProgress.ordered} | Original Received: ${poProgress.originalArrived} | Original Accepted: ${poProgress.originalAccepted} | Rejected: ${poProgress.rejected} | Replacement Received: ${poProgress.replacementArrived}`,
-      `Replacement Accepted: ${poProgress.replacementAccepted} | Total Accepted: ${poProgress.totalAccepted} | Physical Receipt Balance: ${poProgress.physicalReceiptBalance} | Accepted Quantity Shortage: ${poProgress.acceptedQuantityShortage} | QC Pending: ${poProgress.qcPending}`
-    ];
-    setF('normal', 5.8);
-    summaryRows.forEach((line, index) => {
-      const fit = fitLine(pdf, line, FX1 - FX0 - 1.2, 5.8);
-      pdf.setFontSize(fit.size);
-      pdf.text(fit.text, FX0 + 0.6, yCBase + 2.2 + index * 3.1);
-    });
-    const yC = yCBase + 8.2;
+  const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const pageWidth = pdf.internal.pageSize.getWidth();
+  const pageHeight = pdf.internal.pageSize.getHeight();
+  const sourcePageHeight = pageHeight * canvas.width / pageWidth;
+  const elementBounds = element.getBoundingClientRect();
+  const canvasScaleY = canvas.height / Math.max(1, elementBounds.height);
+  const safeBreaks = Array.from(element.querySelectorAll(
+    'tr, .doc-term-item, .doc-full-box, .doc-bottom-split, .doc-company-box, .doc-split-box'
+  )).map((node) => {
+    const bounds = node.getBoundingClientRect();
+    return Math.round((bounds.bottom - elementBounds.top) * canvasScaleY);
+  }).filter((offset) => offset > 0 && offset < canvas.height).sort((a, b) => a - b);
 
-    /* ======================= materials table ============================== */
-    const n = Math.max(items.length, 1);
-    let minRow = (205.5 - yC - 9.4) / n;
-    minRow = Math.max(7, Math.min(minRow, 95));
-
-    autoTable(pdf, {
-      startY: yC,
-      head: [['Sl', 'Description of Materials', 'HSN/\nSAC', 'QTY', 'UOM', 'Rate', 'Disc\n%', 'Unit Price', 'Total']],
-      body: items.map((it, i) => {
-        const qty = Number(it.quantity) || 0;
-        const rate = Number(it.unitPrice) || 0;
-        const disc = Number(it.discountPct) || 0;
-        const namePart = [it.itemName, it.drawingNo].filter(Boolean).join('-');
-        const desc = namePart ? `(${namePart})` : '-';
-        return [
-          String(i + 1),
-          desc,
-          it.hsnSac || '-',
-          String(parseFloat(qty.toFixed(3))),
-          it.unit || 'Nos',
-          poMoney(rate),
-          disc ? String(disc) : '',
-          poMoney(rate * (1 - disc / 100)),
-          poMoney(it.amount)
-        ];
-      }),
-      theme: 'grid',
-      margin: { left: FX0, right: W - FX1, top: 10, bottom: 18 },
-      styles: {
-        font: 'helvetica',
-        fontSize: 6.8,
-        cellPadding: 1.4,
-        lineColor: [0, 0, 0],
-        lineWidth: 0.25,
-        textColor: [0, 0, 0],
-        valign: 'top',
-        overflow: 'linebreak'
-      },
-      headStyles: {
-        fillColor: [255, 255, 255],
-        textColor: [128, 0, 0],
-        fontStyle: 'bold',
-        halign: 'center',
-        fontSize: 7.8,
-        cellPadding: 1.1
-      },
-      bodyStyles: { fontStyle: 'bold', minCellHeight: minRow },
-      columnStyles: {
-        0: { cellWidth: 5.1, halign: 'center' },
-        1: { cellWidth: 71.5, halign: 'left' },
-        2: { cellWidth: 18.3, halign: 'center' },
-        3: { cellWidth: 12.7, halign: 'center' },
-        4: { cellWidth: 9.2, halign: 'center' },
-        5: { cellWidth: 18.9, halign: 'right' },
-        6: { cellWidth: 10.5, halign: 'right' },
-        7: { cellWidth: 22.1, halign: 'right' },
-        8: { cellWidth: 24.3, halign: 'right' }
-      },
-      showHead: 'everyPage',
-      rowPageBreak: 'avoid'
-    });
-    const yT = pdf.lastAutoTable?.finalY || yC;
-
-    /* ============ lower half: terms | totals, words, signature ============= */
-    const termsLines = [];
-    const termsText = String(po.termsAndConditions || '').trim();
-    if (termsText) {
-      termsText
-        .split(/\r?\n/)
-        .filter((t) => t.trim())
-        .forEach((t) => {
-          pdf.splitTextToSize(t, TERM_X - FX0 - 2.5).forEach((l) => termsLines.push(l));
-        });
+  const segments = [];
+  let segmentStart = 0;
+  while (segmentStart < canvas.height) {
+    const idealEnd = Math.min(canvas.height, segmentStart + sourcePageHeight);
+    let segmentEnd = idealEnd;
+    if (idealEnd < canvas.height) {
+      const earliestSafeEnd = segmentStart + sourcePageHeight * 0.65;
+      const safeEnd = safeBreaks.filter((offset) => offset >= earliestSafeEnd && offset <= idealEnd && offset > segmentStart).pop();
+      if (safeEnd) segmentEnd = safeEnd;
     }
-    const words = poAmountInWords(pt.grandTotal).replace(/^Rs\.\s*/, '');
-
-    const drawBottom = (top) => {
-      const rowH = 6.05;
-      const rows = [
-        ['Total Amount', pt.totalAmount],
-        ...(pt.discount > 0 ? [['Discount', -pt.discount]] : []),
-        ['Packing Charges', pt.packingCharges],
-        ['Sub Total', pt.subTotal],
-        ...(pt.totalGST > 0 ? [[`CGST@${pt.gstRate}%`, pt.cgst], [`SGST@${pt.gstRate}%`, pt.sgst]] : []),
-        null,
-        ['FREIGHT', pt.freight]
-      ];
-      const rowsEnd = top + rows.length * rowH + 7.3;
-      const headY = top + 4.8;
-      const termsStartY = top + 9.6;
-      const termsEnd = termsLines.length
-        ? termsStartY + (termsLines.length - 1) * 4.5 + 3
-        : headY + 3;
-      const sigY = Math.max(rowsEnd, termsEnd);
-      const wordsLines = pdf.splitTextToSize(words, TERM_X - FX0 - 2.5);
-      const wordsEnd = sigY + 13.5 + (wordsLines.length - 1) * 4.3 + 3;
-      if (wordsEnd > FY1 - 1) return false;
-
-      /* terms side */
-      setF('bold', 7.6);
-      const head = 'Terms & Conditions: -';
-      pdf.text(head, FX0 + 0.5, headY);
-      pdf.setDrawColor(0, 0, 0);
-      pdf.setLineWidth(0.15);
-      pdf.line(FX0 + 0.5, headY + 0.4, FX0 + 0.5 + pdf.getTextWidth(head), headY + 0.4);
-      setF('normal', 7.6);
-      let ty = termsStartY;
-      termsLines.forEach((l) => {
-        pdf.text(l, FX0 + 1.0, ty);
-        ty += 4.5;
-      });
-
-      /* totals grid (label | value divider continues the Unit Price | Total rule) */
-      vline(FX0 + 5.1 + 71.5 + 18.3 + 12.7 + 9.2 + 18.9 + 10.5 + 22.1, top, sigY, 0.3);
-      rows.forEach((r, i) => {
-        const rTop = top + i * rowH;
-        if (r) {
-          setF('bold', 7.2);
-          pdf.text(r[0], TERM_X + 1.3, rTop + 4.7);
-          setF('bold', 7.0);
-          pdf.text(poMoney(r[1]), FX1 - 1.2, rTop + 4.7, { align: 'right' });
-        }
-        hline(TERM_X, FX1, rTop + rowH, 0.3);
-      });
-      setF('bold', 7.6);
-      pdf.text('GRAND TOTAL', TERM_X + 1.3, sigY - 2.4);
-      setF('bold', 7.2);
-      pdf.text(poMoney(pt.grandTotal), FX1 - 1.2, sigY - 2.4, { align: 'right' });
-
-      hline(FX0, FX1, sigY, 0.35);
-      vline(TERM_X, top, FY1, 0.35);
-
-      /* amount in words */
-      setF('normal', 6.8);
-      const wLabel = 'Total Purchase Value In Amount : Rs';
-      pdf.text(wLabel, FX0 + 0.5, sigY + 7.4);
-      pdf.setLineWidth(0.15);
-      pdf.line(FX0 + 0.5, sigY + 7.75, FX0 + 0.5 + pdf.getTextWidth(wLabel), sigY + 7.75);
-      setF('normal', 6.8);
-      let wy = sigY + 13.5;
-      wordsLines.forEach((l) => {
-        pdf.text(l, FX0 + 0.5, wy);
-        wy += 4.3;
-      });
-
-      /* signature */
-      setF('bold', 8.3);
-      const nameW = pdf.getTextWidth(cname);
-      pdf.text(cname, FX1 - 1.2, sigY + 5.1, { align: 'right' });
-      setF('bold', 9.1);
-      const forW = pdf.getTextWidth('For');
-      pdf.text('For', FX1 - 1.2 - nameW - 8 - forW, sigY + 5.1);
-      return true;
-    };
-
-    if (!drawBottom(yT)) {
-      pdf.addPage();
-      drawBottom(25);
-    }
-
-    const finish = () => {
-      const pages = pdf.internal.getNumberOfPages();
-      for (let i = 1; i <= pages; i += 1) {
-        pdf.setPage(i);
-        pdf.setDrawColor(0, 0, 0);
-        pdf.setLineWidth(0.35);
-        pdf.rect(FX0, FY0, FW, FY1 - FY0, 'S');
-        pdf.setFont('times', 'normal');
-        pdf.setFontSize(8.8);
-        pdf.setTextColor(0, 0, 0);
-        pdf.setFont('times', 'bold');
-        pdf.setFontSize(7.1);
-        pdf.text(`Page ${i} of ${pages}`, FX1, 286.1, { align: 'right' });
-        pdf.setFont('helvetica', 'normal');
-        pdf.setFontSize(5.6);
-      }
-      addVyavasthaFooter(pdf);
-      if (options.returnBase64) return pdf.output('datauristring').split(',')[1];
-      /* Hand the document back as a Blob so the caller can store / forward it
-         (used by "Save Purchase Order → send PDF to the Store Department"). */
-      if (options.blob) return pdf.output('blob');
-      if (options.print) {
-        pdf.autoPrint();
-        window.open(pdf.output('bloburl'), '_blank');
-        return undefined;
-      }
-      const safeName = String(po.poNumber || 'Draft').replace(/[\\/:*?"<>|]+/g, '-');
-      pdf.save(`PurchaseOrder-${safeName}.pdf`);
-      return undefined;
-    };
-
-    return finish();
-  } catch (error) {
-    console.error('Error generating Purchase Order PDF:', error);
-    alert('Error generating Purchase Order PDF. Check console for details.');
-    return undefined;
+    if (segmentEnd <= segmentStart) throw new Error('The Purchase Order could not be paginated.');
+    segments.push({ start: segmentStart, height: segmentEnd - segmentStart });
+    segmentStart = segmentEnd;
   }
+
+  for (let index = 0; index < segments.length; index += 1) {
+    if (index > 0) pdf.addPage();
+    const segment = segments[index];
+    const pageCanvas = document.createElement('canvas');
+    pageCanvas.width = canvas.width;
+    pageCanvas.height = segment.height;
+    const context = pageCanvas.getContext('2d');
+    if (!context) throw new Error('Could not prepare the Purchase Order PDF page.');
+    context.drawImage(canvas, 0, segment.start, canvas.width, segment.height, 0, 0, canvas.width, segment.height);
+    const imageHeight = segment.height * pageWidth / canvas.width;
+    pdf.addImage(pageCanvas.toDataURL('image/png'), 'PNG', 0, 0, pageWidth, imageHeight);
+  }
+
+  if (options.print) pdf.autoPrint();
+  const pdfBlob = pdf.output('blob');
+  if (options.blob) return pdfBlob;
+  if (options.returnBase64) return pdf.output('datauristring').split(',')[1];
+
+  const safeName = String(payload?.poDetails?.poNumber || 'Draft').replace(/[\\/:*?"<>|]+/g, '-');
+  const fileName = 'PurchaseOrder-' + safeName + '.pdf';
+  const pdfUrl = URL.createObjectURL(pdfBlob);
+  if (options.print) {
+    const printWindow = window.open(pdfUrl, '_blank');
+    if (!printWindow) window.location.href = pdfUrl;
+    window.setTimeout(() => URL.revokeObjectURL(pdfUrl), 60000);
+    return;
+  }
+
+  const link = document.createElement('a');
+  link.href = pdfUrl;
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(pdfUrl), 60000);
 };
 
 /* ============================================================================

@@ -143,6 +143,30 @@ router.get('/directory', requireEmployeePicker, async (_req, res) => {
   });
 });
 
+router.get('/me/profile', async (req, res) => {
+  const identity = text(req.user?.employeeId || req.user?.id || req.user?.email, 120);
+  if (!identity) return res.status(403).json({ error: 'A signed-in employee identity is required.' });
+  const result = await getPool().query(
+    `SELECT * FROM employees
+     WHERE deleted_at IS NULL
+       AND (id=$1 OR lower(employee_id)=lower($1) OR lower(email)=lower($1))
+     LIMIT 1`,
+    [identity]
+  );
+  if (!result.rowCount) return res.status(404).json({ error: 'Employee profile not found.' });
+  return res.json({ record: databaseRecord(result.rows[0]) });
+});
+
+router.get('/me/skill-matrix', async (req, res) => {
+  const employeeId = text(req.user?.employeeId, 120);
+  if (!employeeId) return res.status(403).json({ error: 'A signed-in employee identity is required.' });
+  const result = await getPool().query(
+    'SELECT payload FROM vyavastha_skill_matrices WHERE lower(employee_id)=lower($1)',
+    [employeeId]
+  );
+  return res.json({ record: result.rows[0]?.payload || { employeeId, years: [] } });
+});
+
 router.get('/:employeeId/history', requireAdmin, async (req, res) => {
   const identity = text(req.params.employeeId, 120);
   const employee = await getPool().query('SELECT employee_id FROM employees WHERE id=$1 OR lower(employee_id)=lower($1) LIMIT 1', [identity]);

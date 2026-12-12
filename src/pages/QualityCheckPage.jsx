@@ -20,6 +20,21 @@ import { getWorkflowDocument, openWorkflowDocument, saveWorkflowDocument } from 
 
 const badgeClass = (status) => `status-badge st-${String(status || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}`;
 const num = (v) => Number(v) || 0;
+const findExistingInspectionLine = (receiptLine, inspectionLines) => {
+  const receiptLineNumber = Number(receiptLine.receiptLineNumber) || 0;
+  if (receiptLineNumber) {
+    const matches = inspectionLines.filter((line) => Number(line.receiptLineNumber) === receiptLineNumber);
+    if (matches.length === 1) return matches[0];
+  }
+  const materialCode = String(receiptLine.materialCode || '').trim().toLowerCase();
+  if (!materialCode) return null;
+  const matches = inspectionLines.filter((line) =>
+    String(line.materialCode || '').trim().toLowerCase() === materialCode &&
+    String(line.batchNumber || '') === String(receiptLine.batchNumber || '') &&
+    String(line.lotNumber || '') === String(receiptLine.lotNumber || '')
+  );
+  return matches.length === 1 ? matches[0] : null;
+};
 
 const QualityCheckPage = () => {
   const navigate = useNavigate();
@@ -75,8 +90,8 @@ const QualityCheckPage = () => {
 
   const receipts = serverReceipts;
   const qcs = useMemo(() => [
-    ...getQualityChecks().filter((check) => !check.indentNumber && check.receiptNumber),
-    ...serverReceiptQCs
+    ...serverReceiptQCs,
+    ...getQualityChecks().filter((check) => !check.indentNumber && check.receiptNumber)
   ].filter((check, index, rows) => rows.findIndex((row) => String(row.qcNumber) === String(check.qcNumber)) === index),
   [tick, serverReceiptQCs]);
   const canManageProductionQuality = hasPermission('production.qc.manage');
@@ -538,12 +553,9 @@ const InspectionForm = ({ receiptNumber = '', receiptRecord = null, serverQC = n
   const previewUrlsRef = useRef(new Set());
   const [lines, setLines] = useState(
     sourceLines.map((r) => {
-      const prev = existingItems.find(
-        (i) => (r.internalBatchId && i.internalBatchId === r.internalBatchId) ||
-          (r.batchNumber && i.batchNumber === r.batchNumber && i.materialCode === r.materialCode) ||
-          (!r.internalBatchId && !r.batchNumber && ((r.materialCode && i.materialCode === r.materialCode) || (!r.materialCode && i.materialName === r.materialName)))
-      );
+      const prev = findExistingInspectionLine(r, existingItems);
       return {
+        receiptLineNumber: Number(r.receiptLineNumber) || undefined,
         materialCode: r.materialCode || '',
         materialName: r.materialName || '',
         unit: r.unit || 'Nos',
@@ -827,9 +839,9 @@ const InspectionForm = ({ receiptNumber = '', receiptRecord = null, serverQC = n
                     <input
                       className="action-select form-input"
                       value={l.lotNumber || ''}
-                      onChange={(e) => setLine(idx, 'lotNumber', e.target.value)}
+                      readOnly
                       placeholder="Lot No"
-                      title="Lot number carried from the receipt / supplier label — posted to inventory with the accepted quantity"
+                      title="Lot number entered by Store on this Material Receipt line"
                     />
                   </td>
                   <td>{l.unit}</td>

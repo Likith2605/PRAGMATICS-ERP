@@ -1,7 +1,6 @@
 import express from 'express';
 import cors from 'cors';
 import { createCorsOptions } from './server/corsConfig.js';
-import nodemailer from 'nodemailer';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import { existsSync } from 'fs';
@@ -33,13 +32,16 @@ import recycleBinRouter from './server/recycleBinRoutes.js';
 import purchaseRequestRouter from './server/purchaseRequestRoutes.js';
 import advanceRouter from './server/advanceRoutes.js';
 import availabilityCheckRouter from './server/availabilityCheckRoutes.js';
+import employeeProfileRouter from './server/employeeProfileRoutes.js';
 import employeeRouter from './server/employeeRoutes.js';
 import departmentRoleCatalogRouter from './server/departmentRoleCatalogRoutes.js';
 import notificationRouter from './server/notificationRoutes.js';
+import vyavasthaRouter from './server/vyavasthaRoutes.js';
 import { checkDatabase, closeDatabase, runMigrations, getMigrationStatus, hasDatabaseConfiguration } from './server/database.js';
 import { startQualityPullSync } from './server/qualityPullSync.js';
 import { validateEmail } from './shared/fieldValidation.js';
 import { authRouter, authenticateRequest, requireDepartmentPermission } from './server/auth.js';
+import { sendEmail } from './server/emailTransport.js';
 
 const __filename = fileURLToPath(
     import.meta.url);
@@ -53,12 +55,21 @@ const hasGetRoute = (router, path) => router.stack.some((layer) =>
   layer.route?.path === path && Boolean(layer.route.methods?.get));
 const hasPostRoute = (router, path) => router.stack.some((layer) =>
   layer.route?.path === path && Boolean(layer.route.methods?.post));
+const hasPutRoute = (router, path) => router.stack.some((layer) =>
+  layer.route?.path === path && Boolean(layer.route.methods?.put));
 const apiCapabilities = Object.freeze({
   customerPurchaseOrders: hasGetRoute(customerPurchaseOrderRouter, '/'),
   salesOrders: hasGetRoute(salesOrderRouter, '/'),
   inventoryCategoriesMaster: hasGetRoute(masterRouter, '/inventoryCategories'),
   productionInventoryAvailability: hasGetRoute(productionRouter, '/inventory-availability'),
   productionSalesOrderReferences: hasGetRoute(productionRouter, '/sales-order-references'),
+  vendorQuotationRevisionRequests: hasPostRoute(procurementIntakeRouter, '/vendor-quotations/:number/revision-requests'),
+  procurementEmailHistory: hasGetRoute(procurementIntakeRouter, '/vendor-enquiries/:number/emails') &&
+    hasPostRoute(procurementIntakeRouter, '/vendor-enquiries/:number/emails'),
+  employeeProfiles: hasGetRoute(employeeProfileRouter, '/profiles') &&
+    hasGetRoute(employeeProfileRouter, '/profile/:employeeId'),
+  vyavasthaSkillMatrices: hasGetRoute(vyavasthaRouter, '/skill-matrices/:employeeId') &&
+    hasPutRoute(vyavasthaRouter, '/skill-matrices/:employeeId'),
   postgresNotifications: hasGetRoute(notificationRouter, '/') && hasPostRoute(notificationRouter, '/read'),
   ballooningDrawingFilesPostgres: hasPostRoute(ballooningRouter, '/projects/:id/drawing') &&
     hasGetRoute(ballooningRouter, '/drawings/:id/file')
@@ -75,26 +86,6 @@ app.use('/api', (req, res, next) => {
     return res.status(503).json({ error: 'ERP database migrations are not ready yet. Retry shortly.' });
 });
 app.use('/api/auth', authRouter);
-
-let transporter = null;
-
-function getTransporter() {
-    if (transporter) return transporter;
-    const host = process.env.SMTP_HOST;
-    const port = Number(process.env.SMTP_PORT) || 587;
-    const user = process.env.SMTP_USER;
-    const pass = process.env.SMTP_PASS;
-    if (!host || !user || !pass) {
-        throw new Error('SMTP not configured. Set SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS in .env or environment.');
-    }
-    transporter = nodemailer.createTransport({
-        host,
-        port,
-        secure: port === 465,
-        auth: { user, pass }
-    });
-    return transporter;
-}
 
 app.post('/api/send-quotation-email', authenticateRequest, requireDepartmentPermission('sales.quotation'), async(req, res) => {
     try {
@@ -125,8 +116,6 @@ app.post('/api/send-quotation-email', authenticateRequest, requireDepartmentPerm
             return res.status(400).json({ success: false, error: 'At least one attachment is required.' });
         }
 
-        const transport = getTransporter();
-
         const mailOptions = {
             from: process.env.SMTP_FROM || process.env.SMTP_USER,
             to,
@@ -141,7 +130,7 @@ app.post('/api/send-quotation-email', authenticateRequest, requireDepartmentPerm
             }))
         };
 
-        const info = await transport.sendMail(mailOptions);
+        const info = await sendEmail(mailOptions);
         res.json({
             success: true,
             message: `Email sent successfully with ${requested.length} attachment(s).`,
@@ -178,6 +167,7 @@ app.get('/api/health', async (_req, res) => {
 // only for presentation; sensitive mutations also use requireAdmin at routes.
 app.use('/api', authenticateRequest);
 app.use('/api/notifications', notificationRouter);
+app.use('/api/employees', employeeProfileRouter);
 app.use('/api/employees', employeeRouter);
 app.use('/api/organization-catalogs', departmentRoleCatalogRouter);
 app.use('/api/ballooning', requireDepartmentPermission('ballooning.view', 'ballooning.manage'), ballooningRouter);
@@ -207,6 +197,14 @@ app.use('/api/files', fileRouter);
 app.use('/api/records', moduleRecordsRouter);
 app.use('/api/customer-purchase-orders', requireDepartmentPermission('sales.customer_order'), customerPurchaseOrderRouter);
 app.use('/api/quality', requireDepartmentPermission('production.qc.view', 'production.qc.manage'), qualityRouter);
+app.use('/api/vyavastha', vyavasthaRouter);
+app.use('/api/assets', (req, _res, next) => { req.url = `/assets${req.url === '/' ? '' : req.url}`; next(); }, vyavasthaRouter);
+app.use('/api/it-assets', (req, _res, next) => { req.assetType = 'it'; req.url = `/assets${req.url === '/' ? '' : req.url}`; next(); }, vyavasthaRouter);
+app.use('/api/machinery-assets', (req, _res, next) => { req.assetType = 'machinery'; req.url = `/assets${req.url === '/' ? '' : req.url}`; next(); }, vyavasthaRouter);
+app.use('/api/equipment-assets', (req, _res, next) => { req.assetType = 'equipment'; req.url = `/assets${req.url === '/' ? '' : req.url}`; next(); }, vyavasthaRouter);
+app.use('/api/complaints', (req, _res, next) => { req.url = `/complaints${req.url === '/' ? '' : req.url}`; next(); }, vyavasthaRouter);
+app.use('/api/import', (req, _res, next) => { req.url = `/import${req.url === '/' ? '' : req.url}`; next(); }, vyavasthaRouter);
+app.use('/api/reports', (req, _res, next) => { req.url = `/reports${req.url === '/' ? '' : req.url}`; next(); }, vyavasthaRouter);
 app.use('/api', requireDepartmentPermission('tally.export'), tallyExportRouter);
 
 // Catch unhandled /api calls and return a clean JSON error (never HTML)
@@ -261,9 +259,15 @@ const server = app.listen(PORT, HOST, async() => {
     console.log(`SMTP configured: ${Boolean(process.env.SMTP_HOST)}`);
     if (hasDatabaseConfiguration()) {
         try {
-            await runMigrations();
+            if (process.env.ERP_RUN_STARTUP_MIGRATIONS !== '1' ||
+                process.env.ERP_SKIP_STARTUP_MIGRATIONS === '1') {
+                await checkDatabase();
+                console.log('PostgreSQL connection verified; startup migrations are disabled.');
+            } else {
+                await runMigrations();
+                console.log('PostgreSQL migrations are up to date.');
+            }
             databaseReady = true;
-            console.log('PostgreSQL migrations are up to date.');
             // Two-way sync with the mobile QC server: periodically pull
             // checks/measurements/dispatches recorded on phones into the
             // ERP Quality Module. Disable with QC_PULL_ENABLED=0.

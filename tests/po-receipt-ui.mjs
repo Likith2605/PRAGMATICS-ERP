@@ -113,11 +113,71 @@ try {
     source: `
 ${LIVE_SERVER_ISOLATION_SCRIPT}
       (() => {
+        const apiReceipts = [
+          {
+            receiptNumber: 'REC-000001', receiptDate: '2026-10-06', poNumber: 'PO-2627-0010',
+            vendor: 'ABC Suppliers', invoiceNumber: 'INV-9001', invoiceDate: '2026-10-05',
+            status: 'Received / Awaiting Quality Check',
+            items: [{ receiptLineNumber: 1, materialCode: 'MAT-001', materialName: 'MS Plate', unit: 'Nos', orderedQty: 10, receivedQty: 10 }]
+          },
+          {
+            receiptNumber: 'REC-UI-001', receiptDate: '2026-10-06', poNumber: 'PO-2627-0012',
+            vendor: 'Rejected Goods Supplier', invoiceNumber: 'INV-UI-001', invoiceDate: '2026-10-05',
+            status: 'Received / Awaiting Quality Check',
+            items: [{ receiptLineNumber: 1, materialCode: 'MAT-002', materialName: 'Abrasive Wheel', unit: 'Nos', orderedQty: 12, receivedQty: 12 }]
+          }
+        ];
+        const apiPOs = [
+          {
+            reference: 'PO-2627-0010', vendor: 'ABC Suppliers', status: 'Submitted',
+            payload: { poDetails: { poNumber: 'PO-2627-0010' }, vendorDetails: { companyName: 'ABC Suppliers' } },
+            progress: { poNumber: 'PO-2627-0010', ordered: 10, received: 10, pending: 0, pendingReplacement: 0, lines: [{ materialCode: 'MAT-001', materialName: 'MS Plate', orderedQty: 10, originalArrivedQty: 10, pendingQty: 0 }] }
+          },
+          {
+            reference: 'PO-2627-0011', vendor: 'XYZ Traders', status: 'Submitted',
+            payload: { poDetails: { poNumber: 'PO-2627-0011' }, vendorDetails: { companyName: 'XYZ Traders' } },
+            progress: { poNumber: 'PO-2627-0011', ordered: 6, received: 0, pending: 6, pendingReplacement: 0, lines: [{ materialCode: 'MAT-001', materialName: 'MS Plate', orderedQty: 6, originalArrivedQty: 0, pendingQty: 6 }] }
+          },
+          {
+            reference: 'PO-2627-0012', vendor: 'Rejected Goods Supplier', status: 'Replacement Pending',
+            payload: { poDetails: { poNumber: 'PO-2627-0012' }, vendorDetails: { companyName: 'Rejected Goods Supplier' } },
+            progress: { poNumber: 'PO-2627-0012', ordered: 12, received: 12, accepted: 9, rejected: 3, pending: 0, pendingReplacement: 3, openRejected: 3, physicalReceiptBalance: 0, acceptedQuantityShortage: 3, status: 'Replacement Pending', lines: [{ materialCode: 'MAT-002', materialName: 'Abrasive Wheel', unit: 'Nos', orderedQty: 12, originalArrivedQty: 12, pendingQty: 0 }] }
+          }
+        ];
+        const apiQC = {
+          qcNumber: 'QC-UI-001', receiptNumber: 'REC-UI-001', poNumber: 'PO-2627-0012',
+          status: 'Partially Approved', inspectionDate: '2026-10-06',
+          items: [{ receiptLineNumber: 1, materialCode: 'MAT-002', materialName: 'Abrasive Wheel', unit: 'Nos', receivedQty: 12, acceptedQty: 9, rejectedQty: 3, rejectionReason: 'Damaged' }]
+        };
+        const nativeFetch = window.fetch.bind(window);
+        const jsonResponse = (body) => new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        window.fetch = async (input, init = {}) => {
+          const url = new URL(typeof input === 'string' ? input : input.url, location.href);
+          const method = String(init.method || 'GET').toUpperCase();
+          if (method === 'GET' && url.pathname === '/api/auth/me') {
+            const user = JSON.parse(localStorage.getItem('erp_auth') || '{}');
+            return jsonResponse({ user: { ...user, isLoggedIn: true }, resetEpoch: '' });
+          }
+          if (method === 'GET' && url.pathname === '/api/material-receipts') return jsonResponse({ records: apiReceipts });
+          if (method === 'GET' && url.pathname === '/api/material-receipt-quality-checks') return jsonResponse({ records: [apiQC] });
+          if (method === 'GET' && url.pathname === '/api/records/rejectionReports') return jsonResponse({ records: [] });
+          if (method === 'GET' && url.pathname === '/api/procurement/purchase-orders') return jsonResponse({ records: apiPOs });
+          if (method === 'GET' && url.pathname === '/api/inventory/items') return jsonResponse({ records: [] });
+          if (method === 'GET' && url.pathname === '/api/material-receipts/sequences/next') return jsonResponse({ number: 'REC-UI-NEW' });
+          if (method === 'POST' && url.pathname === '/api/material-receipts/sequences/next') return jsonResponse({ number: 'REC-UI-NEW' });
+          if (method === 'POST' && url.pathname === '/api/material-receipts') {
+            const data = JSON.parse(init.body || '{}').data || {};
+            const record = { ...data, version: 1, recordVersion: 1 };
+            apiReceipts.unshift(record);
+            return jsonResponse({ record });
+          }
+          return nativeFetch(input, init);
+        };
         const set = (k, v) => localStorage.setItem(k, JSON.stringify(v));
         if (!localStorage.getItem('erp_auth')) {
           localStorage.setItem('erp_auth', JSON.stringify({
             isLoggedIn: true, username: 'Suresh Store', email: 'store_manager@pragmatic.test',
-            roleKey: 'store_manager', department: 'Store Department'
+            roleKey: 'store_manager', department: 'Store Department', token: 'test-token'
           }));
         }
         set('employees', [
@@ -201,7 +261,7 @@ ${LIVE_SERVER_ISOLATION_SCRIPT}
     localStorage.setItem('erp_auth', JSON.stringify({
       isLoggedIn: true, username: ${JSON.stringify(username)},
       email: ${JSON.stringify(`${roleKey}@pragmatic.test`)}, roleKey: ${JSON.stringify(roleKey)},
-      department: ${JSON.stringify(department)}
+      department: ${JSON.stringify(department)}, token: 'test-token'
     }))
   `);
 
@@ -251,9 +311,20 @@ ${LIVE_SERVER_ISOLATION_SCRIPT}
   /* ---------- 4. Receipt Type must not block the form ("Original delivery") ---------- */
   console.log('\n== 4. Receipt form saves with Receipt Type = Original delivery');
   await login('Store Department', 'store_manager', 'Suresh Store');
-  await goto('/material-receipts?po=PO-2627-0011');
-  t = await waitForText('Tax Invoice / Material Receipts');
+  await goto('/material-receipts');
+  t = await waitForText('Receipts (');
   check(pageErrors.length === 0, 'no uncaught exception opening the receipt form', pageErrors.join(' | '));
+  await clickButton('+ New Tax Invoice / Material Receipt');
+  await evaluate(`
+    (() => {
+      const po = [...document.querySelectorAll('form select')].find(s => [...s.options].some(o => o.textContent.includes('-- Select PO --')));
+      if (!po) return false;
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(po, 'PO-2627-0011');
+      po.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()
+  `);
+  await sleep(500);
   const formState = JSON.parse(await evaluate(`
     (() => {
       const setV = (el, v) => {
@@ -295,6 +366,66 @@ ${LIVE_SERVER_ISOLATION_SCRIPT}
     check(created.items[0]?.lotNumber === 'LOT-7771', `the manually typed Lot No is saved on the line (${created.items[0]?.lotNumber})`);
     check(!created.replacementForRejection, 'an original delivery is not booked as a replacement');
   }
+
+  /* ------ 5. QC-backed rejected material appears as Replacement delivery ------ */
+  console.log('\n== 5. QC rejection exposes only eligible replacement delivery');
+  await goto('/material-receipts');
+  t = await waitForText('Receipts (');
+  await clickButton('+ New Tax Invoice / Material Receipt');
+  await evaluate(`
+    (() => {
+      const po = [...document.querySelectorAll('form select')].find(s => [...s.options].some(o => o.textContent.includes('-- Select PO --')));
+      if (!po) return false;
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(po, 'PO-2627-0012');
+      po.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()
+  `);
+  await sleep(700);
+  t = await waitForText('QC-UI-001');
+  const replacementType = JSON.parse(await evaluate(`
+    (() => {
+      const select = [...document.querySelectorAll('form select')].find(s => [...s.options].some(o => o.textContent.includes('Replacement delivery')));
+      if (!select) return JSON.stringify({ options: [], selected: '' });
+      const option = [...select.options].find(o => o.textContent.includes('QC-UI-001'));
+      if (option) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+        setter.call(select, option.value);
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      return new Promise(resolve => setTimeout(() => resolve(JSON.stringify({
+        options: [...select.options].map(o => o.textContent.trim()),
+        selected: select.value,
+        hasOriginal: [...select.options].some(o => o.value === 'original'),
+        replacementRows: [...document.querySelectorAll('form table.history-table tbody tr')]
+          .filter(row => row.querySelector('input[type="number"]'))
+          .map(row => ({
+            text: row.textContent.trim(),
+            cells: [...row.cells].map(cell => cell.textContent.trim()),
+            maxQty: row.querySelector('input[type="number"]')?.max || '',
+            minQty: row.querySelector('input[type="number"]')?.min || ''
+          })),
+        hasReplacementLine: [...document.querySelectorAll('form table.history-table tbody tr')]
+          .some(row => row.querySelector('input[type="number"]') && row.textContent.includes('Abrasive Wheel')),
+        rejectedQtyHeader: [...document.querySelectorAll('th')].some(th => th.textContent.trim() === 'Original Rejected Qty'),
+        maxQty: document.querySelector('table input[type="number"]')?.max || ''
+      })), 100));
+    })()
+  `));
+  await sleep(500);
+  check(pageErrors.length === 0, 'no uncaught exception opening QC-backed replacement form', pageErrors.join(' | '));
+  check(replacementType.options.some((option) => option.includes('Replacement delivery — QC-UI-001 (3 outstanding)')),
+    'Replacement delivery is shown with the pending rejected quantity');
+  check(!replacementType.hasOriginal && replacementType.selected === 'RRN-QC-UI-001',
+    'original delivery is omitted when its balance is zero');
+  check(replacementType.replacementRows.length === 1 &&
+    replacementType.replacementRows[0].text.includes('Abrasive Wheel') &&
+    replacementType.replacementRows[0].cells[12] === '3' &&
+    replacementType.replacementRows[0].maxQty === '3' &&
+    replacementType.replacementRows[0].minQty === '1' &&
+    replacementType.hasReplacementLine && replacementType.rejectedQtyHeader,
+    'the selected replacement shows the rejected material and caps Receive Now at 3',
+    JSON.stringify(replacementType));
 } catch (err) {
   failed += 1;
   failures.push(String(err.message || err));

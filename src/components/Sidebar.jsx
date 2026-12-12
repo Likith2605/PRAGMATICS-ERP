@@ -12,7 +12,7 @@ import { useCompanyBranding } from '../utils/companyBranding.js';
 import { getStoredAuth, isAdmin } from '../utils/auth.js';
 import { hasPermission, hasAnyPermission, getCurrentUserInfo } from '../utils/permissions.js';
 import {
-  PURCHASE_DASHBOARD_LINK, PRODUCTION_DASHBOARD_LINK, STORE_DASHBOARD_LINK,
+  PURCHASE_DASHBOARD_LINK, PRODUCTION_DASHBOARD_LINK, SALES_DASHBOARD_LINK, STORE_DASHBOARD_LINK,
   dashboardNavigationItemFor, filterNavigationItems
 } from '../utils/roleNavigation.js';
 
@@ -37,7 +37,10 @@ const ICONS = {
   'Purchase Dashboard': Gauge, 'Purchase Order': ShoppingCart, 'Vendor Enquiry': FilePlus2,
   'Vendor Quotation': FileText, 'Supplier Invoice': ReceiptText,
   'Vendor Master': Users, 'Customer Invoice (GST)': ReceiptText, 'Customer Invoice': ReceiptText,
-  'Export Invoice': FileDown, 'Reports Home': Activity
+  'Export Invoice': FileDown, 'Reports Home': Activity, 'Machinery Assets': Wrench,
+  'IT Assets': Boxes, 'Equipment Assets': HardHat, 'Complaints': ClipboardCheck,
+  'Purchase Requests': ClipboardList, 'Users': Users, 'Skill Matrix': ClipboardCheck,
+  'Import': FileDown, 'Administrative Reports': Activity
 };
 
 const STORE_TOP_LINKS = [
@@ -58,6 +61,7 @@ const STORE_TOP_LINKS = [
 
 const GROUPS = [
   { label: 'Sales', icon: TrendingUp, basePath: '/project-request', items: [
+    SALES_DASHBOARD_LINK,
     { label: 'Enquiry', path: '/project-request', perm: 'sales.enquiry' },
     { label: 'Quotation', path: '/quotation', perm: 'sales.quotation' },
     { label: 'Customer Purchase Order', path: '/customer-purchase-order', perm: 'sales.customer_order' },
@@ -92,7 +96,8 @@ const GROUPS = [
   ] },
   { label: 'Quality', icon: ShieldCheck, basePath: '/quality-report', items: [
     { label: 'Quality Module', path: '/quality-module', perm: 'production.qc.view' },
-    { label: 'Quality Report', path: '/quality-report', perm: 'production.qc.view', end: true }
+    { label: 'Quality Report', path: '/quality-report', perm: 'production.qc.view', end: true },
+    { label: 'Complaints', path: '/vyavastha/complaints', perm: 'project.view' }
   ] },
   { label: 'Purchase', icon: ShoppingCart, basePath: '/purchase-order', items: [
     PURCHASE_DASHBOARD_LINK,
@@ -101,14 +106,28 @@ const GROUPS = [
     { label: 'Vendor Quotation', path: '/vendor-quotations', perm: 'purchase_request.view' },
     { label: 'Supplier Invoice', path: '/supplier-invoice', perm: 'purchase.supplier_invoice' },
     { label: 'Debit Notes', path: '/debit-notes', perm: 'debitnote.view' },
-    { label: 'Vendor Master', path: '/vendor-master', perm: 'purchase.order' }
+    { label: 'Vendor Master', path: '/vendor-master', perm: 'purchase.order' },
+    { label: 'Purchase Requests', path: '/vyavastha/purchase-requests', perm: 'purchase_request.view' }
+  ] },
+  { label: 'Maintenance', icon: LifeBuoy, basePath: '/vyavastha/it-assets', items: [
+    { label: 'IT Assets', path: '/vyavastha/it-assets', perm: 'inventory.view' },
+    { label: 'Machinery Assets', path: '/vyavastha/assets/machinery', perm: 'inventory.view' },
+    { label: 'Equipment Assets', path: '/vyavastha/equipment-assets', perm: 'inventory.view' },
+    { label: 'Maintenance', path: '/vyavastha/maintenance', perm: 'inventory.view' }
+  ] },
+  { label: 'HR', icon: Users, basePath: '/employees', items: [
+    { label: 'Employees', path: '/employees', perm: 'employee.view' },
+    { label: 'Users', path: '/vyavastha/profile', perm: null },
+    { label: 'Skill Matrix', path: '/vyavastha/skill-matrix', perm: null }
   ] },
   { label: 'Reports', icon: Activity, basePath: '/reports', items: [
-    { label: 'Reports Home', path: '/reports', perm: ['reports.view', 'purchase.reports.view'], end: true }
+    { label: 'Reports Home', path: '/reports', perm: ['reports.view', 'purchase.reports.view'], end: true },
+    { label: 'Administrative Reports', path: '/vyavastha/reports', perm: 'reports.view' }
   ] },
   { label: 'Utilities', icon: Settings2, basePath: '/customers', items: [
+    { label: 'Export to Tally', path: '/tally-export', perm: 'tally.export' },
+    { label: 'Import', path: '/vyavastha/import', perm: 'import.manage' },
     { label: 'Customers', path: '/customers', perm: 'sales_order.view' },
-    { label: 'Employees', path: '/employees', perm: 'employee.view' },
     { label: 'Machine Master', path: '/machines', perm: 'settings.view' },
     { label: 'Company Settings', path: '/settings', perm: 'settings.view' },
     { label: 'Backup & Export', path: '/backup-export', perm: 'backup.view' },
@@ -126,11 +145,17 @@ const MenuItem = ({ label, path, end, sub }) => {
   );
 };
 
-const CollapsibleGroup = ({ group, isOpen, onToggle, isProdDept }) => {
+const itemsForGroup = (group, isProdDept, isSalesDept, isStoreDept, userAdmin) => group.items.filter((item) => {
+  if (group.label === 'Utilities' && isStoreDept && item.label !== 'Export to Tally') return false;
+  if (group.label === 'HR' && isProdDept && item.label === 'Employees') return false;
+  if (isProdDept && ['Complaints', 'Purchase Requests', 'Import'].includes(item.label)) return false;
+  if (group.label === 'Sales' && !isSalesDept && !userAdmin && item.path === SALES_DASHBOARD_LINK.path) return false;
+  return true;
+});
+
+const CollapsibleGroup = ({ group, isOpen, onToggle, isProdDept, isSalesDept, isStoreDept, userAdmin }) => {
   const location = useLocation();
-  const groupItems = group.label === 'Utilities' && isProdDept
-    ? group.items.filter((item) => item.label !== 'Employees')
-    : group.items;
+  const groupItems = itemsForGroup(group, isProdDept, isSalesDept, isStoreDept, userAdmin);
   const visibleItems = filterNavigationItems(groupItems, hasAnyPermission);
   const isActive = visibleItems.some((item) => location.pathname === item.path || location.pathname.startsWith(`${item.path}/`));
   const Icon = group.icon;
@@ -145,6 +170,19 @@ const CollapsibleGroup = ({ group, isOpen, onToggle, isProdDept }) => {
     </div>
   );
 };
+
+const PlaceholderNavigationItem = () => (
+  <a
+    href={import.meta.env.VITE_VYAVASTHA_OLD_ERP_URL || 'http://192.168.1.200:3000'}
+    target="_blank"
+    rel="noopener noreferrer"
+    className="nav-link"
+    aria-label="Open old Vyavastha ERP in a new tab"
+  >
+    <LifeBuoy className="nav-icon" size={16} strokeWidth={1.75} aria-hidden="true" />
+    <span className="nav-label">Vyavastha</span>
+  </a>
+);
 
 const Sidebar = ({ onLogout, mobileOpen = false, onMobileClose }) => {
   const { logoUrl, companyName: brandName, company: brandCompany } = useCompanyBranding(defaultLogoUrl);
@@ -196,14 +234,26 @@ const Sidebar = ({ onLogout, mobileOpen = false, onMobileClose }) => {
     group.label,
     location.pathname === group.basePath || location.pathname.startsWith(`${group.basePath}/`) || group.items.some((item) => location.pathname === item.path || location.pathname.startsWith(`${item.path}/`))
   ])));
+  useEffect(() => {
+    const activeGroup = GROUPS.find((group) =>
+      location.pathname === group.basePath ||
+      location.pathname.startsWith(`${group.basePath}/`) ||
+      group.items.some((item) => location.pathname === item.path || location.pathname.startsWith(`${item.path}/`))
+    );
+    if (activeGroup) {
+      setOpenGroups((previous) => previous[activeGroup.label]
+        ? previous
+        : { ...previous, [activeGroup.label]: true });
+    }
+  }, [location.pathname]);
 
   const allMenuItems = [
-    { label: 'Dashboard', path: '/', perm: null },
-    { label: 'Export to Tally', path: '/tally-export', perm: 'tally.export' }
+    { label: 'Dashboard', path: '/', perm: null }
   ];
   const isStoreDept = info.employee?.department === 'Store Department';
   const isProdDept = info.employee?.department === 'Production Department';
   const isPurchaseDept = info.employee?.department === 'Purchase Department';
+  const isSalesDept = info.employee?.department === 'Sales Department';
   const filteredMenuItems = allMenuItems.filter((item) => {
     if (item.label === 'Employees' && (isStoreDept || isProdDept)) return false;
     if (item.label === 'Inventory' && (isStoreDept || isProdDept)) return false;
@@ -211,12 +261,10 @@ const Sidebar = ({ onLogout, mobileOpen = false, onMobileClose }) => {
     return !item.perm || hasAnyPermission(item.perm);
   }).map((item) => item.label === 'Dashboard'
     ? { ...item, ...dashboardNavigationItemFor(info.employee?.department) }
-    : item);
+    : item).filter((item) => item.path !== SALES_DASHBOARD_LINK.path);
   const filteredGroups = GROUPS.filter((group) => {
     if (isProdDept && !['Production & QC', 'Quality', 'Utilities'].includes(group.label)) return false;
-    const groupItems = group.label === 'Utilities' && isProdDept
-      ? group.items.filter((item) => item.label !== 'Employees')
-      : group.items;
+    const groupItems = itemsForGroup(group, isProdDept, isSalesDept, isStoreDept, userAdmin);
     return groupItems.some((item) => !item.perm || hasAnyPermission(item.perm));
   });
   const topMenuItems = filteredMenuItems.filter((item) => ['Dashboard'].includes(item.label));
@@ -232,9 +280,14 @@ const Sidebar = ({ onLogout, mobileOpen = false, onMobileClose }) => {
         </div>
       </div>
       <nav className="sidebar-nav" aria-label="Main navigation">
-        {isStoreDept ? STORE_TOP_LINKS.filter((item) => !item.perm || hasAnyPermission(item.perm)).map((item) => <MenuItem key={item.path} {...item} />) : <>
+        <PlaceholderNavigationItem />
+        {isStoreDept ? <>
+          {STORE_TOP_LINKS.filter((item) => !item.perm || hasAnyPermission(item.perm)).map((item) => <MenuItem key={item.path} {...item} />)}
+          {filteredGroups.filter((group) => group.label === 'Utilities').map((group) => <CollapsibleGroup key={group.label} group={group} isOpen={!!openGroups[group.label]} isProdDept={isProdDept} isSalesDept={isSalesDept} isStoreDept={isStoreDept} userAdmin={userAdmin} onToggle={() => setOpenGroups((prev) => ({ ...prev, [group.label]: !prev[group.label] }))} />)}
+          {bottomMenuItems.map((item) => <MenuItem key={item.path} {...item} />)}
+        </> : <>
           {topMenuItems.map((item) => <MenuItem key={item.path} {...item} />)}
-          {filteredGroups.map((group) => <CollapsibleGroup key={group.label} group={group} isOpen={!!openGroups[group.label]} isProdDept={isProdDept} onToggle={() => setOpenGroups((prev) => ({ ...prev, [group.label]: !prev[group.label] }))} />)}
+          {filteredGroups.map((group) => <CollapsibleGroup key={group.label} group={group} isOpen={!!openGroups[group.label]} isProdDept={isProdDept} isSalesDept={isSalesDept} isStoreDept={isStoreDept} userAdmin={userAdmin} onToggle={() => setOpenGroups((prev) => ({ ...prev, [group.label]: !prev[group.label] }))} />)}
           {bottomMenuItems.map((item) => <MenuItem key={item.path} {...item} />)}
         </>}
       </nav>

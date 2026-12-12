@@ -15,7 +15,8 @@ const LABELS = {
   '/reports': 'Reports', '/customers': 'Customers', '/employees': 'Employees',
   '/machines': 'Machine master', '/settings': 'Company settings',
   '/backup-export': 'Backup & export', '/tally-export': 'Tally export',
-  '/ballooning': 'Inspection projects'
+  '/ballooning': 'Inspection projects', '/vyavastha/it-assets': 'IT Assets',
+  '/vyavastha/equipment-assets': 'Equipment Assets'
 };
 
 const formatSegment = (segment) => segment.replace(/-/g, ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());

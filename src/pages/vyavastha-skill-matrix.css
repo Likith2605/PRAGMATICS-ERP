@@ -1,0 +1,237 @@
+.vyavastha-skill-matrix {
+  display: grid;
+  gap: 18px;
+  background: #f8fafc;
+}
+
+.vyavastha-skill-matrix__header,
+.vyavastha-skill-assessment__header,
+.vyavastha-skill-matrix__actions,
+.vyavastha-skill-matrix__actions-end,
+.vyavastha-skill-matrix__employee-picker {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.vyavastha-skill-matrix__header h2 {
+  margin: 0;
+  color: #172033;
+}
+
+.vyavastha-skill-matrix__header p {
+  margin: 5px 0 0;
+  color: #64748b;
+}
+
+.vyavastha-skill-matrix__employee,
+.vyavastha-skill-assessment__year,
+.vyavastha-skill-assessment__category,
+.vyavastha-skill-rating {
+  display: grid;
+  gap: 6px;
+  color: #334155;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.vyavastha-skill-matrix__employee {
+  width: min(100%, 380px);
+}
+
+.vyavastha-skill-matrix__employee-picker {
+  justify-content: flex-start;
+}
+
+.vyavastha-skill-matrix__employee-picker .form-control {
+  flex: 1;
+}
+
+.vyavastha-skill-matrix__empty {
+  margin: 0;
+  padding: 22px;
+  border: 1px dashed #cbd5e1;
+  border-radius: 8px;
+  color: #64748b;
+  text-align: center;
+}
+
+.vyavastha-skill-matrix__assessments {
+  display: grid;
+  gap: 16px;
+}
+
+.vyavastha-skill-assessment {
+  display: grid;
+  gap: 16px;
+  padding: 18px;
+  border: 1px solid #dbe3ec;
+  border-radius: 9px;
+  background: #fff;
+}
+
+.vyavastha-skill-assessment__header {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+}
+
+.vyavastha-skill-assessment__header h3 {
+  flex: 1 1 260px;
+  margin: 0;
+  color: #172033;
+  font-size: 17px;
+}
+
+.vyavastha-skill-assessment__year {
+  width: min(100%, 260px);
+}
+
+.vyavastha-skill-assessment__year input,
+.vyavastha-skill-matrix .form-control {
+  min-width: 0;
+  padding: 9px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  color: #172033;
+  background: #fff;
+  font: inherit;
+}
+
+.vyavastha-skill-assessment__year input:focus,
+.vyavastha-skill-matrix .form-control:focus {
+  outline: 2px solid rgb(37 99 235 / 20%);
+  border-color: #2563eb;
+}
+
+.vyavastha-skill-assessment__category {
+  width: min(100%, 320px);
+}
+
+.vyavastha-skill-assessment__ratings {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.vyavastha-skill-rating {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 7px;
+  background: #f8fafc;
+}
+
+.vyavastha-skill-rating span {
+  min-height: 34px;
+}
+
+.vyavastha-skill-assessment__remove {
+  padding: 8px 11px;
+  border: 1px solid #fecaca;
+  border-radius: 6px;
+  color: #b42318;
+  background: #fff;
+  cursor: pointer;
+}
+
+.vyavastha-skill-matrix__actions {
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+
+.vyavastha-skill-matrix__actions-end {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-left: auto;
+}
+
+.vyavastha-skill-matrix__add,
+.vyavastha-skill-matrix__save {
+  padding: 10px 14px;
+  border: 0;
+  border-radius: 6px;
+  color: #fff;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.vyavastha-skill-matrix__add {
+  background: #2563eb;
+}
+
+.vyavastha-skill-matrix__save {
+  background: #15803d;
+}
+
+.vyavastha-skill-matrix__add:disabled,
+.vyavastha-skill-matrix__save:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+
+.vyavastha-skill-matrix__notice {
+  padding: 10px 12px;
+  border: 1px solid #bbf7d0;
+  border-radius: 6px;
+  color: #166534;
+  background: #f0fdf4;
+}
+
+@media (max-width: 900px) {
+  .vyavastha-skill-assessment__ratings {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .vyavastha-skill-matrix__header,
+  .vyavastha-skill-matrix__actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .vyavastha-skill-matrix__employee,
+  .vyavastha-skill-assessment__year,
+  .vyavastha-skill-assessment__category {
+    width: 100%;
+  }
+
+  .vyavastha-skill-assessment__ratings {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .vyavastha-skill-rating span {
+    min-height: 0;
+  }
+
+  .vyavastha-skill-matrix__actions-end {
+    justify-content: flex-start;
+    margin-left: 0;
+  }
+}
+
+@media print {
+  .vyavastha-skill-matrix {
+    display: block;
+    padding: 0;
+    background: #fff;
+  }
+
+  .vyavastha-skill-matrix__header,
+  .vyavastha-skill-matrix__actions,
+  .vyavastha-skill-assessment__remove,
+  .vyavastha-skill-matrix > .alert {
+    display: none !important;
+  }
+
+  .vyavastha-skill-assessment {
+    break-inside: avoid;
+    margin-bottom: 12px;
+  }
+
+  .vyavastha-skill-assessment__ratings {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}

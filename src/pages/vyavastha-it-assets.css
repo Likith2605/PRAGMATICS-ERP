@@ -1,0 +1,66 @@
+.vy-it-assets-page { min-width: 0; }
+.vy-it-assets-page .page-header > div + button { display: inline-flex; align-items: center; gap: 7px; }
+.vy-it-filters { display: grid; grid-template-columns: minmax(240px, 1fr) 180px 220px; gap: 14px; align-items: center; margin-bottom: 18px; }
+.vy-it-filters input, .vy-it-filters select, .vy-it-grid input, .vy-it-grid select, .vy-it-grid textarea,
+.vy-it-custom-row input {
+  width: 100%; min-width: 0; padding: 11px 12px; border: 1px solid #d5dbe5; border-radius: 6px;
+  color: #172033; background: #fff; font: inherit; font-size: 14px;
+}
+.vy-it-filters input:focus, .vy-it-filters select:focus, .vy-it-grid input:focus, .vy-it-grid select:focus,
+.vy-it-grid textarea:focus, .vy-it-custom-row input:focus { outline: 2px solid rgb(37 99 235 / 20%); border-color: #2563eb; }
+.vy-it-empty { padding: 34px 16px; color: #758196; text-align: center; font-size: 16px; }
+.vy-it-table-wrapper { max-width: 100%; overflow-x: auto; }
+.vy-it-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.vy-it-actions .button, .vy-it-attachment-button { display: inline-flex; align-items: center; gap: 5px; }
+.vy-it-delete { color: #b42318; }
+.vy-it-status { display: inline-block; padding: 4px 9px; border-radius: 999px; background: #edf2f7; color: #334155; font-size: 12px; }
+.vy-it-status-active { background: #e8f7ef; color: #087443; }
+.vy-it-status-inactive, .vy-it-status-retired { background: #f1f3f5; color: #596579; }
+.vy-it-backdrop { position: fixed; z-index: 1100; inset: 0; display: flex; align-items: flex-start; justify-content: center; padding: 24px; overflow: auto; background: rgb(15 23 42 / 52%); }
+.vy-it-modal { width: min(100%, 820px); max-height: calc(100vh - 48px); overflow: auto; padding: 22px 26px; border-radius: 10px; background: #fff; box-shadow: 0 18px 50px rgb(15 23 42 / 24%); }
+.vy-it-modal-title { margin: 0 0 18px; color: #172033; font-size: 21px; }
+.vy-it-form { display: grid; gap: 18px; }
+.vy-it-form-section { display: grid; gap: 18px; }
+.vy-it-form-section h3 { display: flex; align-items: center; gap: 8px; margin: 0; color: #172033; font-size: 19px; }
+.vy-it-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 26px; }
+.vy-it-grid label, .vy-it-file-label { display: grid; gap: 8px; color: #263449; font-size: 14px; font-weight: 500; }
+.vy-it-grid textarea { min-height: 100px; resize: vertical; }
+.vy-it-span-two { grid-column: 1 / -1; }
+.vy-it-file-label input { padding: 8px 0; font: inherit; }
+.vy-it-file-help { margin: -8px 0 0; color: #78859a; font-size: 13px; }
+.vy-it-file-current { margin: 0; color: #334155; }
+.vy-it-existing-file { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px; border: 1px solid #e1e6ed; border-radius: 6px; color: #46536a; overflow-wrap: anywhere; }
+.vy-it-custom-section { display: grid; gap: 14px; padding: 16px; border: 1px solid #e1e6ed; border-radius: 8px; }
+.vy-it-custom-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
+.vy-it-custom-heading > div { display: grid; gap: 8px; }
+.vy-it-custom-heading h3 { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 18px; }
+.vy-it-custom-heading p { margin: 0; color: #78859a; }
+.vy-it-custom-heading button { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.vy-it-custom-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px; }
+.vy-it-form-footer { position: sticky; bottom: -22px; display: flex; justify-content: flex-end; gap: 10px; margin: 0 -26px -22px; padding: 14px 26px 18px; border-top: 1px solid #e1e6ed; background: #fff; }
+.vy-it-form-footer button { display: inline-flex; align-items: center; gap: 6px; }
+.vy-it-close { background: #e1e5eb; }
+.vy-it-view-modal { display: grid; gap: 18px; }
+.vy-it-view-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding-bottom: 12px; border-bottom: 1px solid #e1e6ed; }
+.vy-it-view-header h2 { margin: 0; }
+.vy-it-details { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 24px; margin: 0; }
+.vy-it-details > div { min-width: 0; }
+.vy-it-details dt { margin-bottom: 4px; color: #68758a; font-size: 13px; }
+.vy-it-details dd { margin: 0; color: #172033; overflow-wrap: anywhere; }
+.vy-it-detail-span { grid-column: 1 / -1; }
+.vy-it-view-modal section { display: grid; gap: 8px; }
+.vy-it-view-modal section h3 { margin: 0; }
+.vy-it-view-modal section p { margin: 0; }
+@media (max-width: 760px) {
+  .vy-it-filters { grid-template-columns: minmax(0, 1fr); gap: 9px; }
+  .vy-it-grid { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .vy-it-span-two, .vy-it-detail-span { grid-column: auto; }
+}
+@media (max-width: 560px) {
+  .vy-it-backdrop { padding: 8px; }
+  .vy-it-modal { max-height: calc(100vh - 16px); padding: 16px; }
+  .vy-it-custom-heading, .vy-it-existing-file { flex-direction: column; align-items: stretch; }
+  .vy-it-custom-row { grid-template-columns: minmax(0, 1fr); }
+  .vy-it-form-footer { bottom: -16px; margin: 0 -16px -16px; padding: 12px 16px; }
+  .vy-it-details { grid-template-columns: minmax(0, 1fr); }
+}

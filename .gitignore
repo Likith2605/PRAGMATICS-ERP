@@ -5,6 +5,7 @@ node_modules/
 .env
 .env.*
 !.env.example
+!.env.production
 
 # Build output
 dist/
@@ -22,6 +23,11 @@ data/
 data_development_backup/
 # Server-generated PostgreSQL backups and their audit logs
 server-backups/
+
+# Local drawing source PDFs and generated ballooning fixtures
+drawings/
+Drawings/
+tests/fixtures/ballooning/
 
 # Temporary files
 .tmp/

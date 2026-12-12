@@ -34,6 +34,10 @@ for (const roleKey of ['sales_manager', 'sales_employee', 'sales_executive']) {
 for (const roleKey of ['production_manager', 'production_employee']) {
   assert.equal(hasPermissionForRole(roleKey, 'inventory.item.lookup'), true, `${roleKey} can perform the read-only item lookup`);
   assert.equal(hasPermissionForRole(roleKey, 'inventory.view'), false, `${roleKey} does not gain general Inventory access`);
+  for (const permission of ['material_request.view', 'material_request.create', 'material_request.edit', 'material_request.submit']) {
+    assert.equal(hasPermissionForRole(roleKey, permission), true, `${roleKey} has ${permission} for the Production request workflow`);
+  }
+  assert.equal(hasPermissionForRole(roleKey, 'material_request.approve'), false, `${roleKey} cannot approve Store requests`);
 }
 assert.equal(hasPermissionForRole('production_manager', ['inventory.view', 'purchase_request.view', 'material_request.view']), true,
   'Production Manager may read UOMs through any matching master read permission');
@@ -52,6 +56,11 @@ for (const roleKey of ['store_manager', 'store_incharge', 'store_employee']) {
 for (const permission of STORE_MANAGER_PERMISSION_MATRIX) {
   assert.equal(hasPermissionForRole('store_manager', permission, []), true, `Store Manager retains required Store permission ${permission} even with a sparse override`);
 }
+for (const roleKey of ['store_manager', 'store_incharge', 'store_employee']) {
+  assert.equal(hasPermissionForRole(roleKey, 'material_request.submit'), true, `${roleKey} retains explicit request submission permission`);
+}
+assert.equal(hasPermissionForRole('store_manager', 'material_request.approve'), true, 'Store Manager may review Material Requests');
+assert.equal(hasPermissionForRole('store_employee', 'material_request.approve'), false, 'Store Employee cannot approve Material Requests');
 for (const permission of STORE_MANAGER_REQUIRED_READ_PERMISSIONS) {
   assert.ok(STORE_MANAGER_PERMISSION_MATRIX.includes(permission), `Store Manager matrix includes required read permission ${permission}`);
 }
@@ -85,6 +94,8 @@ const stateRoutes = await readFile(new URL('../server/erpStateRoutes.js', import
 const masterRoutes = await readFile(new URL('../server/masterRoutes.js', import.meta.url), 'utf8');
 const inventoryRoutes = await readFile(new URL('../server/inventoryRoutes.js', import.meta.url), 'utf8');
 const storeRoutes = await readFile(new URL('../server/storeRoutes.js', import.meta.url), 'utf8');
+const productionMaterialRequestsPage = await readFile(new URL('../src/pages/ProductionMaterialRequestsPage.jsx', import.meta.url), 'utf8');
+const storeIssuesPage = await readFile(new URL('../src/pages/StoreIssuesPage.jsx', import.meta.url), 'utf8');
 const productionRoutes = await readFile(new URL('../server/productionRoutes.js', import.meta.url), 'utf8');
 const procurementRoutes = await readFile(new URL('../server/procurementIntakeRoutes.js', import.meta.url), 'utf8');
 const app = await readFile(new URL('../src/App.jsx', import.meta.url), 'utf8');
@@ -93,6 +104,7 @@ const workflowDashboard = await readFile(new URL('../src/pages/WorkflowDashboard
 const qualityCheckPage = await readFile(new URL('../src/pages/QualityCheckPage.jsx', import.meta.url), 'utf8');
 const moduleRecordsRoutes = await readFile(new URL('../server/moduleRecordsRoutes.js', import.meta.url), 'utf8');
 const recordsSync = await readFile(new URL('../src/services/recordsSync.js', import.meta.url), 'utf8');
+const productionPermissionMigration = await readFile(new URL('../migrations/074_production_job_card_read_permissions.sql', import.meta.url), 'utf8');
 const syncStatusBar = await readFile(new URL('../src/components/SyncStatusBar.jsx', import.meta.url), 'utf8');
 const syncStatusCss = await readFile(new URL('../src/styles/sync-status.css', import.meta.url), 'utf8');
 const productionPage = await readFile(new URL('../src/pages/ProductionPage.jsx', import.meta.url), 'utf8');
@@ -131,6 +143,22 @@ assert.match(inventoryRoutes, /router\.get\('\/valuation', allowRead/, 'Inventor
 assert.match(inventoryRoutes, /router\.get\('\/lots', allowRead/, 'Shelf-life and expiry reads require Inventory permission');
 assert.doesNotMatch(inventoryRoutes, /rolePermissions\s*\|\|\s*\[\]/, 'missing scoped overrides fall back to built-in Inventory role permissions');
 assert.doesNotMatch(storeRoutes, /rolePermissions\s*\|\|\s*\[\]/, 'missing scoped overrides fall back to built-in Store role permissions');
+assert.match(storeRoutes, /router\.post\('\/requests\/:mrNumber\/submit', requirePermission\('material_request\.submit'\)/,
+  'Material Request submission has its dedicated permission guard');
+assert.match(storeRoutes, /router\.post\('\/requests\/:mrNumber\/approve', requirePermission\('material_request\.approve'\)/,
+  'Material Request approval has its dedicated Store permission guard');
+assert.match(storeRoutes, /router\.post\('\/requests\/:mrNumber\/reject', requirePermission\('material_issue\.confirm'\)/,
+  'Material Request rejection uses the Store review permission');
+assert.match(storeRoutes, /Production may edit only its own Draft Material Requests/,
+  'Production edits are restricted to its own Draft requests');
+assert.match(storeRoutes, /INSERT INTO erp_notifications[\s\S]*material-request-submit:/,
+  'request submission creates a deduplicated Store notification in the transaction');
+assert.match(productionMaterialRequestsPage, /createServerMaterialRequest\(\{ \.\.\.form, items: ready, status: 'Draft' \}\)/,
+  'Production submit flow creates a Draft before invoking the submit transition');
+assert.match(productionMaterialRequestsPage, /const canEditRequest = \(mr\)/,
+  'Production edit controls are filtered to authorized request records');
+assert.match(storeIssuesPage, /new URLSearchParams\(location\.search\)\.get\('tab'\) === 'pending'/,
+  'Store submission notifications can open the Pending Requests tab directly');
 assert.match(productionRoutes, /requirePermissions\(req, 'production\.requirement\.manage', 'production\.view', 'job_card\.view', 'store\.module'\)/, 'Store role can read Production Requirements without gaining write permissions');
 assert.match(procurementRoutes, /authorizePurchaseOrderRead[\s\S]*purchase\.order\.receipt\.view/, 'Store Purchase Order reads use a scoped read-only permission');
 assert.match(procurementRoutes, /authorizePurchaseOrder = \(req\) => authorize\(req, \['purchase\.order'\]\)/, 'Purchase Order mutations retain the Purchase-only permission');
@@ -158,7 +186,14 @@ assert.match(await readFile(new URL('../server/materialReceiptRoutes.js', import
 assert.match(moduleRecordsRoutes, /hasProductionQcManage\(req\) \|\| hasReceiptCreate\(req\)/, 'Store receipt.create is accepted only as the pending-QC record permission');
 assert.match(moduleRecordsRoutes, /assertPendingQualityCheckWrite\(currentQc\.rows\[0\]\?\.data \|\| null, entry\.data\)/, 'Server limits Store QC record writes to pending status and unchanged approval fields');
 assert.match(recordsSync, /hasPermission\('production\.qc\.manage'\) \|\| hasPermission\('receipt\.create'\)/, 'Client sync uses the same Store pending-QC permission alternative');
+assert.match(recordsSync, /accessSkipped:\s*true[\s\S]*permissionDenied:\s*false[\s\S]*lastError:\s*null/, 'roles without broad Inventory read skip that module without a permission alert');
+assert.doesNotMatch(recordsSync, /Not synchronized for the selected department role/, 'expected role-based module skips are not surfaced as synchronization failures');
 assert.match(recordsSync, /if \(!canWriteModule\(key\) \|\| permissionDeniedKeys\.has\(key\)\) continue/, 'Unload flush respects module write permissions and terminal denials');
+assert.match(productionPermissionMigration, /role\.role_key IN \('production_manager', 'production_employee'\)/, 'the migration only repairs the two built-in Production roles');
+for (const permission of ['production.view', 'job_card.view', 'material_request.view', 'material_issue.view', 'indent.view', 'inventory.item.lookup']) {
+  assert.ok(productionPermissionMigration.includes(`'${permission}'`), `the migration restores scoped read permission ${permission}`);
+}
+assert.doesNotMatch(productionPermissionMigration, /'inventory\.view'|'inventory\.adjust'|'inventory\.manage'|'inventory\.transaction/, 'the migration does not grant broad Inventory or write permissions');
 assert.match(syncStatusBar, /role="alert"[\s\S]*Permission required\{permissionToast\.scope\}:[\s\S]*permissionToast\.message/, 'Permission failures display a visible toast with the server permission message and sync scope');
 assert.match(syncStatusBar, /window\.setTimeout\(\(\) => \{[\s\S]*setPermissionToast\(null\)[\s\S]*\}, 6500\)/, 'Permission toast dismisses itself after a short delay');
 assert.match(syncStatusBar, /aria-label="Dismiss permission notification"/, 'Permission toast includes an accessible dismiss control');
@@ -217,6 +252,7 @@ assert.equal(hasClientPermission('receipt.view'), true, 'frontend allows Product
 assert.equal(hasClientPermission('receipt.create'), false, 'frontend keeps receipt creation Store-only');
 assert.equal(hasClientPermission('inventory.view'), false, 'frontend does not expose Inventory management pages to Production');
 assert.equal(hasClientPermission('inventory.item.lookup'), true, 'frontend permits Production item lookup without Inventory management');
+assert.equal(hasClientPermission('job_card.view'), true, 'frontend permits Production to read Job Card materials');
 storage.set('erp_auth', JSON.stringify({
   isLoggedIn: true,
   roleKey: 'sales_employee',
@@ -227,5 +263,69 @@ storage.set('erp_auth', JSON.stringify({
 }));
 assert.equal(hasClientPermission('inventory.item.lookup'), true, 'frontend permits Sales item lookup for quotations');
 assert.equal(hasClientPermission('inventory.view'), false, 'frontend does not grant Sales general Inventory access');
+
+storage.set('erp_auth', JSON.stringify({
+  isLoggedIn: true,
+  roleKey: 'production_employee',
+  role: 'Production Employee',
+  department: 'Production Department',
+  activeDepartment: 'Production Department',
+  assignments: [{ department: 'Production Department', role: 'Production Employee', roleKey: 'production_employee' }]
+}));
+globalThis.CustomEvent = class CustomEvent {
+  constructor(type, options = {}) { this.type = type; this.detail = options.detail; }
+};
+const syncEvents = [];
+globalThis.window = { dispatchEvent: (event) => { syncEvents.push(event); return true; } };
+const { pullRecordsFromServer, getRecordsStatus } = await import('../src/services/recordsSync.js');
+await pullRecordsFromServer(['inventoryItems']);
+const inventorySyncStatus = getRecordsStatus('inventoryItems');
+assert.equal(inventorySyncStatus.accessSkipped, true, 'Production intentionally skips unrestricted Inventory record synchronization');
+assert.equal(inventorySyncStatus.permissionDenied, false, 'expected Inventory skip does not mark the role unauthorized');
+assert.equal(inventorySyncStatus.lastError, null, 'expected Inventory skip does not leave a sync error');
+assert.equal(syncEvents.some((event) => event.detail?.permissionDenied === true), false, 'expected Inventory skip emits no permission-denied event');
+
+const vendorFollowupPermissions = [
+  'purchase_request.view',
+  'vendor_enquiry.create',
+  'indent.view',
+  'vendor_quotation.revision',
+  'vendor_quotation.revision.request',
+  'vendor_quotation.revision.submit',
+  'vendor_enquiry.followup.create',
+  'procurement.document.view',
+  'procurement.document.upload'
+];
+for (const roleKey of ['purchase_manager', 'purchase_employee']) {
+  for (const permission of vendorFollowupPermissions) {
+    assert.ok(clientRolePermissions[roleKey].includes(permission), `${roleKey} defaults include ${permission}`);
+  }
+  assert.equal(clientRolePermissions[roleKey].includes('vendor_quotation.approve'), false, `${roleKey} defaults do not include Vendor Quotation approval`);
+}
+
+storage.set('erp_auth', JSON.stringify({
+  isLoggedIn: true,
+  roleKey: 'sales_employee',
+  department: 'Sales Department',
+  activeDepartment: 'Sales Department',
+  assignments: [
+    { department: 'Sales Department', role: 'Sales Employee', roleKey: 'sales_employee', permissions: ['sales.quotation'] },
+    { department: 'Purchase Department', role: 'Purchase Employee', roleKey: 'purchase_employee', permissions: vendorFollowupPermissions }
+  ]
+}));
+assert.equal(hasClientPermission('vendor_quotation.revision.request'), false, 'Sales selection does not inherit Purchase revision permission');
+storage.set('erp_auth', JSON.stringify({
+  isLoggedIn: true,
+  roleKey: 'sales_employee',
+  department: 'Sales Department',
+  activeDepartment: 'Purchase Department',
+  assignments: [
+    { department: 'Sales Department', role: 'Sales Employee', roleKey: 'sales_employee', permissions: ['sales.quotation'] },
+    { department: 'Purchase Department', role: 'Purchase Employee', roleKey: 'purchase_employee', permissions: vendorFollowupPermissions }
+  ]
+}));
+assert.equal(hasClientPermission('vendor_quotation.revision.request'), true, 'Purchase selection applies the selected Purchase assignment permissions');
+assert.equal(hasClientPermission('vendor_enquiry.followup.create'), true, 'Purchase selection permits alternate-vendor follow-up');
+assert.equal(hasClientPermission('vendor_quotation.approve'), false, 'Purchase selection does not gain Vendor Quotation approval');
 
 console.log('Department-scoped role permission synchronization checks passed.');
