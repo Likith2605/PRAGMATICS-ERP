@@ -119,7 +119,7 @@ const SalesRegisterPage = () => {
         summaryCards={(rs) => [
           { label: 'Total Invoices', value: rs.length, color: '#0369a1', bg: '#f0f9ff' },
           { label: 'Total Sales (₹)', value: `₹ ${inr(rs.reduce((sum, row) => sum + row.total, 0))}`, color: '#0f172a', bg: '#f8fafc' },
-          { label: 'Total Received (₹)', value: `₹ ${inr(rs.reduce((sum, row) => sum + row.paid, 0))}`, color: '#166534', bg: '#f0fdf4' },
+          { label: 'Advance Applied (₹)', value: `₹ ${inr(rs.reduce((sum, row) => sum + row.paid, 0))}`, color: '#166534', bg: '#f0fdf4' },
           { label: 'Total Outstanding (₹)', value: `₹ ${inr(rs.reduce((sum, row) => sum + row.outstanding, 0))}`, color: '#b91c1c', bg: '#fef2f2' }
         ]}
         columns={[
@@ -132,7 +132,7 @@ const SalesRegisterPage = () => {
           { key: 'taxableAmount', label: 'Taxable (₹)', align: 'right', render: (r) => inr(r.taxableAmount) },
           { key: 'gst', label: 'GST (₹)', align: 'right', render: (r) => inr(r.gst) },
           { key: 'total', label: 'Total (₹)', align: 'right', render: (r) => inr(r.total) },
-          { key: 'paid', label: 'Paid (₹)', align: 'right', render: (r) => inr(r.paid) },
+          { key: 'paid', label: 'Advance Applied (₹)', align: 'right', render: (r) => inr(r.paid) },
           { key: 'outstanding', label: 'Outstanding (₹)', align: 'right', render: (r) => inr(r.outstanding) }
         ]}
         rows={rows}

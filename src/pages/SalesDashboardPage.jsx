@@ -1,65 +1,45 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
+import {
+  ClipboardCheck,
+  FilePlus2,
+  FileText,
+  ReceiptText,
+  Truck
+} from 'lucide-react';
 import { hasAnyPermission } from '../utils/permissions.js';
 import { listEnquiries } from '../services/enquiryApi.js';
 import { listQuotations } from '../services/quotationApi.js';
 import { getCustomerPurchaseOrders } from '../services/customerPurchaseOrderApi.js';
 import { listSalesOrders } from '../services/salesOrderApi.js';
-import { listDeliveryChallans } from '../services/deliveryChallanApi.js';
+import { listDeliveryChallanReferences } from '../services/deliveryChallanApi.js';
 import { listCustomerInvoices } from '../services/customerInvoiceApi.js';
 import {
   buildSalesDashboardRecords,
-  filterSalesDashboardRecords,
   getSalesDashboardActivities,
-  getSalesDashboardPendingActions,
-  getSalesDashboardStatuses,
-  getSalesDashboardSummary
+  getSalesDashboardPendingActions
 } from '../utils/salesDashboard.js';
 import './sales-dashboard.css';
-
-const PAGE_SIZE = 10;
-
-const TableSection = ({ title, columns, rows, emptyMessage, error }) => {
-  const [page, setPage] = useState(0);
-  const pageCount = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
-  const visibleRows = rows.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
-
-  useEffect(() => setPage(0), [rows]);
-
-  return (
-    <section className="content-block sales-dashboard-section">
-      <h2>{title}</h2>
-      {error && <p className="sales-dashboard-error" role="alert">{error}</p>}
-      <div className="history-table-wrapper">
-        <table className="history-table sales-table">
-          <thead><tr>{columns.map((column) => <th key={column.label}>{column.label}</th>)}</tr></thead>
-          <tbody>
-            {visibleRows.length ? visibleRows.map((row, index) => (
-              <tr key={`${row.kind || title}-${row.reference || row.activity || index}`}>
-                {columns.map((column) => (
-                  <td key={column.label}>{column.render ? column.render(row) : (row[column.key] || '—')}</td>
-                ))}
-              </tr>
-            )) : <tr><td colSpan={columns.length} className="no-history-row">{error ? 'Data could not be loaded.' : emptyMessage}</td></tr>}
-          </tbody>
-        </table>
-      </div>
-      {rows.length > PAGE_SIZE && (
-        <div className="sales-pagination">
-          <span>Showing {page * PAGE_SIZE + 1}–{Math.min((page + 1) * PAGE_SIZE, rows.length)} of {rows.length}</span>
-          <div>
-            <button type="button" className="button-small button-secondary" disabled={page === 0} onClick={() => setPage((current) => current - 1)}>Previous</button>
-            <button type="button" className="button-small button-secondary" disabled={page + 1 >= pageCount} onClick={() => setPage((current) => current + 1)}>Next</button>
-          </div>
-        </div>
-      )}
-    </section>
-  );
-};
 
 const displayStatus = (status) => status
   ? <span className={`status-badge st-${String(status).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}`}>{status}</span>
   : '—';
+
+const formatDate = (value) => {
+  const text = String(value || '').trim();
+  if (!text) return '—';
+  const day = text.slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(day) ? `${day.slice(8, 10)}-${day.slice(5, 7)}-${day.slice(0, 4)}` : text;
+};
+
+const KPI_STAGES = [
+  { key: 'enquiries', label: 'Customer Enquiries', path: '/project-request', icon: FilePlus2 },
+  { key: 'quotations', label: 'Sales Quotations', path: '/quotation', icon: FileText },
+  { key: 'customerPOs', label: 'Customer Purchase Orders', path: '/customer-purchase-order', icon: ReceiptText },
+  { key: 'salesOrders', label: 'Sales Orders', path: '/sales-order', icon: ClipboardCheck },
+  { key: 'deliveryChallans', label: 'Delivery Challans', path: '/store/regular/delivery-challans', icon: Truck },
+  { key: 'customerInvoices', label: 'Customer Invoices', path: '/customer-invoice', icon: ReceiptText }
+];
 
 const SalesDashboardPage = () => {
   const navigate = useNavigate();
@@ -69,7 +49,6 @@ const SalesDashboardPage = () => {
   });
   const [errors, setErrors] = useState({});
   const [loading, setLoading] = useState(true);
-  const [filters, setFilters] = useState({ search: '', from: '', to: '', status: '' });
 
   useEffect(() => {
     let active = true;
@@ -78,7 +57,7 @@ const SalesDashboardPage = () => {
       { key: 'quotations', permission: 'sales.quotation', load: listQuotations },
       { key: 'customerPOs', permission: 'sales.customer_order', load: getCustomerPurchaseOrders },
       { key: 'salesOrders', permission: 'sales_order.view', load: listSalesOrders },
-      { key: 'deliveryChallans', permission: 'delivery.view', load: listDeliveryChallans },
+      { key: 'deliveryChallans', permission: 'delivery.status.view', load: listDeliveryChallanReferences },
       { key: 'customerInvoices', permission: 'invoice.view', load: listCustomerInvoices }
     ];
 
@@ -110,167 +89,138 @@ const SalesDashboardPage = () => {
     return () => { active = false; };
   }, [refreshKey]);
 
+  useEffect(() => {
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === 'visible') setRefreshKey((key) => key + 1);
+    };
+    window.addEventListener('focus', refreshWhenVisible);
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    return () => {
+      window.removeEventListener('focus', refreshWhenVisible);
+      document.removeEventListener('visibilitychange', refreshWhenVisible);
+    };
+  }, []);
+
   const dashboardRecords = useMemo(() => buildSalesDashboardRecords(data), [data]);
-  const filteredRecords = useMemo(() => Object.fromEntries(
-    Object.entries(dashboardRecords).map(([key, records]) => [key, filterSalesDashboardRecords(records, filters)])
-  ), [dashboardRecords, filters]);
-  const summary = useMemo(() => getSalesDashboardSummary(filteredRecords), [filteredRecords]);
-  const activities = useMemo(() => getSalesDashboardActivities(filteredRecords), [filteredRecords]);
-  const pendingActions = useMemo(() => getSalesDashboardPendingActions(filteredRecords), [filteredRecords]);
-  const statuses = useMemo(() => getSalesDashboardStatuses(dashboardRecords), [dashboardRecords]);
+  const activities = useMemo(() => getSalesDashboardActivities(dashboardRecords).slice(0, 5), [dashboardRecords]);
+  const pendingActions = useMemo(() => getSalesDashboardPendingActions(dashboardRecords).slice(0, 4), [dashboardRecords]);
+  const errorMessages = Object.values(errors);
 
-  const openRecord = (record) => navigate(record.path, { state: record.state });
-  const setFilter = (key, value) => setFilters((current) => ({ ...current, [key]: value }));
-
-  const quickActions = [
-    { label: 'Create Customer Enquiry', path: '/project-request/new', permission: 'sales.enquiry' },
-    { label: 'Create Quotation', path: '/quotation', permission: 'sales.quotation' },
-    { label: 'Customer Purchase Order', path: '/customer-purchase-order', permission: 'sales.customer_order' },
-    { label: 'Create Sales Order', path: '/sales-order', permission: 'sales_order.view' },
-    { label: 'Create Delivery Challan', path: '/delivery-challan', permission: 'delivery.view' },
-    { label: 'Create Customer Invoice', path: '/customer-invoice', permission: 'invoice.view' }
-  ].filter((action) => hasAnyPermission(action.permission));
-
-  const actionColumn = { label: 'Action', render: (row) => (
-    <button type="button" className="button-small button-secondary" onClick={() => openRecord(row)}>Open</button>
-  ) };
-
-  const activityColumns = [
-    { label: 'Activity', key: 'kind' },
-    { label: 'Reference Number', key: 'reference' },
-    { label: 'Project ID', key: 'projectId' },
-    { label: 'Customer', key: 'customer' },
-    { label: 'Date', key: 'date' },
-    { label: 'Current Status', render: (row) => displayStatus(row.status) },
-    actionColumn
-  ];
-
-  const pendingColumns = [
-    { label: 'Activity', key: 'kind' },
-    { label: 'Reference Number', key: 'reference' },
-    { label: 'Project ID', key: 'projectId' },
-    { label: 'Customer', key: 'customer' },
-    { label: 'Date', key: 'date' },
-    { label: 'Current Status', render: (row) => displayStatus(row.status) },
-    { label: 'Action', render: (row) => (
-      <button type="button" className="button-small button-secondary" onClick={() => openRecord(row)}>{row.actionLabel}</button>
-    ) }
-  ];
-
-  const summaryItems = [
-    ['Total Customer Enquiries', summary.enquiries],
-    ['Pending Quotations', summary.pendingQuotations],
-    ['Customer POs Received', summary.customerPOs],
-    ['Total Sales Orders', summary.salesOrders],
-    ['Pending Dispatch', summary.pendingDispatch],
-    ['Pending Invoices', summary.pendingInvoices]
-  ];
+  const openRecord = (record) => {
+    if (record?.path) navigate(record.path, { state: record.state });
+  };
 
   return (
     <div className="page-section sales-dashboard">
       <div className="page-header sales-dashboard-header">
-        <div><h1>Sales Dashboard</h1><p className="page-description">Monitor the complete Sales workflow from enquiry through customer invoice.</p></div>
-        <button type="button" className="button-secondary sales-refresh" onClick={() => setRefreshKey((key) => key + 1)}>Refresh</button>
+        <div>
+          <h1>Sales Dashboard</h1>
+          <p className="page-description">Live Sales workflow from customer enquiry through customer invoice.</p>
+        </div>
+        <button type="button" className="button-secondary sales-refresh" onClick={() => setRefreshKey((key) => key + 1)}>
+          Refresh
+        </button>
       </div>
 
-      <section className="content-block sales-dashboard-filters" aria-label="Dashboard filters">
-        <label>Search by project, customer or document
-          <input type="search" value={filters.search} onChange={(event) => setFilter('search', event.target.value)} placeholder="Project ID, customer, reference..." />
-        </label>
-        <label>From date
-          <input type="date" value={filters.from} onChange={(event) => setFilter('from', event.target.value)} />
-        </label>
-        <label>To date
-          <input type="date" value={filters.to} onChange={(event) => setFilter('to', event.target.value)} />
-        </label>
-        <label>Status
-          <select value={filters.status} onChange={(event) => setFilter('status', event.target.value)}>
-            <option value="">All statuses</option>
-            {statuses.map((status) => <option key={status} value={status}>{status}</option>)}
-          </select>
-        </label>
-      </section>
-
-      {loading && <div role="status" className="content-block">Loading dashboard data from PostgreSQL...</div>}
-
-      <section className="content-block sales-dashboard-summary" aria-labelledby="sales-dashboard-summary">
-        <h2 id="sales-dashboard-summary">Sales Summary</h2>
-        <div className="sales-summary-grid">
-          {summaryItems.map(([label, count]) => <div className="sales-summary-item" key={label}><span>{label}</span><strong>{count.toLocaleString('en-IN')}</strong></div>)}
+      {errorMessages.length > 0 && (
+        <div className="sales-dashboard-notice" role="alert">
+          <strong>Some Sales data could not be loaded.</strong>
+          <span>{errorMessages.join(' ')}</span>
         </div>
+      )}
+
+      <section className="sales-summary-grid sales-kpi-grid" aria-label="Sales workflow stages">
+        {KPI_STAGES.map((stage, index) => {
+          const Icon = stage.icon;
+          const count = dashboardRecords[stage.key]?.length || 0;
+          return (
+            <Link
+              key={stage.key}
+              to={stage.path}
+              className={`sales-summary-item sales-kpi-card sales-kpi-card-${index + 1}`}
+              title={`Open ${stage.label}`}
+            >
+              <span className="sales-kpi-icon" aria-hidden="true"><Icon size={17} strokeWidth={1.9} /></span>
+              <span className="sales-kpi-copy">
+                <span className="sales-kpi-label">{stage.label}</span>
+                <strong>{loading ? '…' : count.toLocaleString('en-IN')}</strong>
+              </span>
+            </Link>
+          );
+        })}
       </section>
 
-      <TableSection title="Customer Enquiries" columns={[
-        { label: 'Enquiry Number', key: 'reference' },
-        { label: 'Project ID', key: 'projectId' },
-        { label: 'Customer / Company', key: 'customer' },
-        { label: 'Enquiry Date', key: 'date' },
-        { label: 'Status', render: (row) => displayStatus(row.status) },
-        actionColumn
-      ]} rows={filteredRecords.enquiries} emptyMessage="No customer enquiries found." error={errors.enquiries} />
-
-      <TableSection title="Sales Quotations" columns={[
-        { label: 'Quotation Reference', key: 'reference' },
-        { label: 'Project ID', key: 'projectId' },
-        { label: 'Customer / Company', key: 'customer' },
-        { label: 'Quotation Date', key: 'date' },
-        { label: 'Quotation Value', key: 'amount' },
-        { label: 'Status', render: (row) => displayStatus(row.status) },
-        actionColumn
-      ]} rows={filteredRecords.quotations} emptyMessage="No sales quotations found." error={errors.quotations} />
-
-      <TableSection title="Customer Purchase Orders" columns={[
-        { label: 'Customer PO Number', key: 'reference' },
-        { label: 'Project ID', key: 'projectId' },
-        { label: 'Customer / Company', key: 'customer' },
-        { label: 'PO Date', key: 'date' },
-        { label: 'PO Value', key: 'amount' },
-        { label: 'Status', render: (row) => displayStatus(row.status) },
-        actionColumn
-      ]} rows={filteredRecords.customerPOs} emptyMessage="No customer purchase orders found." error={errors.customerPOs} />
-
-      <TableSection title="Sales Orders" columns={[
-        { label: 'Sales Order Number', key: 'reference' },
-        { label: 'Project ID', key: 'projectId' },
-        { label: 'Customer / Company', key: 'customer' },
-        { label: 'Customer PO Number', render: (row) => row.payload.soDetails?.customerPoNumber || '—' },
-        { label: 'Quotation Reference', render: (row) => row.payload.soDetails?.quotationRef || '—' },
-        { label: 'Order Date', key: 'date' },
-        { label: 'Order Value', key: 'amount' },
-        { label: 'Status', render: (row) => displayStatus(row.status) },
-        actionColumn
-      ]} rows={filteredRecords.salesOrders} emptyMessage="No sales orders found." error={errors.salesOrders} />
-
-      <TableSection title="Delivery Challans" columns={[
-        { label: 'Delivery Challan Number', key: 'reference' },
-        { label: 'Project ID', key: 'projectId' },
-        { label: 'Customer / Company', key: 'customer' },
-        { label: 'Dispatch Date', key: 'date' },
-        { label: 'Status', render: (row) => displayStatus(row.status) },
-        actionColumn
-      ]} rows={filteredRecords.deliveryChallans} emptyMessage="No delivery challans found." error={errors.deliveryChallans} />
-
-      <TableSection title="Customer Invoices" columns={[
-        { label: 'Invoice Number', key: 'reference' },
-        { label: 'Project ID', key: 'projectId' },
-        { label: 'Customer / Company', key: 'customer' },
-        { label: 'Invoice Date', key: 'date' },
-        { label: 'Total Value', key: 'amount' },
-        { label: 'Status', render: (row) => displayStatus(row.status) },
-        actionColumn
-      ]} rows={filteredRecords.customerInvoices} emptyMessage="No customer invoices found." error={errors.customerInvoices} />
-
-      <TableSection title="Recent Sales Activities" columns={activityColumns} rows={activities} emptyMessage="No sales activities found." />
-      <TableSection title="Pending Actions" columns={pendingColumns} rows={pendingActions} emptyMessage="No pending Sales actions." />
-
-      {quickActions.length > 0 && (
-        <section className="content-block sales-dashboard-quick-actions">
-          <h2>Quick Actions</h2>
-          <div className="sales-quick-action-list">
-            {quickActions.map((action) => <button key={action.label} type="button" className="button-secondary" onClick={() => navigate(action.path)}>{action.label}</button>)}
+      <div className="sales-dashboard-columns">
+        <section className="content-block sales-dashboard-panel" aria-labelledby="sales-pending-actions">
+          <div className="sales-panel-head">
+            <div>
+              <h2 id="sales-pending-actions">Pending Actions</h2>
+              <p>Records that need a follow-up, approval, dispatch or invoice.</p>
+            </div>
+            <span className="sales-panel-count">{pendingActions.length}</span>
           </div>
+          {pendingActions.length === 0 ? (
+            <p className="sales-panel-empty">{loading ? 'Loading pending actions…' : 'No pending Sales actions.'}</p>
+          ) : (
+            <div className="history-table-wrapper sales-compact-table">
+              <table className="history-table sales-table">
+                <thead>
+                  <tr><th>Reference</th><th>Customer</th><th>Status</th><th>Action</th></tr>
+                </thead>
+                <tbody>
+                  {pendingActions.map((row, index) => (
+                    <tr key={`${row.kind}-${row.reference}-${index}`}>
+                      <td>
+                        <strong>{row.reference || '—'}</strong>
+                        <span className="sales-row-meta">{row.kind}</span>
+                      </td>
+                      <td>{row.customer || '—'}</td>
+                      <td>{displayStatus(row.status)}</td>
+                      <td>
+                        <button type="button" className="button-small button-secondary" onClick={() => openRecord(row)}>
+                          {row.actionLabel || 'Open'}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </section>
-      )}
+
+        <section className="content-block sales-dashboard-panel" aria-labelledby="sales-recent-activity">
+          <div className="sales-panel-head">
+            <div>
+              <h2 id="sales-recent-activity">Recent Sales Activity</h2>
+              <p>Latest five Sales records across all workflow stages.</p>
+            </div>
+            <Link className="sales-view-all" to="/project-request">View All</Link>
+          </div>
+          {activities.length === 0 ? (
+            <p className="sales-panel-empty">{loading ? 'Loading recent activity…' : 'No Sales activity found.'}</p>
+          ) : (
+            <div className="history-table-wrapper sales-compact-table">
+              <table className="history-table sales-table">
+                <thead>
+                  <tr><th>Activity</th><th>Reference</th><th>Customer</th><th>Date</th><th>Status</th></tr>
+                </thead>
+                <tbody>
+                  {activities.map((row, index) => (
+                    <tr key={`${row.kind}-${row.reference}-${index}`}>
+                      <td>{row.kind || '—'}</td>
+                      <td><strong>{row.reference || '—'}</strong></td>
+                      <td>{row.customer || '—'}</td>
+                      <td>{formatDate(row.date)}</td>
+                      <td>{displayStatus(row.status)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      </div>
     </div>
   );
 };

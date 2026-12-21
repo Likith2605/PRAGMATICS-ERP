@@ -87,8 +87,8 @@ export const buildSalesDashboardRecords = ({
       projectId: record?.projectId || details.projectId,
       date: details.dispatchDate || record?.date || details.dcDate || details.challanDate,
       status: record?.status || details.challanStatus,
-      path: '/delivery-challan',
-      state: { viewChallan: payload }
+      path: null,
+      state: null
     });
   }),
   customerInvoices: customerInvoices.map((record) => {
@@ -148,7 +148,7 @@ export const getSalesDashboardPendingActions = (records) => [
   ...records.quotations.filter((record) => record.status === 'Pending').map((record) => ({ ...record, actionLabel: 'Follow up' })),
   ...records.customerPOs.filter((record) => record.status === 'Received').map((record) => ({ ...record, actionLabel: 'Process' })),
   ...records.salesOrders.filter((record) => record.status === 'Ready for Dispatch').map((record) => ({ ...record, actionLabel: 'Dispatch' })),
-  ...records.deliveryChallans.filter((challan) => isUnbilledChallan(challan, records.customerInvoices)).map((record) => ({
+  ...records.deliveryChallans.filter((challan) => Array.isArray(challan.payload?.items) && isUnbilledChallan(challan, records.customerInvoices)).map((record) => ({
     ...record,
     path: '/customer-invoice',
     state: { fromDeliveryChallan: true, deliveryChallan: record.payload },

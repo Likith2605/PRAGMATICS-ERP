@@ -5,7 +5,6 @@ import { NEUTRAL_LOGO_DATA_URI as defaultLogoUrl } from '../utils/companyBrandin
 import { useCompanyBranding } from '../utils/companyBranding.js';
 import { viewDrawingFile, getBlobUrlFromDataUrl } from '../utils/fileViewer';
 import { enrichCustomerDetails } from '../utils/customerMaster.js';
-import { isAdmin } from '../utils/auth.js';
 import AddableSelect from '../components/AddableSelect.jsx';
 import { DEFAULT_UNITS } from '../utils/addableMasters.js';
 import { saveAllDrawings, getDrawing, deleteAllDrawings } from '../utils/drawingStorage.js';
@@ -16,8 +15,12 @@ import { createEnquiry, listEnquiries, updateEnquiry } from '../services/enquiry
 import { listQuotations } from '../services/quotationApi.js';
 import { validateDrawingFileMetadata } from '../../shared/drawingFileValidation.js';
 import { getStateFromGstin } from '../constants/gstStateCodes.js';
+import CountryCodePhoneInput from '../components/CountryCodePhoneInput.jsx';
+import { formatCustomerPhone } from '../../shared/customerPhone.js';
+import { validateCustomerPhone } from '../../shared/customerPhone.js';
 
 const createEmptyItem = () => ({
+  itemPartNo: '',
   itemName: '',
   drawingNo: '',
   drawingFileId: '',
@@ -25,10 +28,15 @@ const createEmptyItem = () => ({
   drawingDataUrl: '',
   drawingSource: 'none',
   materialSpec: '',
-  quantity: 1,
+  quantity: '',
   unit: 'Nos',
   notes: ''
 });
+
+const CUSTOMER_SNAPSHOT_FIELDS = ['customerName', 'companyName', 'phone', 'countryCode', 'nationalNumber', 'countryIso', 'email', 'gstin', 'state', 'address'];
+const customerSnapshot = (source = {}) => Object.fromEntries(
+  CUSTOMER_SNAPSHOT_FIELDS.map((field) => [field, String(source[field] || '')])
+);
 
 const AddProjectRequestPage = () => {
   const { logoUrl, companyName: brandName, company: brandCompany } = useCompanyBranding(defaultLogoUrl);
@@ -44,9 +52,11 @@ const AddProjectRequestPage = () => {
   const [form, setForm] = useState(() => {
     if (isEdit && editProject) {
       return {
+        customerId: editProject.customerId || '',
         customerName: editProject.customerName || '',
         companyName: editProject.companyName || '',
         phone: editProject.phone || '',
+        countryCode: editProject.countryCode || '', nationalNumber: editProject.nationalNumber || '', countryIso: editProject.countryIso || '',
         email: editProject.email || '',
         gstin: editProject.gstin || '',
         state: editProject.state || getStateFromGstin(editProject.gstin),
@@ -55,14 +65,16 @@ const AddProjectRequestPage = () => {
         address: editProject.address || '',
         engineeringNotes: editProject.engineeringNotes || '',
         items: editProject.items && editProject.items.length > 0
-          ? editProject.items.map((item) => ({ ...item, drawingDataUrl: '', drawingSource: 'server' }))
+          ? editProject.items.map((item) => ({ ...item, quantity: item.quantity ?? '', drawingDataUrl: '', drawingSource: 'server' }))
           : [createEmptyItem()]
       };
     }
     return {
+      customerId: '',
       customerName: '',
       companyName: '',
       phone: '',
+      countryCode: '+91', nationalNumber: '', countryIso: 'IN',
       email: '',
       gstin: '',
       state: '',
@@ -94,7 +106,9 @@ const AddProjectRequestPage = () => {
   const [customerSelectedMode, setCustomerSelectedMode] = useState(
     isEdit || form.customerName || form.companyName ? 'existing' : ''
   );
-  const [lockedCustomerFields, setLockedCustomerFields] = useState({});
+  const [selectedCustomerSnapshot, setSelectedCustomerSnapshot] = useState(() =>
+    isEdit ? customerSnapshot(form) : null
+  );
   const [showCustomerModal, setShowCustomerModal] = useState(false);
 
   // Load customer masters and historical customer details from PostgreSQL.
@@ -107,9 +121,11 @@ const AddProjectRequestPage = () => {
         const key = (customer.companyName || customer.customerName || '').trim().toLowerCase();
         if (key && !customersMap.has(key)) customersMap.set(key, {
           key,
+          id: customer.id || '',
           customerName: customer.customerName || '',
           companyName: customer.companyName || '',
           phone: customer.phone || '',
+          countryCode: customer.countryCode || '', nationalNumber: customer.nationalNumber || '', countryIso: customer.countryIso || '',
           email: customer.email || '',
           gstin: customer.gstin || '',
           state: customer.state || getStateFromGstin(customer.gstin),
@@ -128,6 +144,7 @@ const AddProjectRequestPage = () => {
               customerName: enriched.customerName || p.customerName || '',
               companyName: enriched.companyName || p.companyName || p.customerName || '',
               phone: enriched.phone || p.phone || '',
+              countryCode: p.countryCode || p.country_code || '', nationalNumber: p.nationalNumber || p.national_number || '', countryIso: p.countryIso || p.country_iso || '',
               email: enriched.email || p.email || '',
               gstin: enriched.gstin || p.gstin || '',
               state: p.state || getStateFromGstin(enriched.gstin || p.gstin),
@@ -149,6 +166,7 @@ const AddProjectRequestPage = () => {
               customerName: enriched.customerName || c.customerName || '',
               companyName: enriched.companyName || c.companyName || c.customerName || '',
               phone: enriched.phone || c.contactNumber || c.phone || '',
+              countryCode: c.countryCode || c.country_code || '', nationalNumber: c.nationalNumber || c.national_number || '', countryIso: c.countryIso || c.country_iso || '',
               email: enriched.email || c.email || '',
               gstin: enriched.gstin || c.gstNumber || c.gstin || '',
               state: c.state || getStateFromGstin(enriched.gstin || c.gstNumber || c.gstin),
@@ -164,6 +182,10 @@ const AddProjectRequestPage = () => {
       );
 
       setExistingCustomers(sortedCustomers);
+      if (isEdit && editProject) {
+        const currentKey = String(editProject.companyName || editProject.customerName || '').trim().toLowerCase();
+        if (customersMap.has(currentKey)) setSelectedCustomerKey(currentKey);
+      }
     } catch (err) {
       setError(`Customer data could not be loaded from PostgreSQL: ${err.message}`);
     } })();
@@ -192,38 +214,40 @@ const AddProjectRequestPage = () => {
   }, [isEdit, editProject]);
 
   const handleSelectCustomer = (key) => {
-    setSelectedCustomerKey(key);
+    if (key === selectedCustomerKey) return;
+    const hasUnsavedCustomerEdits = selectedCustomerSnapshot && CUSTOMER_SNAPSHOT_FIELDS.some(
+      (field) => String(form[field] || '') !== selectedCustomerSnapshot[field]
+    );
+    if (hasUnsavedCustomerEdits && !window.confirm('Discard the unsaved customer detail edits and load the selected customer?')) return;
     if (!key) {
+      setSelectedCustomerKey('');
       setCustomerSelectedMode('');
-      setLockedCustomerFields({});
       return;
     }
-    setCustomerSelectedMode('existing');
     const match = existingCustomers.find((c) => c.key === key);
-    if (match) {
-      setForm((prev) => ({
-        ...prev,
-        customerName: match.customerName || '',
-        companyName: match.companyName || '',
-        phone: match.phone || '',
-        email: match.email || '',
-        gstin: match.gstin || '',
-        state: match.state || getStateFromGstin(match.gstin),
-        address: match.address || ''
-      }));
-      setLockedCustomerFields({
-        customerName: Boolean(match.customerName?.trim()),
-        companyName: Boolean(match.companyName?.trim()),
-        phone: Boolean(match.phone?.trim()),
-        email: Boolean(match.email?.trim()),
-        gstin: Boolean(match.gstin?.trim()),
-        state: Boolean(match.state?.trim() || getStateFromGstin(match.gstin)),
-        address: Boolean(match.address?.trim())
-      });
-    }
+    if (!match) return;
+    const nextCustomer = {
+      customerId: match.id || '',
+      customerName: match.customerName || '',
+      companyName: match.companyName || '',
+      phone: match.phone || '',
+      countryCode: match.countryCode || '', nationalNumber: match.nationalNumber || '', countryIso: match.countryIso || '',
+      email: match.email || '',
+      gstin: match.gstin || '',
+      state: match.state || getStateFromGstin(match.gstin),
+      address: match.address || ''
+    };
+    setSelectedCustomerKey(key);
+    setCustomerSelectedMode('existing');
+    setSelectedCustomerSnapshot(customerSnapshot(nextCustomer));
+    setForm((prev) => ({ ...prev, ...nextCustomer }));
   };
 
   const handleAddNewCustomer = () => {
+    const hasUnsavedCustomerEdits = selectedCustomerSnapshot && CUSTOMER_SNAPSHOT_FIELDS.some(
+      (field) => String(form[field] || '') !== selectedCustomerSnapshot[field]
+    );
+    if (hasUnsavedCustomerEdits && !window.confirm('Discard the unsaved customer detail edits before adding a different customer?')) return;
     setShowCustomerModal(true);
   };
 
@@ -231,9 +255,11 @@ const AddProjectRequestPage = () => {
     const key = (customer.companyName || customer.customerName).trim().toLowerCase();
     const record = {
       key,
+      id: customer.id || '',
       customerName: customer.customerName,
       companyName: customer.companyName,
       phone: customer.phone,
+      countryCode: customer.countryCode || '', nationalNumber: customer.nationalNumber || '', countryIso: customer.countryIso || '',
       email: customer.email,
       gstin: customer.gstin,
       state: customer.state || getStateFromGstin(customer.gstin),
@@ -242,8 +268,19 @@ const AddProjectRequestPage = () => {
     setExistingCustomers((current) => [record, ...current.filter((entry) => entry.key !== key)]);
     setSelectedCustomerKey(key);
     setCustomerSelectedMode('existing');
-    setLockedCustomerFields({});
-    setForm((previous) => ({ ...previous, ...record }));
+    setSelectedCustomerSnapshot(customerSnapshot(record));
+    setForm((previous) => ({
+      ...previous,
+      customerId: record.id,
+      customerName: record.customerName,
+      companyName: record.companyName,
+      phone: record.phone,
+      countryCode: record.countryCode, nationalNumber: record.nationalNumber, countryIso: record.countryIso,
+      email: record.email,
+      gstin: record.gstin,
+      state: record.state,
+      address: record.address
+    }));
   };
 
 
@@ -337,7 +374,7 @@ const AddProjectRequestPage = () => {
   const removeItem = (index) => {
     setForm((current) => ({
       ...current,
-      items: current.items.length === 1 ? current.items : current.items.filter((_, itemIndex) => itemIndex !== index)
+      items: current.items.filter((_, itemIndex) => itemIndex !== index)
     }));
   };
 
@@ -349,28 +386,28 @@ const AddProjectRequestPage = () => {
       setError('Please enter all customer and project details.');
       return;
     }
+    const phoneError = validateCustomerPhone(form);
+    if (phoneError) { setError(phoneError); return; }
 
-    const validItems = form.items.filter((item) => item.itemName.trim() && Number(item.quantity) > 0);
-    if (validItems.length === 0) {
-      setError('Please add at least one item with a valid quantity.');
-      return;
-    }
-
-    const sanitizedItems = validItems.map((item) => ({
-      itemName: item.itemName.trim(),
-      drawingNo: item.drawingNo.trim(),
+    const enquiryItems = form.items;
+    const sanitizedItems = enquiryItems.map((item) => ({
+      itemPartNo: String(item.itemPartNo || '').trim(),
+      itemName: String(item.itemName || '').trim(),
+      drawingNo: String(item.drawingNo || '').trim(),
       drawingFileId: item.drawingFileId || '',
       drawingFileName: item.drawingFileName || '',
-      materialSpec: item.materialSpec.trim(),
-      quantity: Number(item.quantity),
+      materialSpec: String(item.materialSpec || '').trim(),
+      quantity: item.quantity === '' || item.quantity == null ? null : Number(item.quantity),
       unit: item.unit || 'Nos',
-      notes: item.notes.trim()
+      notes: String(item.notes || '').trim()
     }));
 
     const project = {
+      customerId: form.customerId || '',
       customerName: form.customerName.trim(),
       companyName: form.companyName.trim(),
       phone: form.phone.trim(),
+      countryCode: form.countryCode || '', nationalNumber: form.nationalNumber || '', countryIso: form.countryIso || '',
       email: form.email.trim(),
       gstin: form.gstin.trim(),
       state: form.state.trim() || getStateFromGstin(form.gstin),
@@ -384,7 +421,7 @@ const AddProjectRequestPage = () => {
 
     let recordConfirmed = false;
     try {
-      const drawItems = validItems.map((item, i) => ({
+      const drawItems = enquiryItems.map((item, i) => ({
         ...sanitizedItems[i],
         drawingDataUrl: item.drawingDataUrl || ''
       }));
@@ -535,11 +572,6 @@ const AddProjectRequestPage = () => {
                 <input
                   value={form.customerName}
                   onChange={(e) => updateField('customerName', e.target.value)}
-                  readOnly={!isAdmin() && lockedCustomerFields.customerName}
-                  style={{
-                    background: !isAdmin() && lockedCustomerFields.customerName ? '#f1f5f9' : '#ffffff',
-                    cursor: !isAdmin() && lockedCustomerFields.customerName ? 'not-allowed' : 'text'
-                  }}
                   required
                 />
               </label>
@@ -548,11 +580,6 @@ const AddProjectRequestPage = () => {
                 <input
                   value={form.companyName}
                   onChange={(e) => updateField('companyName', e.target.value)}
-                  readOnly={!isAdmin() && lockedCustomerFields.companyName}
-                  style={{
-                    background: !isAdmin() && lockedCustomerFields.companyName ? '#f1f5f9' : '#ffffff',
-                    cursor: !isAdmin() && lockedCustomerFields.companyName ? 'not-allowed' : 'text'
-                  }}
                   required
                 />
               </label>
@@ -561,36 +588,18 @@ const AddProjectRequestPage = () => {
                 <input
                   value={form.gstin}
                   onChange={(e) => updateField('gstin', e.target.value.toUpperCase())}
-                  readOnly={!isAdmin() && lockedCustomerFields.gstin}
-                  style={{
-                    background: !isAdmin() && lockedCustomerFields.gstin ? '#f1f5f9' : '#ffffff',
-                    cursor: !isAdmin() && lockedCustomerFields.gstin ? 'not-allowed' : 'text'
-                  }}
                 />
               </label>
-              <label className="form-field">
+              <div className="form-field">
                 <span>Phone / Mobile</span>
-                <input
-                  value={form.phone}
-                  onChange={(e) => updateField('phone', e.target.value)}
-                  readOnly={!isAdmin() && lockedCustomerFields.phone}
-                  style={{
-                    background: !isAdmin() && lockedCustomerFields.phone ? '#f1f5f9' : '#ffffff',
-                    cursor: !isAdmin() && lockedCustomerFields.phone ? 'not-allowed' : 'text'
-                  }}
-                />
-              </label>
+                <CountryCodePhoneInput value={form} onChange={(phone) => setForm((current) => ({ ...current, ...phone, phone: phone.phone || formatCustomerPhone(phone) }))} idPrefix="project-request-customer-phone" />
+              </div>
               <label className="form-field">
                 <span>Email Address</span>
                 <input
                   type="email"
                   value={form.email}
                   onChange={(e) => updateField('email', e.target.value)}
-                  readOnly={!isAdmin() && lockedCustomerFields.email}
-                  style={{
-                    background: !isAdmin() && lockedCustomerFields.email ? '#f1f5f9' : '#ffffff',
-                    cursor: !isAdmin() && lockedCustomerFields.email ? 'not-allowed' : 'text'
-                  }}
                 />
               </label>
               <label className="form-field">
@@ -598,11 +607,6 @@ const AddProjectRequestPage = () => {
                 <input
                   value={form.state}
                   onChange={(e) => updateField('state', e.target.value)}
-                  readOnly={!isAdmin() && lockedCustomerFields.state}
-                  style={{
-                    background: !isAdmin() && lockedCustomerFields.state ? '#f1f5f9' : '#ffffff',
-                    cursor: !isAdmin() && lockedCustomerFields.state ? 'not-allowed' : 'text'
-                  }}
                 />
               </label>
               <label className="form-field">
@@ -623,7 +627,7 @@ const AddProjectRequestPage = () => {
                 />
               </label>
               <label className="form-field full-width">
-                <span>Plant / Delivery Address <b>*</b></span>
+                <span>Address <b>*</b></span>
                 <textarea
                   rows="3"
                   style={{
@@ -632,12 +636,9 @@ const AddProjectRequestPage = () => {
                     fontSize: '13.5px',
                     padding: '9px 12px',
                     resize: 'vertical',
-                    background: !isAdmin() && lockedCustomerFields.address ? '#f1f5f9' : '#ffffff',
-                    cursor: !isAdmin() && lockedCustomerFields.address ? 'not-allowed' : 'text'
                   }}
                   value={form.address}
                   onChange={(e) => updateField('address', e.target.value)}
-                  readOnly={!isAdmin() && lockedCustomerFields.address}
                   required
                 />
               </label>
@@ -665,7 +666,7 @@ const AddProjectRequestPage = () => {
                   borderRadius: '10px',
                   padding: '14px 16px',
                   display: 'grid',
-                  gridTemplateColumns: '1.8fr 2.5fr 1.6fr 0.8fr 100px auto',
+                  gridTemplateColumns: '1.8fr 1.4fr 2fr 0.8fr 100px 1.8fr auto',
                   gap: '12px',
                   alignItems: 'flex-start'
                 }}
@@ -766,31 +767,28 @@ const AddProjectRequestPage = () => {
                 </label>
 
                 <label className="form-field" style={{ margin: 0 }}>
-                  <span style={{ fontSize: '12px', fontWeight: 'bold', color: '#334155' }}>Item Description *</span>
+                  <span style={{ fontSize: '12px', fontWeight: 'bold', color: '#334155' }}>Item / Part No.</span>
+                  <input
+                    value={item.itemPartNo || ''}
+                    onChange={(e) => updateItem(index, 'itemPartNo', e.target.value)}
+                  />
+                </label>
+
+                <label className="form-field" style={{ margin: 0 }}>
+                  <span style={{ fontSize: '12px', fontWeight: 'bold', color: '#334155' }}>Item Description</span>
                   <input
                     value={item.itemName}
                     onChange={(e) => updateItem(index, 'itemName', e.target.value)}
-                    required
                   />
                 </label>
 
                 <label className="form-field" style={{ margin: 0 }}>
-                  <span style={{ fontSize: '12px', fontWeight: 'bold', color: '#334155' }}>Material Specification</span>
-                  <input
-                    value={item.materialSpec}
-                    onChange={(e) => updateItem(index, 'materialSpec', e.target.value)}
-                  />
-                </label>
-
-                <label className="form-field" style={{ margin: 0 }}>
-                  <span style={{ fontSize: '12px', fontWeight: 'bold', color: '#334155' }}>Qty *</span>
+                  <span style={{ fontSize: '12px', fontWeight: 'bold', color: '#334155' }}>Qty</span>
                   <input
                     type="number"
-                    min="1"
                     step="1"
-                    value={item.quantity}
+                    value={item.quantity ?? ''}
                     onChange={(e) => updateItem(index, 'quantity', e.target.value)}
-                    required
                   />
                 </label>
 
@@ -808,32 +806,36 @@ const AddProjectRequestPage = () => {
                   />
                 </label>
 
+                <label className="form-field" style={{ margin: 0 }}>
+                  <span style={{ fontSize: '12px', fontWeight: 'bold', color: '#334155' }}>Material Specification</span>
+                  <input
+                    value={item.materialSpec}
+                    onChange={(e) => updateItem(index, 'materialSpec', e.target.value)}
+                  />
+                </label>
+
                 <div style={{ display: 'flex', alignItems: 'center', height: '100%', paddingTop: '22px' }}>
-                  {form.items.length > 1 ? (
-                    <button
-                      type="button"
-                      onClick={() => removeItem(index)}
-                      title="Remove item"
-                      style={{
-                        background: '#fee2e2',
-                        color: '#991b1b',
-                        border: '1px solid #fca5a5',
-                        borderRadius: '6px',
-                        width: '32px',
-                        height: '36px',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        fontSize: '16px',
-                        cursor: 'pointer',
-                        fontWeight: 'bold'
-                      }}
-                    >
-                      ×
-                    </button>
-                  ) : (
-                    <div style={{ width: '32px' }}></div>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => removeItem(index)}
+                    title="Remove item"
+                    style={{
+                      background: '#fee2e2',
+                      color: '#991b1b',
+                      border: '1px solid #fca5a5',
+                      borderRadius: '6px',
+                      width: '32px',
+                      height: '36px',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      fontSize: '16px',
+                      cursor: 'pointer',
+                      fontWeight: 'bold'
+                    }}
+                  >
+                    ×
+                  </button>
                 </div>
               </div>
             ))}

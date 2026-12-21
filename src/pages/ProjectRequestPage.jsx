@@ -10,6 +10,7 @@ import RecordSearchBar from '../components/RecordSearchBar.jsx';
 import { filterProjectRequests } from '../utils/historySearch.js';
 import { deleteEnquiry, getEnquiry, listEnquiries } from '../services/enquiryApi.js';
 import { listQuotations } from '../services/quotationApi.js';
+import { formatCustomerPhone } from '../../shared/customerPhone.js';
 
 const ProjectRequestPage = () => {
   const { logoUrl, companyName: brandName, company: brandCompany } = useCompanyBranding(defaultLogoUrl);
@@ -111,6 +112,13 @@ const ProjectRequestPage = () => {
     if (routeProjectId) navigate('/project-request', { replace: true });
   };
 
+  const openDetails = (project) => {
+    setDetailError('');
+    setDetailLoading(false);
+    setSelectedProject(project);
+    navigate(`/project-request/${encodeURIComponent(project.projectId)}`);
+  };
+
   const filteredProjects = useMemo(() => {
     return filterProjectRequests(projects, search);
   }, [projects, search]);
@@ -142,7 +150,8 @@ const ProjectRequestPage = () => {
         fromProjectRequest: true,
         projectDetails: { ...project },
         items: project.items?.map((it) => ({
-          itemCode: it.drawingNo ? `PRAG-${it.drawingNo.replace(/[^a-zA-Z0-9]/g, '')}` : 'PRAG-001',
+          itemCode: it.itemPartNo || it.partNumber || it.drawingNo || '',
+          partNumber: it.itemPartNo || it.partNumber || it.drawingNo || '',
           itemName: it.itemName,
           drawingNo: it.drawingNo,
           materialSpec: it.materialSpec,
@@ -202,7 +211,6 @@ const ProjectRequestPage = () => {
           <div className="empty-state">
             <div className="empty-state-icon">+</div>
             <h3>No enquiries yet</h3>
-            <p>Create your first customer enquiry with drawing numbers and material specifications.</p>
             <button className="button-primary" onClick={() => navigate('/project-request/new')}>
               + Add New Enquiry
             </button>
@@ -287,7 +295,7 @@ const ProjectRequestPage = () => {
                           )}
                           <button
                             className="button-small"
-                            onClick={() => navigate(`/project-request/${encodeURIComponent(project.projectId)}`)}
+                            onClick={() => openDetails(project)}
                           >
                             View
                           </button>
@@ -323,7 +331,7 @@ const ProjectRequestPage = () => {
       {/* Project Details Modal */}
       {selectedProject && (
         <div className="template-modal-backdrop no-print" onMouseDown={closeDetails}>
-          <div className="template-modal" style={{ maxWidth: '650px' }} onMouseDown={(e) => e.stopPropagation()}>
+          <div className="template-modal" style={{ maxWidth: '760px', width: '94vw' }} onMouseDown={(e) => e.stopPropagation()}>
             <div className="template-modal-header">
               <div>
                 <h3>Project Request Details ({selectedProject.projectId})</h3>
@@ -336,7 +344,7 @@ const ProjectRequestPage = () => {
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginBottom: '14px', background: '#f8fafc', padding: '12px', borderRadius: '8px' }}>
                 <div><strong>Customer:</strong> {selectedProject.customerName}</div>
                 <div><strong>Company:</strong> {selectedProject.companyName}</div>
-                <div><strong>Phone:</strong> {selectedProject.phone || '-'}</div>
+                <div><strong>Phone:</strong> {formatCustomerPhone(selectedProject) || '-'}</div>
                 <div><strong>Email:</strong> {selectedProject.email || '-'}</div>
                 <div><strong>GSTIN:</strong> {selectedProject.gstin || '-'}</div>
                 <div><strong>Requested Date:</strong> {selectedProject.requestedDate || '-'}</div>
@@ -345,22 +353,23 @@ const ProjectRequestPage = () => {
               </div>
 
               <strong style={{ fontSize: '14px', color: '#0f172a' }}>Component Specifications:</strong>
-              <div style={{ marginTop: '8px', border: '1px solid #e2e8f0', borderRadius: '6px', overflow: 'hidden' }}>
-                <table className="history-table" style={{ margin: 0 }}>
+              <div style={{ marginTop: '8px', border: '1px solid #e2e8f0', borderRadius: '6px', overflowX: 'auto', maxWidth: '100%' }}>
+                <table className="history-table" style={{ margin: 0, minWidth: '700px' }}>
                   <thead>
                     <tr>
                       <th>SL.No</th>
-                      <th>Item Name</th>
+                      <th>Item / Part No.</th>
                       <th>Drawing No.</th>
                       <th>Material Spec</th>
                       <th>Qty</th>
+                      <th>Unit</th>
                     </tr>
                   </thead>
                   <tbody>
                     {selectedProject.items?.map((it, idx) => (
                       <tr key={idx}>
                         <td>{idx + 1}</td>
-                        <td><strong>{it.itemName}</strong></td>
+                        <td><strong>{it.itemPartNo || it.partNumber || it.drawingNo || '-'}</strong></td>
                         <td>
                           <span style={{ color: '#2563eb', fontWeight: 'bold' }}>{it.drawingNo || '-'}</span>
                           <div style={{ marginTop: '3px', color: '#475569' }}>
@@ -389,7 +398,12 @@ const ProjectRequestPage = () => {
                           )}
                         </td>
                         <td style={{ maxWidth: '240px', wordBreak: 'break-word', overflowWrap: 'anywhere' }}>{it.materialSpec || '-'}</td>
-                        <td><strong>{it.quantity} {it.unit}</strong></td>
+                        <td style={{ minWidth: '70px', textAlign: 'right' }}>
+                          <strong>{it.quantity === '' || it.quantity == null ? (it.qty === '' || it.qty == null ? '-' : it.qty) : it.quantity}</strong>
+                        </td>
+                        <td style={{ minWidth: '70px' }}>
+                          <strong>{String(it.unit ?? it.uom ?? '').trim() || '-'}</strong>
+                        </td>
                       </tr>
                     ))}
                   </tbody>

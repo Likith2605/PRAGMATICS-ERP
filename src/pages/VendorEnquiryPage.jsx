@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
+import * as XLSX from 'xlsx';
 import { NEUTRAL_LOGO_DATA_URI as defaultLogoUrl } from '../utils/companyBranding.js';
 import { useCompanyBranding } from '../utils/companyBranding.js';
 import { isAdmin } from '../utils/auth.js';
@@ -19,6 +20,10 @@ import { hasPendingEnquiryVendor } from '../utils/vendorQuotationVendor.js';
 import { getIndentReferenceDetails } from '../utils/indentReferenceDetails.js';
 import { createProcurementRecord, createVendorEnquiriesFromIndent, deleteProcurementRecord, getProcurementRecord, listProcurementRecords, reserveProcurementNumber, searchVendorEnquiryVendors, updateProcurementRecord } from '../services/procurementIntakeApi.js';
 import { listPurchaseRequestsApi } from '../services/purchaseRequestApi.js';
+import {
+  buildVendorEnquiryInviteTemplateWorkbook,
+  parseVendorEnquiryInviteWorkbook
+} from '../utils/vendorEnquiryInviteExcel.js';
 
 const STATUS_COLORS = {
   Draft: { bg: '#f1f5f9', color: '#475569' },
@@ -45,13 +50,14 @@ const toQuotationEnquiry = (enq) => ({
     materialId: it.materialId || '',
     materialName: it.materialName || '',
     unit: it.unit || 'Nos',
-    requiredQty: Number(it.allocatedQty) || Number(it.shortageQty) || Number(it.requiredQty) || 0,
-    shortageQty: Number(it.allocatedQty) || Number(it.shortageQty) || Number(it.requiredQty) || 0,
+    requiredQty: Number(it.enquiryQty) || Number(it.allocatedQty) || Number(it.shortageQty) || Number(it.requiredQty) || 0,
+    shortageQty: Number(it.enquiryQty) || Number(it.allocatedQty) || Number(it.shortageQty) || Number(it.requiredQty) || 0,
     allocatedQty: Number(it.allocatedQty) || Number(it.shortageQty) || Number(it.requiredQty) || 0,
     sourceLineNumber: it.sourceLineNumber,
     materialCode: it.materialCode || '',
     description: it.description || '',
-    specification: it.specification || ''
+    specification: it.specification || '',
+    hsnCode: it.hsnCode || it.hsn_code || ''
   }))
 });
 
@@ -63,10 +69,9 @@ const createVendorDraft = () => ({
   email: '',
   phone: '',
   termsOverride: '',
-  remarks: ''
+  remarks: '',
+  enquiryQuantities: {}
 });
-
-const createAllocationDraft = () => ({ id: crypto.randomUUID(), vendorKey: '', quantity: '' });
 
 const sameIndentItem = (left, right) => {
   const leftCode = String(left?.materialCode || left?.itemCode || '').trim().toLowerCase();
@@ -93,24 +98,236 @@ const findIndentItemIndex = (sourceItems, item, fallbackIndex) => {
   return sourceIndex;
 };
 
-const priorIndentAllocations = (indent, enquiries) => {
-  const sourceItems = indent.items || [];
-  const totals = new Array(sourceItems.length).fill(0);
-  let unmapped = false;
-  for (const enquiry of enquiries.filter((row) => row.indentNumber === indent.indentNumber && row.status !== 'Cancelled')) {
-    const lines = Array.isArray(enquiry.items) ? enquiry.items : [];
-    for (let index = 0; index < lines.length; index += 1) {
-      const line = lines[index];
-      const quantity = [line.allocatedQty, line.shortageQty, line.requiredQty, line.purchaseQty]
-        .map(Number)
-        .find((value) => Number.isFinite(value) && value > 0) || 0;
-      if (!quantity) continue;
-      const sourceIndex = findIndentItemIndex(sourceItems, line, index);
-      if (sourceIndex < 0) unmapped = true;
-      else totals[sourceIndex] += quantity;
-    }
-  }
-  return { totals, unmapped };
+const enquiryCoversVendorLine = (enquiry, indentNumber, vendorId, vendorName, sourceLineNumber, excludeNumber = '') => {
+  if (String(enquiry.enquiryNumber || '') === String(excludeNumber || '') ||
+      String(enquiry.indentNumber || '').toLowerCase() !== String(indentNumber || '').toLowerCase() ||
+      ['Cancelled'].includes(String(enquiry.status || ''))) return false;
+  const entry = enquiry.vendors?.[0] || {};
+  const currentId = String(enquiry.vendorId || entry.vendorId || entry.vendorMasterId || entry.seq || '').trim().toLowerCase();
+  const currentName = String(enquiry.vendorName || entry.name || entry.vendorName || '').trim().toLowerCase();
+  const wantedId = String(vendorId || '').trim().toLowerCase();
+  const wantedName = String(vendorName || '').trim().toLowerCase();
+  const sameVendor = wantedId && currentId ? wantedId === currentId : Boolean(wantedName && currentName === wantedName);
+  return sameVendor && (enquiry.items || []).some((item) => Number(item.sourceLineNumber || item.indentLineNumber) === Number(sourceLineNumber));
+};
+
+const VendorFormModal = ({
+  mode,
+  v,
+  items,
+  indentNumber,
+  enquiries,
+  editingEnquiryNumber,
+  onFieldChange,
+  onVendorSelect,
+  onQuantityChange,
+  onSave,
+  onCancel
+}) => {
+  const isEditingEnquiry = Boolean(editingEnquiryNumber);
+
+  useEffect(() => {
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') onCancel();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [onCancel]);
+
+  return (
+    <div
+      className="vendor-enquiry-modal-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onCancel();
+      }}
+    >
+      <section
+        className="vendor-enquiry-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="vendor-enquiry-modal-title"
+      >
+        <div className="vendor-enquiry-modal-header">
+          <div>
+            <h3 id="vendor-enquiry-modal-title">{mode === 'edit' ? 'Edit Vendor' : 'Add Vendor'}</h3>
+            <p>Enter vendor contact details and select the materials to request.</p>
+          </div>
+          <button type="button" className="button-secondary button-small" onClick={onCancel}>
+            Close
+          </button>
+        </div>
+
+        <div className="vendor-enquiry-modal-body">
+          <div className="vendor-enquiry-modal-fields">
+            <div className="field-group vendor-enquiry-modal-field-wide">
+              <label htmlFor="vendor-modal-name">Vendor Name *</label>
+              <VendorMasterAutocomplete
+                id="vendor-modal-name"
+                className="action-select"
+                searchRecords={searchVendorEnquiryVendors}
+                value={v.name}
+                onChange={(val) => onFieldChange('name', val)}
+                onSelect={onVendorSelect}
+                placeholder="Vendor name"
+              />
+            </div>
+            <div className="field-group">
+              <label htmlFor="vendor-modal-contact">Contact Person</label>
+              <input
+                id="vendor-modal-contact"
+                type="text"
+                className="action-select"
+                value={v.contact}
+                onChange={(event) => onFieldChange('contact', event.target.value)}
+              />
+            </div>
+            <div className="field-group">
+              <label htmlFor="vendor-modal-email">Email</label>
+              <input
+                id="vendor-modal-email"
+                type="email"
+                className="action-select"
+                value={v.email}
+                onChange={(event) => onFieldChange('email', event.target.value)}
+              />
+            </div>
+            <div className="field-group">
+              <label htmlFor="vendor-modal-phone">Phone</label>
+              <input
+                id="vendor-modal-phone"
+                type="tel"
+                name="phone"
+                className="action-select"
+                value={v.phone}
+                onChange={(event) => onFieldChange('phone', event.target.value)}
+              />
+            </div>
+          </div>
+
+          {items.length > 0 && (
+            <div className="vendor-enquiry-modal-items">
+              <h4>Materials and Enquiry Quantities</h4>
+              <div className="vendor-enquiry-modal-items-wrapper">
+                <table className="vendor-enquiry-modal-items-table">
+                  <thead>
+                    <tr>
+                      <th aria-label="Select material"></th>
+                      <th>Material</th>
+                      <th>Enquiry Quantity</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {items.map((item, itemIndex) => {
+                      const sourceLineNumber = Number(item.sourceLineNumber || itemIndex + 1);
+                      const alreadyCovered = Boolean(indentNumber) && enquiries.some((enquiry) =>
+                        enquiryCoversVendorLine(
+                          enquiry,
+                          indentNumber,
+                          v.vendorId,
+                          v.name,
+                          sourceLineNumber,
+                          editingEnquiryNumber
+                        )
+                      );
+                      const storedQuantity = v.enquiryQuantities?.[sourceLineNumber];
+                      const quantity = storedQuantity ?? (isEditingEnquiry
+                        ? ''
+                        : String(Number(item.requiredQty) || Number(item.purchaseQty) || ''));
+                      const selected = !alreadyCovered && quantity !== '';
+                      return (
+                        <tr key={sourceLineNumber}>
+                          <td>
+                            <input
+                              type="checkbox"
+                              aria-label={`Select ${item.materialName || item.materialCode || `Line ${sourceLineNumber}`}`}
+                              checked={selected}
+                              disabled={alreadyCovered}
+                              onChange={(event) => {
+                                const nextQuantity = event.target.checked
+                                  ? String(Number(item.requiredQty) || Number(item.purchaseQty) || '')
+                                  : '';
+                                onQuantityChange(sourceLineNumber, nextQuantity);
+                              }}
+                            />
+                          </td>
+                          <td>
+                            <strong>{item.materialName || item.materialCode || `Line ${sourceLineNumber}`}</strong>
+                            <span className="vendor-enquiry-modal-item-meta">
+                              Indent Qty: {item.requiredQty || 0} {item.unit || 'Nos'}
+                              {alreadyCovered ? ' · already enquired from this vendor' : ''}
+                            </span>
+                          </td>
+                          <td>
+                            {alreadyCovered ? (
+                              <span className="vq-secondary-text">Already enquired</span>
+                            ) : selected ? (
+                              <div className="field-group">
+                                <label htmlFor={`vendor-modal-qty-${sourceLineNumber}`}>
+                                  Enquiry Quantity ({item.unit || 'Nos'})
+                                </label>
+                                <input
+                                  id={`vendor-modal-qty-${sourceLineNumber}`}
+                                  type="number"
+                                  min="0.000001"
+                                  step="any"
+                                  className="action-select"
+                                  value={quantity}
+                                  onChange={(event) => onQuantityChange(sourceLineNumber, event.target.value)}
+                                />
+                              </div>
+                            ) : (
+                              <span className="vq-secondary-text">Not selected</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          <details className="vendor-enquiry-vendor-overrides">
+            <summary>Vendor-specific terms and remarks</summary>
+            <div className="vendor-enquiry-vendor-overrides-grid">
+              <div className="field-group">
+                <label htmlFor="vendor-modal-terms">Terms override (optional)</label>
+                <textarea
+                  id="vendor-modal-terms"
+                  className="form-input"
+                  rows={2}
+                  value={v.termsOverride}
+                  onChange={(event) => onFieldChange('termsOverride', event.target.value)}
+                  placeholder="Optional terms for this vendor"
+                />
+              </div>
+              <div className="field-group">
+                <label htmlFor="vendor-modal-remarks">Vendor-specific remarks</label>
+                <textarea
+                  id="vendor-modal-remarks"
+                  className="form-input"
+                  rows={2}
+                  value={v.remarks}
+                  onChange={(event) => onFieldChange('remarks', event.target.value)}
+                  placeholder="Optional notes for this vendor"
+                />
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <div className="vendor-enquiry-modal-footer">
+          <button type="button" className="button-secondary" onClick={onCancel}>
+            Cancel
+          </button>
+          <button type="button" className="button-primary" onClick={onSave}>
+            Save Vendor
+          </button>
+        </div>
+      </section>
+    </div>
+  );
 };
 
 const VendorEnquiryPage = () => {
@@ -124,7 +341,11 @@ const VendorEnquiryPage = () => {
   const [view, setView] = useState('list');
   const [selectedPR, setSelectedPR] = useState(null);
   const [editingEnquiry, setEditingEnquiry] = useState(null);
-  const [vendors, setVendors] = useState([createVendorDraft()]);
+  const [vendors, setVendors] = useState([]);
+  const [selectedVendorIds, setSelectedVendorIds] = useState([]);
+  const [vendorModal, setVendorModal] = useState(null);
+  const importInputRef = useRef(null);
+  const selectAllVendorsRef = useRef(null);
   const [remarks, setRemarks] = useState('');
   const [batchToken, setBatchToken] = useState(() => `vendor-enquiry-batch:${crypto.randomUUID()}`);
   const [validUntil, setValidUntil] = useState(() =>
@@ -138,7 +359,6 @@ const VendorEnquiryPage = () => {
   const [openIndents, setOpenIndents] = useState([]);
   // Shared by Store but not yet approved by the Admin — enquiry cannot start.
   const [awaitingApproval, setAwaitingApproval] = useState([]);
-  const [allocationReviewIndents, setAllocationReviewIndents] = useState([]);
 
   // Load once on mount. Writing enquiries here while also depending on
   // [enquiries] retriggered this effect forever (fresh array each run),
@@ -179,26 +399,11 @@ const VendorEnquiryPage = () => {
           i.sourceType !== 'storeDirect' &&
           [INDENT_STATUS.SUBMITTED, INDENT_STATUS.UNDER_REVIEW].includes(i.status)
         );
-        const withRemaining = candidates.map((indent) => {
-          const previous = priorIndentAllocations(indent, enquiries || []);
-          const hasRemaining = (indent.items || []).some((item, index) =>
-            Number(item.purchaseQty || item.requiredQty || 0) - previous.totals[index] > 0.00005
-          );
-          return { indent, previous, hasRemaining };
-        });
-        setOpenIndents(withRemaining
-          .filter(({ indent, previous, hasRemaining }) => Boolean(indent.adminApprovedAt) && hasRemaining && !previous.unmapped)
-          .map(({ indent }) => indent));
-        setAwaitingApproval(withRemaining
-          .filter(({ indent, previous, hasRemaining }) => !indent.adminApprovedAt && hasRemaining && !previous.unmapped)
-          .map(({ indent }) => indent));
-        setAllocationReviewIndents(withRemaining
-          .filter(({ previous, hasRemaining }) => hasRemaining && previous.unmapped)
-          .map(({ indent }) => indent));
+        setOpenIndents(candidates.filter((indent) => Boolean(indent.adminApprovedAt)));
+        setAwaitingApproval(candidates.filter((indent) => !indent.adminApprovedAt));
       } catch {
         setOpenIndents([]);
         setAwaitingApproval([]);
-        setAllocationReviewIndents([]);
       }
     };
     refreshIndents();
@@ -209,7 +414,7 @@ const VendorEnquiryPage = () => {
       window.removeEventListener('focus', refreshIndents);
       document.removeEventListener('visibilitychange', refreshIndents);
     };
-  }, [enquiries]);
+  }, []);
 
   // Deep link from the Purchase Indent screen: /vendor-enquiry?state.purchaseIndent=IND-0001
   useEffect(() => {
@@ -231,31 +436,17 @@ const VendorEnquiryPage = () => {
         if (!record.indentNumber) {
           throw new Error('Only Purchase Indent Vendor Enquiries can be edited in this form.');
         }
-        const [indent, allEnquiries] = await Promise.all([
-          getProcurementRecord('purchaseIndent', record.indentNumber),
-          listProcurementRecords('vendorEnquiry')
-        ]);
+        const indent = await getProcurementRecord('purchaseIndent', record.indentNumber);
         if (!active) return;
         const sourceItems = Array.isArray(indent.items) ? indent.items : [];
-        const allocationBySourceIndex = new Map();
         (record.items || []).forEach((item, index) => {
           const sourceIndex = findIndentItemIndex(sourceItems, item, index);
-          if (sourceIndex < 0 || allocationBySourceIndex.has(sourceIndex)) {
+          if (sourceIndex < 0) {
             throw new Error('Saved materials cannot be matched safely to the Purchase Indent.');
           }
-          allocationBySourceIndex.set(sourceIndex, item);
         });
-        const otherAllocations = priorIndentAllocations(
-          indent,
-          allEnquiries.filter((row) => row.enquiryNumber !== record.enquiryNumber)
-        );
-        if (otherAllocations.unmapped) {
-          throw new Error('Other enquiries contain materials that cannot be matched safely to this Purchase Indent.');
-        }
 
         const savedVendor = record.vendors?.[0] || {};
-        const vendorKey = crypto.randomUUID();
-        setEnquiries(allEnquiries);
         setEditingEnquiry(record);
         setSelectedPR({
           sourceType: 'purchaseIndent',
@@ -267,10 +458,6 @@ const VendorEnquiryPage = () => {
           requiredDate: indent.requiredDate || '',
           items: sourceItems.map((item, index) => {
             const requiredQty = Number(item.purchaseQty) || Number(item.requiredQty) || 0;
-            const savedAllocation = allocationBySourceIndex.get(index);
-            const allocatedQty = Number(savedAllocation?.allocatedQty) ||
-              Number(savedAllocation?.shortageQty) ||
-              Number(savedAllocation?.requiredQty) || 0;
             return {
               ...item,
               sourceLineNumber: index + 1,
@@ -280,14 +467,9 @@ const VendorEnquiryPage = () => {
               drawingNo: item.drawingNo || '',
               hsnSac: item.hsnSac || '',
               requiredQty,
-              shortageQty: Number(item.shortageQty) || requiredQty,
-              previouslyAllocatedQty: otherAllocations.totals[index],
-              remainingQty: Math.max(0, requiredQty - otherAllocations.totals[index]),
+              shortageQty: requiredQty,
               unit: item.unit || 'Nos',
-              specification: item.specifications || item.specification || '',
-              allocations: savedAllocation
-                ? [{ id: crypto.randomUUID(), vendorKey, quantity: String(allocatedQty) }]
-                : [{ ...createAllocationDraft(), vendorKey }]
+              specification: item.specifications || item.specification || ''
             };
           })
         });
@@ -299,8 +481,16 @@ const VendorEnquiryPage = () => {
           email: savedVendor.email || '',
           phone: savedVendor.phone || '',
           termsOverride: record.termsAndConditions || '',
-          remarks: record.remarks || ''
+          remarks: record.remarks || '',
+          enquiryQuantities: {
+            ...Object.fromEntries(sourceItems.map((item, index) => [index + 1, ''])),
+            ...Object.fromEntries((record.items || []).map((item) => [
+              Number(item.sourceLineNumber), String(item.enquiryQty ?? item.requiredQty ?? item.allocatedQty ?? '')
+            ]))
+          }
         }]);
+        setSelectedVendorIds([]);
+        setVendorModal(null);
         setRemarks('');
         setValidUntil(record.validUntil || '');
         setView('create');
@@ -320,11 +510,6 @@ const VendorEnquiryPage = () => {
 
   /** Loads a Purchase Indent into the enquiry form, inheriting the full SO/project chain. */
   const handleSelectIndent = (indent) => {
-    const previous = priorIndentAllocations(indent, enquiries);
-    if (previous.unmapped) {
-      alert(`Existing Vendor Enquiries for ${indent.indentNumber} contain materials that cannot be matched safely. Reconcile those enquiries before allocating more.`);
-      return;
-    }
     const referenceDetails = getIndentReferenceDetails(indent);
     setSelectedPR({
       sourceType: 'purchaseIndent',
@@ -336,7 +521,6 @@ const VendorEnquiryPage = () => {
       requiredDate: indent.requiredDate || '',
       items: (indent.items || []).map((it, idx) => {
         const requiredQty = Number(it.purchaseQty) || Number(it.requiredQty) || 0;
-        const remainingQty = Math.max(0, requiredQty - previous.totals[idx]);
         return {
         sourceLineNumber: idx + 1,
         materialCode: it.materialCode || '',
@@ -344,18 +528,18 @@ const VendorEnquiryPage = () => {
         description: it.description || '',
         drawingNo: it.drawingNo || '',
         hsnSac: it.hsnSac || '',
+        hsnCode: it.hsnCode || it.hsn_code || it.hsnSac || '',
         requiredQty,
-        shortageQty: Number(it.shortageQty) || requiredQty,
-        previouslyAllocatedQty: previous.totals[idx],
-        remainingQty,
+        shortageQty: requiredQty,
         unit: it.unit || 'Nos',
-        specification: it.specifications || it.specification || '',
-        allocations: [createAllocationDraft()]
+        specification: it.specifications || it.specification || ''
         };
       })
     });
     setEditingEnquiry(null);
-    setVendors([createVendorDraft()]);
+    setVendors([]);
+    setSelectedVendorIds([]);
+    setVendorModal(null);
     setRemarks(`Purchase Indent ${indent.indentNumber}${indent.soNumber ? ` raised against Sales Order ${indent.soNumber}` : '.'}`);
     setBatchToken(`vendor-enquiry-batch:${crypto.randomUUID()}`);
     setView('create');
@@ -372,131 +556,307 @@ const VendorEnquiryPage = () => {
       indentDate: pr.indentDate || pr.date || ''
     });
     setEditingEnquiry(null);
-    setVendors([createVendorDraft()]);
+    setVendors([]);
+    setSelectedVendorIds([]);
+    setVendorModal(null);
     setRemarks('');
     setBatchToken(`vendor-enquiry-batch:${crypto.randomUUID()}`);
     setView('create');
   };
 
-  const addVendor = () => setVendors((current) => [...current, createVendorDraft()]);
-  const removeVendor = (idx) => {
-    const removed = vendors[idx];
-    setVendors((current) => current.filter((_, i) => i !== idx));
-    if (removed?.clientId) {
-      setSelectedPR((current) => current && current.indentNumber ? {
-        ...current,
-        items: current.items.map((item) => {
-          const allocations = (item.allocations || []).filter((allocation) => allocation.vendorKey !== removed.clientId);
-          return { ...item, allocations: allocations.length ? allocations : [createAllocationDraft()] };
-        })
-      } : current);
+  const openAddVendorModal = () => setVendorModal({ mode: 'add', draft: createVendorDraft() });
+
+  const openEditVendorModal = (clientId) => {
+    const existing = vendors.find((row) => row.clientId === clientId);
+    if (!existing) return;
+    setVendorModal({
+      mode: 'edit',
+      draft: { ...existing, enquiryQuantities: { ...(existing.enquiryQuantities || {}) } }
+    });
+  };
+
+  const closeVendorModal = () => setVendorModal(null);
+
+  const updateModalField = (field, value) => setVendorModal((current) => {
+    if (!current) return current;
+    const draft = { ...current.draft, [field]: value };
+    if (field === 'name') draft.vendorId = '';
+    return { ...current, draft };
+  });
+
+  const selectVendorMasterForModal = (vm) => setVendorModal((current) => {
+    if (!current) return current;
+    const row = current.draft;
+    const enquiryQuantities = { ...(row.enquiryQuantities || {}) };
+    (selectedPR?.items || []).forEach((item, itemIndex) => {
+      const line = Number(item.sourceLineNumber || itemIndex + 1);
+      const covered = Boolean(selectedPR?.indentNumber) && enquiries.some((enquiry) =>
+        enquiryCoversVendorLine(
+          enquiry,
+          selectedPR.indentNumber,
+          vm.seq,
+          vm.name || vm.vendorName,
+          line,
+          editingEnquiry?.enquiryNumber
+        )
+      );
+      if (covered) enquiryQuantities[line] = '';
+      else if (enquiryQuantities[line] == null) {
+        enquiryQuantities[line] = String(Number(item.requiredQty) || Number(item.purchaseQty) || '');
+      }
+    });
+    return {
+      ...current,
+      draft: {
+        ...row,
+        vendorId: vm.seq,
+        name: vm.name || vm.vendorName || row.name,
+        contact: row.contact || vm.contactPerson || '',
+        email: row.email || vm.email || '',
+        phone: row.phone || vm.phone || '',
+        enquiryQuantities
+      }
+    };
+  });
+
+  const updateModalQuantity = (line, value) => setVendorModal((current) => (
+    current
+      ? {
+          ...current,
+          draft: {
+            ...current.draft,
+            enquiryQuantities: {
+              ...(current.draft.enquiryQuantities || {}),
+              [line]: value
+            }
+          }
+        }
+      : current
+  ));
+
+  const normalizeVendorDraftQuantities = (draft) => {
+    const items = selectedPR?.items || [];
+    const enquiryQuantities = {};
+    items.forEach((item, itemIndex) => {
+      const line = Number(item.sourceLineNumber || itemIndex + 1);
+      const rawQuantity = draft.enquiryQuantities?.[line];
+      if (rawQuantity === undefined || rawQuantity === null) {
+        const covered = Boolean(selectedPR?.indentNumber) && enquiries.some((enquiry) =>
+          enquiryCoversVendorLine(
+            enquiry,
+            selectedPR.indentNumber,
+            draft.vendorId,
+            draft.name,
+            line,
+            editingEnquiry?.enquiryNumber
+          )
+        );
+        enquiryQuantities[line] = covered
+          ? ''
+          : String(Number(item.requiredQty) || Number(item.purchaseQty) || '');
+      } else {
+        enquiryQuantities[line] = String(rawQuantity);
+      }
+    });
+    return { ...draft, enquiryQuantities };
+  };
+
+  const saveVendorModal = () => {
+    if (!vendorModal) return;
+    const current = vendorModal;
+    const draft = current.draft;
+    const name = String(draft.name || '').trim();
+    if (!name) {
+      alert('Vendor Name is required.');
+      return;
+    }
+    const normalized = normalizeVendorDraftQuantities({
+      ...draft,
+      name,
+      contact: String(draft.contact || '').trim(),
+      email: String(draft.email || '').trim(),
+      phone: String(draft.phone || '').trim(),
+      termsOverride: draft.termsOverride || '',
+      remarks: draft.remarks || ''
+    });
+    if (selectedPR?.indentNumber) {
+      const items = selectedPR.items || [];
+      for (let index = 0; index < items.length; index += 1) {
+        const line = Number(items[index].sourceLineNumber || index + 1);
+        const rawQuantity = normalized.enquiryQuantities?.[line];
+        if (rawQuantity === '' || rawQuantity == null) continue;
+        const quantity = Number(rawQuantity);
+        if (!Number.isFinite(quantity) || quantity <= 0) {
+          alert(`Enter a positive Enquiry Quantity for ${normalized.name} (${items[index].materialName || `Line ${line}`}).`);
+          return;
+        }
+      }
+    }
+    const identity = String(normalized.vendorId || normalized.name).trim().toLowerCase();
+    const duplicate = vendors.some((row) =>
+      row.clientId !== normalized.clientId &&
+      String(row.vendorId || row.name).trim().toLowerCase() === identity
+    );
+    if (duplicate) {
+      alert('A vendor is listed more than once. Keep one vendor entry for each supplier.');
+      return;
+    }
+    if (current.mode === 'edit') {
+      setVendors((rows) => rows.map((row) => (
+        row.clientId === normalized.clientId ? normalized : row
+      )));
+    } else {
+      setVendors((rows) => [...rows, normalized]);
+    }
+    setVendorModal(null);
+  };
+
+  const removeVendor = (clientId) => {
+    setVendors((current) => current.filter((row) => row.clientId !== clientId));
+    setSelectedVendorIds((current) => current.filter((id) => id !== clientId));
+  };
+
+  const toggleVendorSelection = (clientId, checked) => {
+    setSelectedVendorIds((current) => (
+      checked
+        ? (current.includes(clientId) ? current : [...current, clientId])
+        : current.filter((id) => id !== clientId)
+    ));
+  };
+
+  const allVendorsSelected = vendors.length > 0 && vendors.every((row) => selectedVendorIds.includes(row.clientId));
+
+  const toggleSelectAllVendors = (checked) => {
+    setSelectedVendorIds(checked ? vendors.map((row) => row.clientId) : []);
+  };
+
+  const removeSelectedVendors = () => {
+    if (!selectedVendorIds.length) return;
+    const selected = new Set(selectedVendorIds);
+    setVendors((current) => current.filter((row) => !selected.has(row.clientId)));
+    setSelectedVendorIds([]);
+  };
+
+  useEffect(() => {
+    const node = selectAllVendorsRef.current;
+    if (node) node.indeterminate = selectedVendorIds.length > 0 && !allVendorsSelected;
+  }, [selectedVendorIds, allVendorsSelected]);
+
+  const downloadVendorTemplate = async () => {
+    try {
+      const workbook = buildVendorEnquiryInviteTemplateWorkbook(selectedPR?.items || []);
+      const buffer = await workbook.xlsx.writeBuffer();
+      const url = URL.createObjectURL(new Blob([buffer], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = selectedPR?.indentNumber
+        ? `Vendor-Enquiry-${selectedPR.indentNumber}-Template.xlsx`
+        : 'Vendor-Enquiry-Vendors-Template.xlsx';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    } catch (error) {
+      alert(`Vendor template could not be downloaded: ${error.message || 'Unknown error'}`);
     }
   };
-  const updateVendor = (idx, field, val) => setVendors((current) => current.map((v, i) => i === idx
-    ? { ...v, [field]: val, ...(field === 'name' ? { vendorId: '' } : {}) }
-    : v));
-  const addLineAllocation = (itemIndex) => setSelectedPR((current) => ({
-    ...current,
-    items: current.items.map((item, index) => index === itemIndex
-      ? { ...item, allocations: [...(item.allocations || []), createAllocationDraft()] }
-      : item)
-  }));
-  const updateLineAllocation = (itemIndex, allocationId, field, value) => setSelectedPR((current) => ({
-    ...current,
-    items: current.items.map((item, index) => index === itemIndex
-      ? {
-          ...item,
-          allocations: (item.allocations || []).map((allocation) => allocation.id === allocationId
-            ? { ...allocation, [field]: value }
-            : allocation)
-        }
-      : item)
-  }));
-  const removeLineAllocation = (itemIndex, allocationId) => setSelectedPR((current) => ({
-    ...current,
-    items: current.items.map((item, index) => {
-      if (index !== itemIndex) return item;
-      const allocations = (item.allocations || []).filter((allocation) => allocation.id !== allocationId);
-      return {
-          ...item,
-          allocations: allocations.length ? allocations : [createAllocationDraft()]
-      };
-    })
-  }));
 
+  const handleImportVendorsFile = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    try {
+      const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: false, formula: false });
+      const parsed = parseVendorEnquiryInviteWorkbook(workbook, selectedPR?.items || []);
+      if (parsed.fileError) {
+        alert(parsed.fileError);
+        return;
+      }
+      const validRows = parsed.rows.filter((row) => row.errors.length === 0);
+      const rejectedCount = parsed.rows.length - validRows.length;
+      const seen = new Set();
+      vendors.forEach((row) => {
+        const nameKey = String(row.name || '').trim().toLowerCase();
+        const idKey = String(row.vendorId || '').trim().toLowerCase();
+        if (nameKey) seen.add(nameKey);
+        if (idKey) seen.add(idKey);
+      });
+      const toAdd = [];
+      let duplicateCount = 0;
+      validRows.forEach((row) => {
+        const nameKey = String(row.data.name || '').trim().toLowerCase();
+        if (seen.has(nameKey)) {
+          duplicateCount += 1;
+          return;
+        }
+        seen.add(nameKey);
+        const normalized = normalizeVendorDraftQuantities(row.data);
+        toAdd.push({ ...normalized, clientId: row.data.clientId || crypto.randomUUID() });
+      });
+      if (toAdd.length) setVendors((current) => [...current, ...toAdd]);
+      const skipped = rejectedCount + duplicateCount;
+      alert(toAdd.length
+        ? `${toAdd.length} vendor${toAdd.length === 1 ? '' : 's'} imported.${skipped ? ` ${skipped} row${skipped === 1 ? '' : 's'} skipped.` : ''}`
+        : `No vendors were imported.${skipped ? ` ${skipped} row${skipped === 1 ? '' : 's'} skipped because of validation errors or duplicate names.` : ''}`);
+    } catch (error) {
+      alert(`Vendors could not be imported: ${error.message || 'Choose an Excel workbook.'}`);
+    }
+  };
   const handleCreate = async () => {
     if (!selectedPR) return;
     const validVendors = vendors.filter((v) => String(v.name || '').trim());
     if (validVendors.length === 0) return alert('Add at least one vendor.');
     if (selectedPR.indentNumber) {
-      const groups = new Map();
-      const vendorIdentities = new Map();
-      for (let itemIndex = 0; itemIndex < selectedPR.items.length; itemIndex += 1) {
-        const item = selectedPR.items[itemIndex];
-        let allocatedQty = 0;
-        const assignedVendors = new Set();
-        for (const allocation of item.allocations || []) {
-          if (String(allocation.quantity || '').trim() === '') continue;
-          const quantity = Number(allocation.quantity);
-          if (!Number.isFinite(quantity) || quantity <= 0) return alert(`Enter a positive allocation quantity for ${item.materialName}.`);
-          const vendor = validVendors.find((entry) => entry.clientId === allocation.vendorKey);
-          if (!vendor) return alert(`Choose a valid vendor for the allocation of ${item.materialName}.`);
-          const vendorIdentity = String(vendor.vendorId || vendor.name).trim().toLowerCase();
-          if (vendorIdentities.has(vendorIdentity) && vendorIdentities.get(vendorIdentity) !== vendor.clientId) {
-            return alert(`${vendor.name} is listed more than once. Keep one vendor entry for each supplier.`);
-          }
-          vendorIdentities.set(vendorIdentity, vendor.clientId);
-          if (assignedVendors.has(vendor.clientId)) return alert(`${item.materialName} has duplicate allocations to ${vendor.name}.`);
-          assignedVendors.add(vendor.clientId);
-          allocatedQty += quantity;
-          if (!groups.has(vendor.clientId)) {
-            groups.set(vendor.clientId, {
-              vendor: {
-                vendorId: vendor.vendorId || vendor.vendorMasterId || vendor.seq || '',
-                name: vendor.name.trim(),
-                contact: vendor.contact.trim(),
-                email: vendor.email.trim(),
-                phone: vendor.phone.trim()
-              },
-              allocations: [],
-              termsAndConditions: vendor.termsOverride.trim(),
-              remarks: vendor.remarks.trim(),
-              validUntil
-            });
-          }
-          groups.get(vendor.clientId).allocations.push({
-            sourceLineNumber: item.sourceLineNumber,
-            allocatedQty: quantity
-          });
-        }
-        const availableQty = Number(item.remainingQty) || 0;
-        if (allocatedQty > availableQty + 0.00005) {
-          return alert(`${item.materialName} allocations exceed the remaining quantity of ${availableQty} ${item.unit || ''}.`);
+      const vendorGroups = validVendors.map((vendor) => ({
+        vendor: {
+          vendorId: vendor.vendorId || vendor.vendorMasterId || vendor.seq || '',
+          name: vendor.name.trim(),
+          contact: vendor.contact.trim(),
+          email: vendor.email.trim(),
+          phone: vendor.phone.trim()
+        },
+        allocations: (selectedPR.items || []).flatMap((item, index) => {
+          const sourceLineNumber = Number(item.sourceLineNumber || index + 1);
+          const rawQuantity = vendor.enquiryQuantities?.[sourceLineNumber];
+          if (rawQuantity === '') return [];
+          return [{ sourceLineNumber, enquiryQty: rawQuantity == null ? Number(item.requiredQty) || Number(item.purchaseQty) : Number(rawQuantity) }];
+        }),
+        termsAndConditions: vendor.termsOverride.trim(),
+        remarks: vendor.remarks.trim(),
+        validUntil
+      }));
+      const vendorIdentities = vendorGroups.map((group) =>
+        String(group.vendor.vendorId || group.vendor.name).trim().toLowerCase()
+      );
+      if (new Set(vendorIdentities).size !== vendorIdentities.length) {
+        return alert('A vendor is listed more than once. Keep one vendor entry for each supplier.');
+      }
+      for (const group of vendorGroups) {
+        if (!group.allocations.length) return alert(`Select at least one material for ${group.vendor.name}.`);
+        if (group.allocations.some((line) => !Number.isFinite(Number(line.enquiryQty)) || Number(line.enquiryQty) <= 0)) {
+          return alert(`Enter a positive Enquiry Quantity for every selected material for ${group.vendor.name}.`);
         }
       }
-      if (!groups.size) return alert('Assign a positive quantity to at least one vendor before creating enquiries.');
       if (editingEnquiry) {
-        if (groups.size !== 1) return alert('Edit one vendor enquiry at a time.');
-        const group = Array.from(groups.values())[0];
+        if (vendorGroups.length !== 1) return alert('Edit one vendor enquiry at a time.');
+        const group = vendorGroups[0];
         const savedVendor = editingEnquiry.vendors?.[0] || {};
         const updatedVendor = { ...savedVendor, ...group.vendor };
-        const items = group.allocations.map(({ sourceLineNumber, allocatedQty }) => {
-          const source = selectedPR.items.find((item) => item.sourceLineNumber === sourceLineNumber) || {};
-          const {
-            allocations: _allocations,
-            previouslyAllocatedQty: _previouslyAllocatedQty,
-            remainingQty: _remainingQty,
-            ...sourceData
-          } = source;
+        const items = selectedPR.items.map((source) => {
+          const requiredQty = Number(source.requiredQty) || Number(source.purchaseQty) || 0;
+          const enquiryQty = Number(group.allocations.find((line) => line.sourceLineNumber === Number(source.sourceLineNumber))?.enquiryQty);
+          if (!enquiryQty) return null;
           return {
-            ...sourceData,
-            sourceLineNumber,
-            allocatedQty,
-            purchaseQty: allocatedQty,
-            requiredQty: allocatedQty,
-            shortageQty: allocatedQty
+            ...source,
+            allocatedQty: requiredQty,
+            enquiryQty,
+            purchaseQty: requiredQty,
+            requiredQty: enquiryQty,
+            shortageQty: enquiryQty
           };
-        });
+        }).filter(Boolean);
         try {
           setBusy(true);
           const saved = await updateProcurementRecord(
@@ -528,7 +888,7 @@ const VendorEnquiryPage = () => {
         setBusy(true);
         const result = await createVendorEnquiriesFromIndent({
           indentNumber: selectedPR.indentNumber,
-          groups: Array.from(groups.values()),
+          groups: vendorGroups,
           remarks,
           validUntil
         }, batchToken);
@@ -577,6 +937,8 @@ const VendorEnquiryPage = () => {
   };
 
   const handleCancelForm = () => {
+    setVendorModal(null);
+    setSelectedVendorIds([]);
     setView('list');
     if (editingEnquiry) {
       setEditingEnquiry(null);
@@ -695,7 +1057,7 @@ const VendorEnquiryPage = () => {
 
           <div className="form-section vendor-enquiry-materials-section">
             <div className="section-heading">
-              <h3>Materials Required</h3>
+              <h3>{selectedPR.indentNumber ? 'Purchase Indent Materials' : 'Materials Required'}</h3>
               <span className="count-badge">{selectedPR.items?.length || 0} Items</span>
             </div>
             <div className="history-table-wrapper">
@@ -709,7 +1071,6 @@ const VendorEnquiryPage = () => {
                     <th>Required</th>
                     <th>Shortage</th>
                     <th>Specification</th>
-                    {selectedPR.indentNumber && <th>Vendor Allocation</th>}
                   </tr>
                 </thead>
                 <tbody>
@@ -722,59 +1083,6 @@ const VendorEnquiryPage = () => {
                       <td data-label="Required">{item.requiredQty || 0}</td>
                       <td data-label="Shortage" className="vendor-enquiry-shortage">{item.shortageQty || 0}</td>
                       <td data-label="Specification">{item.specification || item.specifications || item.spec || '-'}</td>
-                      {selectedPR.indentNumber && (
-                        <td data-label="Vendor Allocation" className="vendor-enquiry-allocation-cell">
-                          {(() => {
-                            const allocations = item.allocations || [];
-                            const currentAllocated = allocations.reduce((sum, allocation) => sum + (Number(allocation.quantity) || 0), 0);
-                            const remaining = Math.max(0, (Number(item.remainingQty) || 0) - currentAllocated);
-                            return (
-                              <>
-                                <div className="vendor-enquiry-allocation-summary">
-                                  Available {Number(item.remainingQty) || 0} {item.unit || ''} · Allocated {currentAllocated} · Remaining {remaining}
-                                </div>
-                                {allocations.map((allocation) => (
-                                  <div className="vendor-enquiry-allocation-entry" key={allocation.id}>
-                                    <select
-                                      className="action-select"
-                                      value={allocation.vendorKey}
-                                      aria-label={`Vendor for ${item.materialName}`}
-                                      onChange={(event) => updateLineAllocation(idx, allocation.id, 'vendorKey', event.target.value)}
-                                    >
-                                      <option value="">Select vendor</option>
-                                      {vendors.map((vendor, vendorIndex) => (
-                                        <option key={vendor.clientId} value={vendor.clientId}>
-                                          {vendor.name.trim() || `Vendor ${vendorIndex + 1}`}
-                                        </option>
-                                      ))}
-                                    </select>
-                                    <input
-                                      type="number"
-                                      min="0"
-                                      step="any"
-                                      className="action-select"
-                                      value={allocation.quantity}
-                                      aria-label={`Allocated quantity for ${item.materialName}`}
-                                      onChange={(event) => updateLineAllocation(idx, allocation.id, 'quantity', event.target.value)}
-                                    />
-                                    <button
-                                      type="button"
-                                      className="button-small danger"
-                                      aria-label={`Remove allocation for ${item.materialName}`}
-                                      onClick={() => removeLineAllocation(idx, allocation.id)}
-                                    >
-                                      ×
-                                    </button>
-                                  </div>
-                                ))}
-                                <button type="button" className="button-secondary button-small" onClick={() => addLineAllocation(idx)}>
-                                  + Add split
-                                </button>
-                              </>
-                            );
-                          })()}
-                        </td>
-                      )}
                     </tr>
                   ))}
                 </tbody>
@@ -783,101 +1091,128 @@ const VendorEnquiryPage = () => {
           </div>
 
           <div className="form-section vendor-enquiry-vendors-section">
-            <div className="section-heading">
+            <div className="section-heading vendor-enquiry-vendors-heading">
               <h3>{editingEnquiry ? 'Vendor Details' : 'Vendors to Invite'}</h3>
-              {!editingEnquiry && <button type="button" className="button-secondary button-small" onClick={addVendor}>+ Add Vendor</button>}
-            </div>
-            <div className="field-group vendor-enquiry-valid-until">
-              <label>Quote Valid Until</label>
-              <input type="date" className="action-select" value={validUntil} onChange={(e) => setValidUntil(e.target.value)} />
-            </div>
-            {vendors.map((v, idx) => (
-              <section key={v.clientId} className="vendor-enquiry-vendor-card">
-                <div className="vendor-enquiry-vendor-card-heading">
-                  <h4>Vendor {idx + 1}</h4>
-                  {vendors.length > 1 && (
-                    <button type="button" className="button-secondary button-small danger" onClick={() => removeVendor(idx)}>Remove</button>
-                  )}
-                </div>
-                <div className="vendor-enquiry-vendor-fields">
-                  <div className="field-group">
-                    <label>Vendor Name *</label>
-                  <VendorMasterAutocomplete
-                    className="action-select"
-                    searchRecords={searchVendorEnquiryVendors}
-                    value={v.name}
-                    onChange={(val) => updateVendor(idx, 'name', val)}
-                    onSelect={(vm) =>
-                      setVendors((prev) =>
-                        prev.map((row, i) =>
-                          i === idx
-                            ? {
-                                ...row,
-                                vendorId: vm.seq,
-                                email: row.email || vm.email || '',
-                                phone: row.phone || vm.phone || '',
-                                contact: row.contact || vm.contactPerson || ''
-                              }
-                            : row
-                        )
-                      )
-                    }
-                    placeholder="Vendor name"
-                  />
-                  </div>
-                  <div className="field-group">
-                    <label>Contact Person</label>
-                    <input type="text" className="action-select" value={v.contact} onChange={(e) => updateVendor(idx, 'contact', e.target.value)} />
-                  </div>
-                  <div className="field-group">
-                    <label>Email</label>
-                    <input type="email" className="action-select" value={v.email} onChange={(e) => updateVendor(idx, 'email', e.target.value)} />
-                  </div>
-                  <div className="field-group">
-                    <label>Phone</label>
-                    <input type="tel" name="phone" className="action-select" value={v.phone} onChange={(e) => updateVendor(idx, 'phone', e.target.value)} />
-                  </div>
-                </div>
-                {selectedPR.indentNumber && (
-                  <details className="vendor-enquiry-vendor-overrides">
-                    <summary>Vendor-specific terms and remarks</summary>
-                    <div className="vendor-enquiry-vendor-overrides-grid">
-                      <div className="field-group">
-                        <label>Terms override (optional)</label>
-                        <textarea className="form-input" rows={2} value={v.termsOverride} onChange={(e) => updateVendor(idx, 'termsOverride', e.target.value)} placeholder="Optional terms for this vendor" />
-                      </div>
-                      <div className="field-group">
-                        <label>Vendor-specific remarks</label>
-                        <textarea className="form-input" rows={2} value={v.remarks} onChange={(e) => updateVendor(idx, 'remarks', e.target.value)} placeholder="Optional notes for this vendor" />
-                      </div>
-                    </div>
-                  </details>
+              <div className="vendor-enquiry-vendors-actions">
+                {!editingEnquiry && (
+                  <button type="button" className="button-primary button-small" onClick={openAddVendorModal}>
+                    Add Vendor
+                  </button>
                 )}
-              </section>
-            ))}
-            {selectedPR.indentNumber && (
-              <div className="vendor-enquiry-allocation-summary-section">
-                <h4>Allocation Summary</h4>
-                <div className="vendor-enquiry-allocation-summary-grid">
-                  {vendors.map((vendor, vendorIndex) => {
-                    const lines = selectedPR.items.flatMap((item) =>
-                      (item.allocations || [])
-                        .filter((allocation) => allocation.vendorKey === vendor.clientId && Number(allocation.quantity) > 0)
-                        .map((allocation) => ({ name: item.materialName, unit: item.unit, quantity: Number(allocation.quantity) || 0 }))
+                <input
+                  ref={importInputRef}
+                  type="file"
+                  accept=".xlsx,.xls,.csv"
+                  hidden
+                  onChange={handleImportVendorsFile}
+                />
+              </div>
+            </div>
+            <div className="vendor-enquiry-vendors-toolbar">
+              <div className="field-group vendor-enquiry-valid-until">
+                <label>Quote Valid Until</label>
+                <input type="date" className="action-select" value={validUntil} onChange={(e) => setValidUntil(e.target.value)} />
+              </div>
+              <div className="vendor-enquiry-vendors-bulk">
+                <span className="vq-secondary-text">
+                  {vendors.length} vendor{vendors.length === 1 ? '' : 's'}
+                  {selectedVendorIds.length ? ` · ${selectedVendorIds.length} selected` : ''}
+                </span>
+                <button
+                  type="button"
+                  className="button-secondary button-small danger"
+                  onClick={removeSelectedVendors}
+                  disabled={!selectedVendorIds.length}
+                >
+                  Remove Selected
+                </button>
+              </div>
+            </div>
+
+            <div className="history-table-wrapper vendor-enquiry-vendors-wrapper">
+              <table className="history-table vendor-enquiry-vendors-table">
+                <thead>
+                  <tr>
+                    <th className="vendor-enquiry-select-cell">
+                      <input
+                        ref={selectAllVendorsRef}
+                        type="checkbox"
+                        aria-label="Select all vendors"
+                        checked={allVendorsSelected}
+                        disabled={vendors.length === 0}
+                        onChange={(event) => toggleSelectAllVendors(event.target.checked)}
+                      />
+                    </th>
+                    <th>Sl.No</th>
+                    <th>Vendor Name</th>
+                    <th>Contact Person</th>
+                    <th>Email</th>
+                    <th>Phone</th>
+                    <th>Enquiry Quantity</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {vendors.map((v, idx) => {
+                    const quantitySummary = (selectedPR.items || []).map((item, itemIndex) => {
+                      const sourceLineNumber = Number(item.sourceLineNumber || itemIndex + 1);
+                      const rawQuantity = v.enquiryQuantities?.[sourceLineNumber];
+                      const fallbackQuantity = editingEnquiry
+                        ? ''
+                        : String(Number(item.requiredQty) || Number(item.purchaseQty) || '');
+                      const quantity = rawQuantity ?? fallbackQuantity;
+                      if (quantity === '' || quantity == null) return null;
+                      const numericQuantity = Number(quantity);
+                      if (!Number.isFinite(numericQuantity) || numericQuantity <= 0) return null;
+                      return `${numericQuantity} ${item.unit || 'Nos'}`;
+                    }).filter(Boolean);
+                    return (
+                      <tr key={v.clientId}>
+                        <td className="vendor-enquiry-select-cell">
+                          <input
+                            type="checkbox"
+                            aria-label={`Select ${v.name || `vendor ${idx + 1}`}`}
+                            checked={selectedVendorIds.includes(v.clientId)}
+                            onChange={(event) => toggleVendorSelection(v.clientId, event.target.checked)}
+                          />
+                        </td>
+                        <td>{idx + 1}</td>
+                        <td><strong>{v.name}</strong></td>
+                        <td>{v.contact || '-'}</td>
+                        <td>{v.email || '-'}</td>
+                        <td>{v.phone || '-'}</td>
+                        <td>
+                          {quantitySummary.length
+                            ? <span title={quantitySummary.join(', ')}>{quantitySummary.join(', ')}</span>
+                            : <span className="vq-secondary-text">Not selected</span>}
+                        </td>
+                        <td>
+                          <div className="vendor-enquiry-row-actions">
+                            <button
+                              type="button"
+                              className="button-small"
+                              onClick={() => openEditVendorModal(v.clientId)}
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              className="button-small danger"
+                              onClick={() => removeVendor(v.clientId)}
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
                     );
-                    return lines.length ? (
-                      <div className="vendor-enquiry-allocation-summary-card" key={vendor.clientId}>
-                        <strong>{vendor.name.trim() || `Vendor ${vendorIndex + 1}`}</strong>
-                        <ul>
-                          {lines.map((line, index) => <li key={`${line.name}-${index}`}>{line.name}: {line.quantity} {line.unit}</li>)}
-                        </ul>
-                      </div>
-                    ) : null;
                   })}
-                  {!selectedPR.items.some((item) => (item.allocations || []).some((allocation) => Number(allocation.quantity) > 0 && allocation.vendorKey)) && (
-                    <span className="vendor-enquiry-allocation-summary-empty">Assign materials to see the vendor-wise summary.</span>
-                  )}
-                </div>
+                </tbody>
+              </table>
+            </div>
+            {vendors.length === 0 && (
+              <div className="vendor-enquiry-vendors-empty">
+                No vendors added yet. Use Add Vendor or Import Vendors to invite suppliers.
               </div>
             )}
           </div>
@@ -902,6 +1237,21 @@ const VendorEnquiryPage = () => {
             <button type="button" className="button-secondary" onClick={handleCancelForm}>Cancel</button>
             <button type="button" className="button-primary" onClick={handleCreate} disabled={busy}>{busy ? editingEnquiry ? 'Saving...' : 'Creating...' : editingEnquiry ? 'Save Changes' : selectedPR.indentNumber ? 'Create Vendor Enquiries' : 'Create Vendor Enquiry'}</button>
           </div>
+          {vendorModal && (
+            <VendorFormModal
+              mode={vendorModal.mode}
+              v={vendorModal.draft}
+              items={selectedPR.items || []}
+              indentNumber={selectedPR.indentNumber || ''}
+              enquiries={enquiries}
+              editingEnquiryNumber={editingEnquiry?.enquiryNumber || ''}
+              onFieldChange={updateModalField}
+              onVendorSelect={selectVendorMasterForModal}
+              onQuantityChange={updateModalQuantity}
+              onSave={saveVendorModal}
+              onCancel={closeVendorModal}
+            />
+          )}
         </div>
       </div>
     );
@@ -993,7 +1343,12 @@ const VendorEnquiryPage = () => {
             <button
               key={i.indentNumber}
               className="button-secondary button-small"
-              onClick={() => navigate('/purchase-indents', { state: { openIndent: i.indentNumber } })}
+              onClick={() => navigate(
+                String(i.purchaseType || '').toUpperCase() === 'PROJECT_PO'
+                  ? '/store/project/purchase-indents'
+                  : '/purchase-indents',
+                { state: { openIndent: i.indentNumber } }
+              )}
             >
               {i.indentNumber} · {i.projectId || i.soNumber || '-'} · open
             </button>
@@ -1002,21 +1357,13 @@ const VendorEnquiryPage = () => {
       </div>
     )}
 
-    {allocationReviewIndents.length > 0 && (
-      <div className="content-block vendor-enquiry-allocation-warning" role="status">
-        <strong>Some Purchase Indents need allocation review.</strong>
-        <span>Existing enquiry material lines could not be matched safely, so additional allocations are blocked.</span>
-        {allocationReviewIndents.map((indent) => <span key={indent.indentNumber}>{indent.indentNumber}</span>)}
-      </div>
-    )}
-
     {/* Indents Ready for Enquiry */}
     {openIndents.length > 0 && (
       <div className="content-block">
         <div className="block-header">
           <div>
-            <h2>Indents Ready for Enquiry</h2>
-            <p className="section-description">Approved Purchase Indents with quantities still available for vendor allocation.</p>
+            <h2>Purchase Indent Vendor/Material Coverage</h2>
+            <p className="section-description">Add enquiries for uncovered vendor/material pairs. Existing coverage is shown here, and duplicate pairs are blocked in the form and on the server.</p>
           </div>
           <span className="count-badge">{openIndents.length} Indents</span>
         </div>
@@ -1028,6 +1375,7 @@ const VendorEnquiryPage = () => {
                 <th style={{ minWidth: '100px' }}>Date</th>
                 <th style={{ minWidth: '130px' }}>Department / Source</th>
                 <th style={{ minWidth: '110px' }}>SO / Project</th>
+                <th style={{ minWidth: '220px' }}>Enquiry coverage</th>
                 <th style={{ minWidth: '140px' }}>Status</th>
                 <th style={{ minWidth: '200px' }}>Action</th>
               </tr>
@@ -1039,6 +1387,16 @@ const VendorEnquiryPage = () => {
                   <td>{ind.indentDate}</td>
                   <td>{ind.sourceLabel || (ind.requirementNumber ? 'Production Requirement' : ind.soNumber ? 'Sales Order' : '—')}</td>
                   <td>{[ind.soNumber, ind.projectId].filter(Boolean).join(' / ') || '—'}</td>
+                  <td>{(() => {
+                    const covered = enquiries.filter((enquiry) => String(enquiry.indentNumber || '').toLowerCase() === String(ind.indentNumber).toLowerCase());
+                    return covered.length
+                      ? <span>{covered.map((enquiry) => {
+                          const vendor = enquiry.vendorName || enquiry.vendors?.[0]?.name || enquiry.vendors?.[0]?.vendorName || 'Vendor';
+                          const lines = (enquiry.items || []).map((item) => item.materialName || item.materialCode || `Line ${item.sourceLineNumber}`).join(', ');
+                          return `${vendor}: ${lines || 'materials'}`;
+                        }).join(' · ')}</span>
+                      : <span className="vq-secondary-text">No vendors/materials enquired yet</span>;
+                  })()}</td>
                   <td><StatusBadge status={ind.status} /></td>
                   <td>
                     <button
@@ -1047,7 +1405,9 @@ const VendorEnquiryPage = () => {
                       style={{ background: '#2563eb', color: '#ffffff', borderColor: '#1d4ed8' }}
                       onClick={() => handleSelectIndent(ind)}
                     >
-                      Create Enquiry
+                      {enquiries.some((enquiry) => String(enquiry.indentNumber || '').toLowerCase() === String(ind.indentNumber).toLowerCase())
+                        ? 'Add Vendor / Material Enquiry'
+                        : 'Create Enquiry'}
                     </button>
                   </td>
                 </tr>
@@ -1062,7 +1422,7 @@ const VendorEnquiryPage = () => {
       <div className="block-header">
         <div>
           <h2>Vendor Enquiry List</h2>
-          <p className="section-description">Each vendor enquiry is listed separately with its Purchase Indent and allocated materials.</p>
+          <p className="section-description">Each vendor enquiry stores its own requested quantities while retaining the original Purchase Indent quantities.</p>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
           <select className="action-select" value={filter} onChange={(e) => setFilter(e.target.value)} style={{ width: 'auto' }}>
@@ -1142,7 +1502,7 @@ const VendorEnquiryPage = () => {
                   <th style={{ minWidth: '100px' }}>SO</th>
                   <th style={{ minWidth: '120px' }}>Project</th>
                   <th style={{ minWidth: '150px' }}>Vendor</th>
-                  <th style={{ minWidth: '110px' }}>Allocated Items</th>
+                <th style={{ minWidth: '110px' }}>Selected Materials</th>
                   <th style={{ minWidth: '140px' }}>Status</th>
                   <th style={{ minWidth: '200px' }}>Action</th>
                 </tr>

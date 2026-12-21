@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { getMaterialRequests, getStoreIssues } from '../services/storeApi.js';
+import { getProjectStoreIssues } from '../services/projectStoreApi.js';
 import { listProcurementRecords } from '../services/procurementIntakeApi.js';
 import { getJobCardMaterialInventory } from '../services/productionApi.js';
 import { normalizeInventoryItem } from '../utils/reportApiData.js';
@@ -13,7 +14,7 @@ import {
 
 const normalizeRequest = (row = {}) => {
   const payload = row.payload || {};
-  const items = (Array.isArray(row.items) ? row.items : []).map((item = {}) => ({
+  const items = (Array.isArray(row.items) ? row.items : []).map((item) => ({
     ...(item.payload || {}),
     ...item,
     materialId: item.materialId || item.material_id || item.payload?.materialId || '',
@@ -122,7 +123,7 @@ const StoreAckStrip = ({ mr, requests, inventory, indents }) => {
             className={`status-badge st-${r.status.toLowerCase().replace(/\s+/g, '-')}`}
             title={`${r.name}: required ${r.required} ${r.unit}, confirmed ${r.confirmed ?? '—'} ${r.unit}, shortage ${r.shortage} ${r.unit}`}
           >
-            {r.name}: {r.confirmed ?? '–'}/{r.required} {r.unit}{r.shortage > 0 ? ` (${r.shortage} short)` : ''}
+            {r.name}: {r.confirmed ?? '–'}/${r.required} {r.unit}{r.shortage > 0 ? ` (${r.shortage} short)` : ''}
           </span>
         ))}
       </div>
@@ -160,13 +161,15 @@ const MaterialStatusPanel = ({ jobCardNumber }) => {
     setInventory([]);
     setIndents([]);
     setIndentError('');
-    Promise.all([getMaterialRequests(), getStoreIssues(), getJobCardMaterialInventory(jobCardNumber)])
-      .then(async ([requestRows, issueRows, inventoryRows]) => {
+    Promise.all([getMaterialRequests(), getStoreIssues(), getProjectStoreIssues(jobCardNumber), getJobCardMaterialInventory(jobCardNumber)])
+      .then(async ([requestRows, issueRows, projectIssueRows, inventoryRows]) => {
         if (!active) return;
         const normalizedRequests = requestRows.map(normalizeRequest);
         const normalizedInventory = inventoryRows.map(normalizeInventoryItem);
         setRequests(normalizedRequests);
-        setStoreIssues(issueRows);
+        // Combine regular store issues and project store issues
+        const allIssues = [...issueRows, ...projectIssueRows];
+        setStoreIssues(allIssues);
         setInventory(normalizedInventory);
         try {
           const indentRows = await listProcurementRecords('purchaseIndent');
@@ -191,7 +194,6 @@ const MaterialStatusPanel = ({ jobCardNumber }) => {
         setError(`Job Card material data could not be loaded from PostgreSQL: ${loadError.message}`);
       })
       .finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
   }, [jobCardNumber]);
 
   const profile = useMemo(() => requests
@@ -286,27 +288,87 @@ const MaterialStatusPanel = ({ jobCardNumber }) => {
                 </tbody>
               </table>
             </div>
-
-            {issues.length > 0 && (
-              <div className="si-links-row">
-                <span className="muted-text">Store Issues: </span>
-                {issues.map((si) => (
-                  <button
-                    key={si.issueNumber}
-                    type="button"
-                    className="link-btn"
-                    onClick={() => navigate('/store/issues', { state: { viewIssue: si.issueNumber } })}
-                  >
-                    {si.issueNumber}
-                  </button>
-                ))}
-              </div>
-            )}
           </div>
         );
       })}
+
+      {(storeIssues.length > 0 && profile.length === 0) && (
+        <div className="project-issue-summary">
+          <div className="block-header">
+            <h4 className="block-title">Project Store Issues</h4>
+          </div>
+          <div className="history-table-wrapper">
+            <table className="history-table">
+              <thead>
+                <tr>
+                  <th>Issue No</th>
+                  <th>Project ID</th>
+                  <th>Job Card</th>
+                  <th>Receiver</th>
+                  <th>Status</th>
+                  <th>Issue Date</th>
+                </tr>
+              </thead>
+              <tbody>
+                {storeIssues.map((si) => (
+                  <tr key={si.issue_number}>
+                    <td>{si.issue_number}</td>
+                    <td>{si.project_id}</td>
+                    <td>{si.job_card_number}</td>
+                    <td>{si.receiver_name}</td>
+                    <td>
+                      <span className={`status-badge st-${String(si.acknowledgement_status || '').toLowerCase().replace(/\s+/g, '-')}`}>
+                        {si.acknowledgement_status || '—'}
+                      </span>
+                    </td>
+                    <td>{si.issue_date}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {profile.length > 0 && (
+        <div className="project-issue-summary">
+          <div className="block-header">
+            <h4 className="block-title">Project Store Issues (Linked)</h4>
+          </div>
+          <div className="history-table-wrapper">
+            <table className="history-table">
+              <thead>
+                <tr>
+                  <th>Issue No</th>
+                  <th>Project ID</th>
+                  <th>Job Card</th>
+                  <th>Receiver</th>
+                  <th>Status</th>
+                  <th>Issue Date</th>
+                </tr>
+              </thead>
+              <tbody>
+                {storeIssues.filter((si) => si.mrNumber && profile.some((p) => p.mr.mrNumber === si.mrNumber)).map((si) => (
+                  <tr key={si.issue_number}>
+                    <td>{si.issue_number}</td>
+                    <td>{si.project_id}</td>
+                    <td>{si.job_card_number}</td>
+                    <td>{si.receiver_name}</td>
+                    <td>
+                      <span className={`status-badge st-${String(si.acknowledgement_status || '').toLowerCase().replace(/\s+/g, '-')}`}>
+                        {si.acknowledgement_status || '—'}
+                      </span>
+                    </td>
+                    <td>{si.issue_date}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
 
-export default MaterialStatusPanel;
+export default MaterialStatusPanel

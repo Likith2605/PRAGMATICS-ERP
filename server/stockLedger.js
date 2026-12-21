@@ -264,6 +264,9 @@ export const postStockMovement = async (client, req, spec) => {
       JSON.stringify(safeAuditValues({ currentQty: after, location, locationQty: isOutbound ? Math.max(0, locationBefore - quantity) : locationBefore + quantity }))]
   );
 
+  if (!['TRANSFER_OUT', 'TRANSFER_IN'].includes(String(spec.movementType).toUpperCase())) {
+    await reconcileLowStockAlert(client, req, item, after);
+  }
   return { duplicate: false, ledgerId, itemCode: item.item_code, balanceAfter: after, batch };
 };
 
@@ -276,4 +279,79 @@ export const listStockLedger = async (client, sourceDocRef) => {
   return result.rows;
 };
 
-export default { postStockMovement, listStockLedger };
+const availableQuantity = (item, currentQty = item.current_qty) => {
+  const rawReserved = item.payload?.reservedQty ?? item.payload?.reserved_qty;
+  const reservedText = String(rawReserved ?? '');
+  const reserved = /^-?[0-9]+([.][0-9]+)?$/.test(reservedText)
+    ? Math.max(0, Number(reservedText))
+    : 0;
+  return Math.max(0, num(currentQty) - reserved);
+};
+
+export const reconcileLowStockAlert = async (client, req, item, currentQty = item.current_qty) => {
+  const reorderLevel = num(item.reorder_level);
+  const availableQty = availableQuantity(item, currentQty);
+  const active = reorderLevel > 0 && availableQty <= reorderLevel;
+  const stateResult = await client.query(
+    'SELECT is_active,episode FROM inventory_low_stock_alert_state WHERE item_code=$1 FOR UPDATE',
+    [item.item_code]
+  );
+  const state = stateResult.rows[0] || null;
+
+  if (!active) {
+    if (state?.is_active) {
+      await client.query(
+        `UPDATE inventory_low_stock_alert_state SET is_active=false,updated_at=now()
+          WHERE item_code=$1`,
+        [item.item_code]
+      );
+      await client.query(
+        `UPDATE erp_notifications SET resolved_at=now()
+          WHERE notification_type='low_stock_alert' AND reference_id=$1 AND resolved_at IS NULL`,
+        [item.item_code]
+      );
+    }
+    return { active: false, availableQty, reorderLevel };
+  }
+
+  if (state?.is_active) return { active: true, availableQty, reorderLevel, duplicate: true };
+
+  const episode = Number(state?.episode || 0) + 1;
+  if (state) {
+    await client.query(
+      `UPDATE inventory_low_stock_alert_state
+          SET is_active=true,episode=$2,updated_at=now()
+        WHERE item_code=$1`,
+      [item.item_code, episode]
+    );
+  } else {
+    await client.query(
+      `INSERT INTO inventory_low_stock_alert_state(item_code,is_active,episode)
+       VALUES($1,true,$2)`,
+      [item.item_code, episode]
+    );
+  }
+
+  const eventKey = `inventory-low-stock:${item.item_code}:${episode}`;
+  const notificationId = `low-stock-${createHash('sha256').update(eventKey).digest('hex').slice(0, 40)}`;
+  const unit = text(item.unit, 'Nos');
+  const message = `${item.material_name || item.item_code} (${item.item_code}) has reached its minimum reorder level. Available stock: ${availableQty} ${unit}. Minimum reorder level: ${reorderLevel} ${unit}.`;
+  await client.query(
+    `INSERT INTO erp_notifications(
+       id,event_key,target_department,notification_type,title,message,reference_id,
+       navigation_path,created_by
+     ) VALUES($1,$2,'Store Department','low_stock_alert','LOW STOCK ALERT',$3,$4,$5,$6)
+     ON CONFLICT(event_key) DO NOTHING`,
+    [
+      notificationId,
+      eventKey,
+      message,
+      item.item_code,
+      `/store/inventory/items?itemCode=${encodeURIComponent(item.item_code)}`,
+      req.user?.email || 'System'
+    ]
+  );
+  return { active: true, availableQty, reorderLevel, duplicate: false };
+};
+
+export default { postStockMovement, listStockLedger, reconcileLowStockAlert };

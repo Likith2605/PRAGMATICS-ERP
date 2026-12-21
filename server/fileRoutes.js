@@ -38,6 +38,7 @@ const PROCUREMENT_DOCUMENT_CATEGORIES = new Set([
     'approval'
 ]);
 const VYAVASTHA_MACHINERY_FILE_SCOPE = 'vyavastha-machinery-asset';
+const CUSTOMER_PO_FILE_SCOPE = 'customer-po';
 
 // Accepts URL-encoded ids (encodeURIComponent output may contain %XX).
 const SAFE_ID = /^[A-Za-z0-9._:%-]{1,160}$/;
@@ -414,6 +415,10 @@ router.get('/procurement/:id/content', async(req, res) => {
     if (content.length !== Number(row.size_bytes)) {
         throw Object.assign(new Error(`Stored file '${id}' failed its size integrity check.`), { status: 409 });
     }
+    const contentChecksum = createHash('sha256').update(content).digest('hex');
+    if (row.checksum_sha256 && String(row.checksum_sha256).toLowerCase() !== contentChecksum) {
+        throw Object.assign(new Error(`Stored file '${id}' failed its SHA-256 integrity check.`), { status: 409 });
+    }
     const fileName = String(row.file_name || 'document');
     const safeFileName = fileName.replace(/[^\x20-\x7e]|["\\;]/g, '_');
     res.set({
@@ -436,6 +441,7 @@ router.get('/:id/content', async(req, res) => {
     const row = result.rows[0];
     if (row.scope === VYAVASTHA_MACHINERY_FILE_SCOPE) throw notFound(`File '${id}' not found`);
     if (row.scope === 'hr-employee') throw notFound(`File '${id}' not found`);
+    if (row.scope === CUSTOMER_PO_FILE_SCOPE) throw notFound(`File '${id}' not found`);
     await authorizeProcurementDocumentRead(req, row);
     authorizeQualityCheckFileRead(req, row);
     if (row.scope === 'drawing') {
@@ -445,6 +451,10 @@ router.get('/:id/content', async(req, res) => {
     const content = Buffer.from(row.content);
     if (content.length !== Number(row.size_bytes)) {
         throw Object.assign(new Error(`Stored file '${id}' failed its size integrity check.`), { status: 409 });
+    }
+    const contentChecksum = createHash('sha256').update(content).digest('hex');
+    if (row.checksum_sha256 && String(row.checksum_sha256).toLowerCase() !== contentChecksum) {
+        throw Object.assign(new Error(`Stored file '${id}' failed its SHA-256 integrity check.`), { status: 409 });
     }
     const fileName = String(row.file_name || 'document');
     const asciiFileName = fileName.replace(/[^\x20-\x7e]|["\\;]/g, '_');
@@ -458,7 +468,7 @@ router.get('/:id/content', async(req, res) => {
         'X-File-Name': Buffer.from(fileName, 'utf8').toString('base64url'),
         'X-File-Mime-Type': String(row.mime_type || 'application/octet-stream').replace(/[\r\n]/g, ''),
         'X-File-Metadata': Buffer.from(JSON.stringify(normalizeMetadata(row.metadata))).toString('base64url'),
-        'X-File-Checksum-Sha256': row.checksum_sha256 || '',
+        'X-File-Checksum-Sha256': contentChecksum,
         'X-File-Size-Bytes': String(content.length)
     });
     res.send(content);
@@ -471,6 +481,7 @@ router.get('/:id', async(req, res) => {
     const row = result.rows[0];
     if (row.scope === VYAVASTHA_MACHINERY_FILE_SCOPE) throw notFound(`File '${id}' not found`);
     if (row.scope === 'hr-employee') throw notFound(`File '${id}' not found`);
+    if (row.scope === CUSTOMER_PO_FILE_SCOPE) throw notFound(`File '${id}' not found`);
     await authorizeProcurementDocumentRead(req, row);
     authorizeQualityCheckFileRead(req, row);
     if (row.scope === 'drawing') {
@@ -501,12 +512,18 @@ const upsert = async(req, res) => {
     if (scope === 'hr-employee') {
         throw forbidden('Use the HR employee document endpoint to upload employee documents.');
     }
+    if (scope === CUSTOMER_PO_FILE_SCOPE) {
+        throw forbidden('Use the Customer PO document endpoint to upload Customer PO attachments.');
+    }
     if (scope === 'procurement') {
         throw forbidden('Use the procurement document upload endpoint to create procurement attachments.');
     }
     const existing = await getPool().query('SELECT scope FROM file_blobs WHERE id=$1', [id]);
     if (existing.rows[0]?.scope === 'hr-employee') {
         throw forbidden('Employee documents can only be changed through the HR employee document endpoint.');
+    }
+    if (existing.rows[0]?.scope === CUSTOMER_PO_FILE_SCOPE) {
+        throw forbidden('Customer PO documents can only be changed through their Customer PO record.');
     }
     if (existing.rows[0]?.scope === VYAVASTHA_MACHINERY_FILE_SCOPE) {
         throw forbidden('Machinery asset attachments can only be changed through their asset record.');
@@ -596,6 +613,9 @@ router.delete('/:id', requireAdmin, async(req, res) => {
     }
     if (prior.rows[0].scope === VYAVASTHA_MACHINERY_FILE_SCOPE) {
         throw forbidden('Machinery asset attachments can only be deleted through their asset record.');
+    }
+    if (prior.rows[0].scope === CUSTOMER_PO_FILE_SCOPE) {
+        throw forbidden('Customer PO attachments can only be removed through their Customer PO record.');
     }
     const references = await getPool().query(
         `SELECT EXISTS(SELECT 1 FROM module_records WHERE data::text LIKE $1) AS referenced`, [`%${id}%`]

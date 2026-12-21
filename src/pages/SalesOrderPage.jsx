@@ -20,6 +20,8 @@ import { listQuotations } from '../services/quotationApi.js';
 import { getCustomerPurchaseOrders } from '../services/customerPurchaseOrderApi.js';
 import { isAdmin } from '../utils/auth.js';
 import { normalizeCustomerDetails } from '../utils/customerDetails.js';
+import { formatCustomerPhone } from '../../shared/customerPhone.js';
+import CountryCodePhoneInput from '../components/CountryCodePhoneInput.jsx';
 import {
   findEligibleCustomerPurchaseOrders,
   resolveCustomerPOSelection
@@ -52,8 +54,8 @@ const generateSONumber = () => {
 
 const emptyItem = {
   itemCode: '',
+  partNumber: '',
   itemName: '',
-  drawingNo: '',
   hsnSac: '',
   quantity: '',
   unit: 'Nos',
@@ -109,6 +111,9 @@ const SalesOrderPage = () => {
     companyName: '',
     address: '',
     contactNumber: '',
+    countryCode: '',
+    nationalNumber: '',
+    countryIso: '',
     email: '',
     gstNumber: '',
     state: ''
@@ -284,6 +289,9 @@ const SalesOrderPage = () => {
           companyName: sourceCustomerDetails.companyName || prev.companyName,
           address: sourceCustomerDetails.address || prev.address,
           contactNumber: sourceCustomerDetails.contactNumber || prev.contactNumber,
+          countryCode: sourceCustomerDetails.countryCode || prev.countryCode,
+          nationalNumber: sourceCustomerDetails.nationalNumber || prev.nationalNumber,
+          countryIso: sourceCustomerDetails.countryIso || prev.countryIso,
           email: sourceCustomerDetails.email || prev.email,
           gstNumber: sourceCustomerDetails.gstNumber || prev.gstNumber,
           state: sourceCustomerDetails.state || prev.state
@@ -528,15 +536,6 @@ const SalesOrderPage = () => {
     });
   };
 
-  const handleCreateDeliveryChallan = (so) => {
-    navigate('/delivery-challan', {
-      state: {
-        fromSalesOrder: true,
-        salesOrder: so
-      }
-    });
-  };
-
   const handleGenerateInvoice = (so) => {
     navigate('/customer-invoice', {
       state: {
@@ -723,8 +722,6 @@ const SalesOrderPage = () => {
                                   setMode('create');
                                 } else if (act === 'production') {
                                   handleSendToProduction(so.payload);
-                                } else if (act === 'challan') {
-                                  handleCreateDeliveryChallan(so.payload);
                                 } else if (act === 'invoice') {
                                   handleGenerateInvoice(so.payload);
                                 } else if (act === 'export_invoice') {
@@ -743,7 +740,6 @@ const SalesOrderPage = () => {
                             >
                               <option value="" disabled>Workflow Actions</option>
                               <option value="production">Send to Production</option>
-                              <option value="challan">Create Delivery Challan</option>
                               <option value="invoice">Generate Tax Invoice</option>
                               <option value="export_invoice">🌐 Generate Export Invoice</option>
                               <option value="po">Buy Raw Materials (PO)</option>
@@ -968,11 +964,7 @@ const SalesOrderPage = () => {
                 </div>
                 <div className="field-group">
                   <label>Contact Number</label>
-                  <input
-                    type="text"
-                    value={customerDetails.contactNumber}
-                    onChange={(e) => setCustomerDetails({ ...customerDetails, contactNumber: e.target.value })}
-                  />
+                  <CountryCodePhoneInput value={customerDetails} onChange={(phone) => setCustomerDetails((current) => ({ ...current, ...phone, contactNumber: formatCustomerPhone(phone) }))} idPrefix="sales-order-customer-phone" />
                 </div>
                 <div className="field-group">
                   <label>GST Number</label>
@@ -994,8 +986,8 @@ const SalesOrderPage = () => {
                   <thead>
                     <tr>
                       <th style={{ width: '40px' }}>SL.No</th>
+                      <th style={{ width: '140px' }}>Item / Part No.</th>
                       <th style={{ width: '260px' }}>Item Description</th>
-                      <th style={{ width: '140px' }}>Drawing No.</th>
                       <th style={{ width: '110px' }}>HSN/SAC</th>
                       <th style={{ width: '90px' }}>Qty</th>
                       <th style={{ width: '110px' }}>Unit</th>
@@ -1012,15 +1004,15 @@ const SalesOrderPage = () => {
                         <td>
                           <input
                             type="text"
-                            value={item.itemName || ''}
-                            onChange={(e) => handleFieldChange(idx, 'itemName', e.target.value)}
+                            value={item.partNumber || item.drawingNo || ''}
+                            onChange={(e) => handleFieldChange(idx, 'partNumber', e.target.value)}
                           />
                         </td>
                         <td>
                           <input
                             type="text"
-                            value={item.drawingNo || ''}
-                            onChange={(e) => handleFieldChange(idx, 'drawingNo', e.target.value)}
+                            value={item.itemName || ''}
+                            onChange={(e) => handleFieldChange(idx, 'itemName', e.target.value)}
                           />
                         </td>
                         <td>
@@ -1219,6 +1211,11 @@ const SalesOrderPage = () => {
                   <div className="doc-half-box">
                     <div className="doc-box-header">Customer Information:</div>
                     <div className="doc-box-body">
+                      {String(selectedOrder.customerDetails?.customerName || '').trim() && (
+                        <div className="doc-customer-contact">
+                          Kind Attn: {selectedOrder.customerDetails.customerName}
+                        </div>
+                      )}
                       <div className="doc-customer-name">
                         {selectedOrder.customerDetails?.companyName || selectedOrder.customerDetails?.customerName || '-'}
                       </div>
@@ -1226,8 +1223,11 @@ const SalesOrderPage = () => {
                         <div className="doc-customer-address">{selectedOrder.customerDetails.address}</div>
                       )}
                       <div className="doc-customer-inline">
-                        {selectedOrder.customerDetails?.contactNumber && (
-                          <div>Contact: {selectedOrder.customerDetails.contactNumber}</div>
+                        {formatCustomerPhone(selectedOrder.customerDetails) && (
+                          <div>Contact: {formatCustomerPhone(selectedOrder.customerDetails)}</div>
+                        )}
+                        {selectedOrder.customerDetails?.gstNumber && (
+                          <div>GSTIN: {selectedOrder.customerDetails.gstNumber}</div>
                         )}
                         {selectedOrder.customerDetails?.state && (
                           <div>State: {selectedOrder.customerDetails.state}</div>
@@ -1280,7 +1280,7 @@ const SalesOrderPage = () => {
                   <thead>
                     <tr>
                       <th className="th-slno">SL.No</th>
-                      <th style={{ textAlign: 'left', width: '130px' }}>Drawing No.</th>
+                      <th style={{ textAlign: 'left', width: '130px' }}>Item / Part No.</th>
                       <th style={{ textAlign: 'left' }}>Item Description</th>
                       <th className="th-hsnSac">HSN/SAC</th>
                       <th className="th-quantity text-right">Qty</th>
@@ -1294,7 +1294,7 @@ const SalesOrderPage = () => {
                     {selectedOrder.items?.map((item, idx) => (
                       <tr key={idx}>
                         <td className="text-center">{idx + 1}</td>
-                        <td className="text-left">{item.drawingNo || '-'}</td>
+                        <td className="text-left">{item.partNumber || item.drawingNo || '-'}</td>
                         <td className="text-left">
                           <div className="doc-item-title">{item.itemName || '-'}</div>
                         </td>

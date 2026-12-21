@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Archive, ArrowDownLeft, Building2, CircleAlert, ClipboardList, FileCheck2,
@@ -18,6 +18,8 @@ import { listSalesOrders } from '../services/salesOrderApi.js';
 import { listModuleRecords } from '../services/moduleRecordsApi.js';
 import { listAvailabilityChecks } from '../services/availabilityCheckApi.js';
 import { listRequirements } from '../services/productionApi.js';
+import { listDispatchRequests } from '../services/productionApi.js';
+import { listPostgresNotifications, markPostgresNotificationsRead } from '../services/notificationApi.js';
 import { normalizeInventoryItem, normalizeStockLedgerEntry } from '../utils/reportApiData.js';
 import './purchase-dashboard.css';
 import './store-dashboard.css';
@@ -281,8 +283,42 @@ const StoreDataTable = ({ columns, rows, empty, children }) => (
   </table></div>
 );
 
-const StoreDashboardContent = ({ dash, awaitingReqs, indents, receipts, inventory, issues, transactions, navigate }) => {
+const StoreDashboardContent = ({ dash, awaitingReqs, indents, receipts, inventory, issues, transactions, dispatchRequests, navigate }) => {
+  const [lowStockAlerts, setLowStockAlerts] = useState([]);
+  const [lowStockAlertError, setLowStockAlertError] = useState('');
+  const refreshLowStockAlerts = useCallback(async () => {
+    try {
+      const result = await listPostgresNotifications();
+      const alerts = Array.isArray(result.records) ? result.records : [];
+      setLowStockAlerts(alerts.filter((alert) =>
+        alert.type === 'low_stock_alert' && !alert.read && !alert.resolved
+      ));
+      setLowStockAlertError('');
+    } catch (error) {
+      setLowStockAlertError(error.message || 'Low-stock alerts could not be loaded.');
+    }
+  }, []);
+  useEffect(() => {
+    void refreshLowStockAlerts();
+    const interval = window.setInterval(() => { void refreshLowStockAlerts(); }, 30000);
+    window.addEventListener('focus', refreshLowStockAlerts);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', refreshLowStockAlerts);
+    };
+  }, [refreshLowStockAlerts]);
+  const acknowledgeLowStockAlert = async (id) => {
+    try {
+      await markPostgresNotificationsRead([id]);
+      setLowStockAlerts((current) => current.filter((alert) => alert.id !== id));
+      setLowStockAlertError('');
+      window.dispatchEvent(new Event('erp-notifications-updated'));
+    } catch (error) {
+      setLowStockAlertError(error.message || 'The low-stock alert could not be acknowledged.');
+    }
+  };
   const pendingQC = dash.quality.awaitingCheck || [];
+  const pendingDispatchRequests = dispatchRequests.filter((request) => request.status === 'Pending');
   const acceptedUnposted = dash.store.sections.acceptedAwaitingPosting || [];
   const rejectedRows = dash.store.sections.rejectedMaterials || [];
   const replacementRows = dash.store.sections.replacementAwaitingReceipt || [];
@@ -291,6 +327,7 @@ const StoreDashboardContent = ({ dash, awaitingReqs, indents, receipts, inventor
   const sortedIssues = [...issues].sort((a, b) => String(b.issueDate || '').localeCompare(String(a.issueDate || '')));
   const totalQty = (items, field) => (items || []).reduce((sum, item) => sum + (Number(item[field]) || 0), 0);
   const summaryItems = [
+    { label: 'Production Dispatch Requests', value: pendingDispatchRequests.length },
     { label: 'Pending Item Requirements', value: awaitingReqs.length },
     { label: 'Pending Purchase Indents', value: dash.store.indentsSubmitted },
     { label: 'Material Receipts', value: dash.store.receipts },
@@ -329,7 +366,48 @@ const StoreDashboardContent = ({ dash, awaitingReqs, indents, receipts, inventor
 
   return (
     <div className="store-dashboard-content">
+      {lowStockAlertError && lowStockAlerts.length === 0 && <div className="form-error" role="alert">{lowStockAlertError}</div>}
+      {lowStockAlerts.length > 0 && (
+        <div className="low-stock-alert-backdrop">
+          <section className="low-stock-alert-dialog" role="alertdialog" aria-modal="true" aria-labelledby="low-stock-alert-title">
+            <header className="low-stock-alert-heading">
+              <CircleAlert size={22} aria-hidden="true" />
+              <div>
+                <h2 id="low-stock-alert-title">LOW STOCK ALERT</h2>
+                <p>{lowStockAlerts.length} item{lowStockAlerts.length === 1 ? '' : 's'} need replenishment review.</p>
+              </div>
+            </header>
+            {lowStockAlertError && <div className="form-error" role="alert">{lowStockAlertError}</div>}
+            <div className="low-stock-alert-list">
+              {lowStockAlerts.map((alert) => (
+                <article className="low-stock-alert-item" key={alert.id}>
+                  <strong>{alert.title}</strong>
+                  <p>{alert.message}</p>
+                  <time dateTime={alert.createdAt || undefined}>{alert.dateTime}</time>
+                  <div className="low-stock-alert-actions">
+                    <button type="button" className="button-small button-primary" onClick={() => navigate(alert.link || '/store/inventory/low')}>
+                      View Inventory
+                    </button>
+                    <button type="button" className="button-small button-secondary" onClick={() => acknowledgeLowStockAlert(alert.id)}>
+                      Acknowledge
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </div>
+          </section>
+        </div>
+      )}
       <StoreSummary items={summaryItems} />
+
+      <StoreSection title="Production Dispatch Requests" note="Completed Job Cards with Final QC PASS, waiting for Store to create a Delivery Challan">
+        <StoreDataTable columns={['Job Card', 'Project ID', 'Sales Order', 'Customer', 'Part / Component', 'Eligible Qty', 'QC', 'Status', 'Action']} rows={pendingDispatchRequests} empty="No Production dispatch requests are waiting for Store review.">
+          {(rows) => rows.map((row) => <tr key={row.id}>
+            <td><strong>{row.jobCardNumber}</strong></td><td>{row.projectId || '—'}</td><td>{row.salesOrderNo || '—'}</td><td>{row.customerName || '—'}</td><td>{row.partName || '—'}</td><td>{row.eligibleQuantity || 0}</td><td>{row.qcStatus || '—'}</td><td><span className={badgeClass(row.status)}>{row.status}</span></td>
+            <td><button className="button-small button-secondary" onClick={() => navigate('/delivery-challan')}>Review</button></td>
+          </tr>)}
+        </StoreDataTable>
+      </StoreSection>
 
       <StoreSection title="A. Item Requirements" note="Production requirements waiting for Store stock review">
         <StoreDataTable columns={['Requirement', 'Project ID', 'Production Job', 'Customer', 'Date', 'Items', 'Status', 'Action']} rows={awaitingReqs} empty="No Item Requirement is awaiting Store review.">
@@ -420,7 +498,7 @@ const StoreDashboardContent = ({ dash, awaitingReqs, indents, receipts, inventor
 const EMPTY_WORKFLOW_DATA = {
   indents: [], enquiries: [], quotations: [], purchaseOrders: [], receipts: [],
   salesOrders: [], availabilityChecks: [], qualityChecks: [], rejections: [],
-  inventoryItems: [], stockTransactions: [], storeIssues: [], requirements: [], loadErrors: []
+  inventoryItems: [], stockTransactions: [], storeIssues: [], requirements: [], dispatchRequests: [], loadErrors: []
 };
 
 const loadDashboardSource = async (label, allowed, load, errors) => {
@@ -440,7 +518,7 @@ const loadWorkflowDashboardData = async () => {
   const canReadProductionInventory = !canReadInventory && hasPermission('production.view');
   const [indents, enquiries, quotations, purchaseOrders, receipts, salesOrders,
     availabilityChecks, recordChecks, receiptChecks, rejections,
-    inventoryRows, ledgerRows, storeIssues, requirements] = await Promise.all([
+    inventoryRows, ledgerRows, storeIssues, requirements, dispatchRequests] = await Promise.all([
     loadDashboardSource('Purchase Indents', hasPermission('indent.view'), () => listProcurementRecords('purchaseIndent'), errors),
     loadDashboardSource('Vendor Enquiries', hasPermission('purchase_request.view'), () => listProcurementRecords('vendorEnquiry'), errors),
     loadDashboardSource('Vendor Quotations', hasPermission('purchase_request.view'), () => listProcurementRecords('vendorQuotation'), errors),
@@ -460,7 +538,8 @@ const loadWorkflowDashboardData = async () => {
         : records),
     loadDashboardSource('Inventory Movements', canRead('inventory.transaction.view', 'material_issue.view'), listAllStockLedger, errors),
     loadDashboardSource('Store Issues', canRead('store.module', 'material_issue.view', 'production.view'), getStoreIssues, errors),
-    loadDashboardSource('Production Requirements', canRead('production.view', 'job_card.view', 'store.module'), listRequirements, errors)
+    loadDashboardSource('Production Requirements', canRead('production.view', 'job_card.view', 'store.module'), listRequirements, errors),
+    loadDashboardSource('Production Dispatch Requests', hasPermission('delivery.view'), listDispatchRequests, errors)
   ]);
   return {
     indents, enquiries, quotations, purchaseOrders, receipts, salesOrders,
@@ -470,7 +549,7 @@ const loadWorkflowDashboardData = async () => {
     rejections,
     inventoryItems: inventoryRows.map(normalizeInventoryItem),
     stockTransactions: ledgerRows.map(normalizeStockLedgerEntry),
-    storeIssues, requirements, loadErrors: errors
+    storeIssues, requirements, dispatchRequests, loadErrors: errors
   };
 };
 
@@ -788,7 +867,7 @@ const WorkflowDashboardPage = () => {
         </>
       )}
 
-      {isStore && <StoreDashboardContent dash={dash} awaitingReqs={awaitingReqs} indents={indents} receipts={receipts} inventory={storeInventory} issues={storeIssues} transactions={stockTransactions} navigate={navigate} />}
+      {isStore && <StoreDashboardContent dash={dash} awaitingReqs={awaitingReqs} indents={indents} receipts={receipts} inventory={storeInventory} issues={storeIssues} transactions={stockTransactions} dispatchRequests={sourceData.dispatchRequests} navigate={navigate} />}
 
       {isPurchase && <PurchaseDashboardContent dash={dash} indents={indents} recentTransactions={purchaseActivity} supplierCount={supplierCount} navigate={navigate} />}
 

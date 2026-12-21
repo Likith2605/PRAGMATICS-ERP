@@ -13,7 +13,31 @@ const TOKEN_RE = /^[A-Za-z0-9._:-]{8,120}$/;
 const MAX_RECORD_BYTES = Number(process.env.MAX_RECORD_ITEM_BYTES || 2 * 1024 * 1024);
 const badRequest = (message) => Object.assign(new Error(message), { status: 400 });
 const notFound = (message) => Object.assign(new Error(message), { status: 404 });
-const view = (row) => ({ ...row.data, projectId: row.record_id, version: Number(row.version), updatedAt: row.updated_at?.toISOString?.() || row.updated_at });
+const normalizeItemPartNumbers = (data) => ({
+    ...data,
+    items: Array.isArray(data.items)
+        ? data.items.map((item) => item && typeof item === 'object' && !Array.isArray(item)
+            ? { ...item, itemPartNo: String(item.itemPartNo ?? '').trim() }
+            : item)
+        : data.items
+});
+const normalizeEmptyQuantities = (data) => ({
+    ...data,
+    items: Array.isArray(data.items)
+        ? data.items.map((item) => item && typeof item === 'object' && !Array.isArray(item)
+            ? { ...item, quantity: item.quantity === '' || item.quantity == null ? null : item.quantity }
+            : item)
+        : data.items
+});
+const view = (row) => {
+    const data = normalizeItemPartNumbers(row.data);
+    if (Array.isArray(row.item_part_numbers) && Array.isArray(data.items)) {
+        data.items = data.items.map((item, index) => item && typeof item === 'object' && !Array.isArray(item)
+            ? { ...item, itemPartNo: String(row.item_part_numbers[index] ?? item.itemPartNo ?? '').trim() }
+            : item);
+    }
+    return { ...data, projectId: row.record_id, version: Number(row.version), updatedAt: row.updated_at?.toISOString?.() || row.updated_at };
+};
 const canonicalJSON = (value) => {
     if (Array.isArray(value)) return `[${value.map(canonicalJSON).join(',')}]`;
     if (value && typeof value === 'object') {
@@ -23,6 +47,23 @@ const canonicalJSON = (value) => {
 };
 const drawingFileId = (projectId, drawingNo) =>
     `drawing::${encodeURIComponent(projectId)}::${encodeURIComponent(drawingNo)}`;
+
+const syncItemPartNumbers = async (client, enquiryId, items) => {
+    await client.query(
+        'DELETE FROM customer_enquiry_item_parts WHERE storage_key=$1 AND enquiry_id=$2',
+        [KEY, enquiryId]
+    );
+    const rows = items.map((item, index) => ({
+        line_number: index + 1,
+        item_part_no: item?.itemPartNo || ''
+    }));
+    await client.query(
+        `INSERT INTO customer_enquiry_item_parts (storage_key,enquiry_id,line_number,item_part_no)
+         SELECT $1,$2,line.line_number,line.item_part_no
+         FROM jsonb_to_recordset($3::jsonb) AS line(line_number integer,item_part_no text)`,
+        [KEY, enquiryId, JSON.stringify(rows)]
+    );
+};
 
 router.use(requireCurrentResetEpoch);
 
@@ -69,7 +110,8 @@ const validateEnquiry = (data) => {
     if (JSON.stringify(data).length > MAX_RECORD_BYTES) throw Object.assign(new Error('Enquiry exceeds the configured record size limit.'), { status: 413 });
     if (!String(data.customerName || '').trim() || !String(data.companyName || '').trim()) throw badRequest('Customer and company names are required.');
     if (!String(data.requestedDate || '').trim() || !String(data.address || '').trim()) throw badRequest('Requested date and address are required.');
-    if (!Array.isArray(data.items) || !data.items.some((item) => String(item?.itemName || '').trim() && Number(item?.quantity) > 0)) throw badRequest('At least one enquiry item with a name and positive quantity is required.');
+    if (data.items == null) data.items = [];
+    if (!Array.isArray(data.items)) throw badRequest('Enquiry items must be an array.');
     const contactError = findChangedContactValidationError(data);
     if (contactError) throw badRequest(contactError);
 };
@@ -84,7 +126,13 @@ const audit = (client, req, { id, action, before = null, after = null, reason = 
 
 router.get('/', async (_req, res) => {
     const result = await getPool().query(
-        'SELECT record_id, data, version, updated_at FROM module_records WHERE storage_key=$1 ORDER BY updated_at DESC, record_id', [KEY]
+        `SELECT mr.record_id,mr.data,mr.version,mr.updated_at,
+                (SELECT COALESCE(jsonb_agg(item_part.item_part_no ORDER BY item_part.line_number),'[]'::jsonb)
+                   FROM customer_enquiry_item_parts AS item_part
+                  WHERE item_part.storage_key=mr.storage_key AND item_part.enquiry_id=mr.record_id) AS item_part_numbers
+           FROM module_records AS mr
+          WHERE mr.storage_key=$1
+          ORDER BY mr.updated_at DESC,mr.record_id`, [KEY]
     );
     res.json({ records: result.rows.map(view) });
 });
@@ -93,7 +141,12 @@ router.get('/:id', async (req, res) => {
     const id = String(req.params.id || '');
     if (!ID_RE.test(id)) throw badRequest('Invalid enquiry ID.');
     const result = await getPool().query(
-        'SELECT record_id,data,version,updated_at FROM module_records WHERE storage_key=$1 AND record_id=$2',
+        `SELECT mr.record_id,mr.data,mr.version,mr.updated_at,
+                (SELECT COALESCE(jsonb_agg(item_part.item_part_no ORDER BY item_part.line_number),'[]'::jsonb)
+                   FROM customer_enquiry_item_parts AS item_part
+                  WHERE item_part.storage_key=mr.storage_key AND item_part.enquiry_id=mr.record_id) AS item_part_numbers
+           FROM module_records AS mr
+          WHERE mr.storage_key=$1 AND mr.record_id=$2`,
         [KEY, id]
     );
     if (!result.rowCount) throw notFound(`Enquiry '${id}' was not found in PostgreSQL.`);
@@ -101,7 +154,7 @@ router.get('/:id', async (req, res) => {
 });
 
 router.post('/', async (req, res) => {
-    const data = { ...(req.body?.data || {}) };
+    const data = normalizeEmptyQuantities(normalizeItemPartNumbers({ ...(req.body?.data || {}) }));
     const createToken = String(req.body?.createToken || '').trim();
     if (!TOKEN_RE.test(createToken)) throw badRequest('A valid enquiry create token is required.');
     validateEnquiry(data);
@@ -142,6 +195,7 @@ router.post('/', async (req, res) => {
              VALUES($1,$2,$3::jsonb,1,now(),$4,$5) RETURNING record_id,data,version,updated_at`,
             [KEY, projectId, JSON.stringify(data), String(req.user.email || 'unknown').slice(0, 120), createToken]
         );
+        await syncItemPartNumbers(client, projectId, data.items);
         await audit(client, req, { id: projectId, action: 'CREATE', after: data });
         await client.query('COMMIT');
         res.status(201).json({ record: view(inserted.rows[0]), idempotentReplay: false });
@@ -155,7 +209,7 @@ router.put('/:id', async (req, res) => {
     const id = String(req.params.id || '');
     if (!ID_RE.test(id)) throw badRequest('Invalid enquiry ID.');
     const version = Math.max(0, Math.floor(Number(req.body?.version) || 0));
-    const data = { ...(req.body?.data || {}) };
+    const data = normalizeEmptyQuantities(normalizeItemPartNumbers({ ...(req.body?.data || {}) }));
     validateEnquiry(data);
     const client = await getPool().connect();
     try {
@@ -178,6 +232,7 @@ router.put('/:id', async (req, res) => {
             'UPDATE module_records SET data=$3::jsonb,version=version+1,updated_at=now(),updated_by=$4 WHERE storage_key=$1 AND record_id=$2 RETURNING record_id,data,version,updated_at',
             [KEY, id, JSON.stringify(data), String(req.user.email || 'unknown').slice(0, 120)]
         );
+        await syncItemPartNumbers(client, id, data.items);
         await audit(client, req, { id, action: 'UPDATE', before: current.rows[0].data, after: data });
         await client.query('COMMIT');
         res.json({ record: view(saved.rows[0]) });

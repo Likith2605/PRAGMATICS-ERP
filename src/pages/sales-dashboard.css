@@ -1,55 +1,208 @@
-.app-shell .sales-dashboard { gap: 14px; }
-.app-shell .sales-dashboard-header { align-items: center; }
-.app-shell .sales-dashboard-header .page-description { max-width: 760px; margin: 3px 0 0; }
-.app-shell .sales-refresh { min-height: 34px; padding: 6px 12px; }
-.app-shell .sales-dashboard-filters {
-  display: grid;
-  grid-template-columns: minmax(220px, 2fr) repeat(3, minmax(145px, 1fr));
-  align-items: end;
-  gap: 12px;
-  padding: 14px;
+.app-shell .sales-dashboard {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
 }
-.app-shell .sales-dashboard-filters label { display: flex; flex-direction: column; gap: 5px; color: var(--erp-muted); font-size: 11px; }
-.app-shell .sales-dashboard-filters input,
-.app-shell .sales-dashboard-filters select { width: 100%; min-height: 35px; padding: 7px 9px; color: var(--erp-text); font-size: 12px; }
-.app-shell .sales-dashboard-summary,
-.app-shell .sales-dashboard-section,
-.app-shell .sales-dashboard-quick-actions { padding: 15px 16px; }
-.app-shell .sales-dashboard-section h2,
-.app-shell .sales-dashboard-quick-actions h2 { margin: 0 0 11px; color: var(--erp-navy); font-size: 15px; font-weight: 500; line-height: 21px; }
-.app-shell .sales-dashboard-summary h2 { margin: -15px -16px 12px; padding: 9px 16px; color: var(--erp-navy); background: #f1f6fa; border-bottom: 1px solid #dfe9f0; border-radius: 7px 7px 0 0; font-size: 15px; font-weight: 500; line-height: 21px; }
-.app-shell .sales-summary-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
-.app-shell .sales-summary-item { display: flex; flex-direction: column; gap: 5px; min-width: 0; padding: 9px 10px; border: 1px solid var(--erp-border); border-radius: 5px; }
+.app-shell .sales-dashboard-header { align-items: center; }
+.app-shell .sales-dashboard-header h1 { margin-bottom: 1px; }
+.app-shell .sales-dashboard-header .page-description { max-width: 760px; margin: 2px 0 0; }
+.app-shell .sales-refresh { min-height: 32px; padding: 5px 12px; font-size: 12px; }
+
+.app-shell .sales-dashboard-notice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding: 8px 11px;
+  border: 1px solid #f0d9a8;
+  border-radius: 6px;
+  background: #fffaf0;
+  color: #7a4b00;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.app-shell .sales-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 10px;
+}
+.app-shell .sales-summary-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: 68px;
+  padding: 9px 10px;
+  border: 1px solid var(--erp-border);
+  border-radius: 7px;
+  color: inherit;
+  text-decoration: none;
+  transition: box-shadow .15s ease, transform .15s ease;
+}
+.app-shell .sales-summary-item:hover {
+  box-shadow: 0 3px 10px rgba(15, 23, 42, .08);
+  transform: translateY(-1px);
+}
+@media (min-width: 1121px) {
+  .app-shell .sales-kpi-card:not(:last-child)::after {
+    content: '›';
+    position: absolute;
+    top: 50%;
+    right: -9px;
+    z-index: 2;
+    width: 8px;
+    color: #94a3b8;
+    font-size: 15px;
+    font-weight: 700;
+    line-height: 1;
+    text-align: center;
+    pointer-events: none;
+    transform: translateY(-50%);
+  }
+}
 .app-shell .sales-summary-item:nth-child(1) { background: #eff6ff; border-color: #d7e5f5; }
 .app-shell .sales-summary-item:nth-child(2) { background: #fff9e9; border-color: #efe3bd; }
 .app-shell .sales-summary-item:nth-child(3) { background: #eff8f1; border-color: #d8e9dc; }
 .app-shell .sales-summary-item:nth-child(4) { background: #f6f1fb; border-color: #e5dcf0; }
 .app-shell .sales-summary-item:nth-child(5) { background: #fff5eb; border-color: #f0dfcc; }
 .app-shell .sales-summary-item:nth-child(6) { background: #fff1f4; border-color: #efdce2; }
-.app-shell .sales-summary-item span { color: var(--erp-muted); font-size: 11px; line-height: 15px; }
-.app-shell .sales-summary-item strong { color: var(--erp-navy); font-size: 19px; font-weight: 500; font-variant-numeric: tabular-nums; }
-.app-shell .sales-dashboard-section .history-table-wrapper { margin-top: 0; }
-.app-shell .sales-table { min-width: 900px; }
-.app-shell .sales-table td { vertical-align: middle; }
-.app-shell .sales-table td:first-child { white-space: nowrap; font-variant-numeric: tabular-nums; }
-.app-shell .sales-table .status-badge { white-space: nowrap; }
+.app-shell .sales-kpi-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, .72);
+  color: var(--erp-navy);
+}
+.app-shell .sales-kpi-card-1 .sales-kpi-icon { color: #2563eb; }
+.app-shell .sales-kpi-card-2 .sales-kpi-icon { color: #b7791f; }
+.app-shell .sales-kpi-card-3 .sales-kpi-icon { color: #2f855a; }
+.app-shell .sales-kpi-card-4 .sales-kpi-icon { color: #7c3aed; }
+.app-shell .sales-kpi-card-5 .sales-kpi-icon { color: #c05621; }
+.app-shell .sales-kpi-card-6 .sales-kpi-icon { color: #b8325a; }
+.app-shell .sales-kpi-copy { display: flex; flex-direction: column; min-width: 0; }
+.app-shell .sales-kpi-label {
+  display: -webkit-box;
+  overflow: hidden;
+  max-height: 26px;
+  color: var(--erp-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: .01em;
+  line-height: 13px;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.app-shell .sales-kpi-copy strong {
+  color: var(--erp-navy);
+  font-size: 21px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 26px;
+}
+
+.app-shell .sales-dashboard-columns {
+  display: grid;
+  grid-template-columns: minmax(0, .94fr) minmax(0, 1.26fr);
+  gap: 10px;
+  align-items: start;
+}
+.app-shell .sales-dashboard-panel { padding: 11px 12px; }
+.app-shell .sales-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.app-shell .sales-panel-head h2 {
+  margin: 0;
+  color: var(--erp-navy);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 19px;
+}
+.app-shell .sales-panel-head p {
+  margin: 1px 0 0;
+  color: var(--erp-muted);
+  font-size: 10.5px;
+  line-height: 14px;
+}
+.app-shell .sales-panel-count {
+  display: grid;
+  place-items: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 11px;
+  background: #eef4fa;
+  color: var(--erp-navy);
+  font-size: 11px;
+  font-weight: 600;
+}
+.app-shell .sales-view-all {
+  flex: 0 0 auto;
+  color: #1d4ed8;
+  font-size: 11px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.app-shell .sales-view-all:hover { text-decoration: underline; }
+.app-shell .sales-panel-empty {
+  margin: 0;
+  padding: 16px 10px;
+  color: var(--erp-muted);
+  font-size: 11.5px;
+  text-align: center;
+}
+.app-shell .sales-compact-table { margin-top: 0; overflow-x: auto; }
+.app-shell .sales-table { width: 100%; min-width: 0; }
+.app-shell .sales-table th {
+  padding: 6px 7px;
+  font-size: 10px;
+  white-space: nowrap;
+}
+.app-shell .sales-table td {
+  padding: 7px;
+  font-size: 11.5px;
+  line-height: 15px;
+  vertical-align: middle;
+}
+.app-shell .sales-table td:first-child { white-space: normal; font-variant-numeric: tabular-nums; }
+.app-shell .sales-table .status-badge { white-space: nowrap; font-size: 9.5px; }
+.app-shell .sales-row-meta {
+  display: block;
+  margin-top: 1px;
+  color: var(--erp-muted);
+  font-size: 9.5px;
+  line-height: 12px;
+}
+.app-shell .sales-compact-table .button-small {
+  min-height: 26px;
+  padding: 3px 8px;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
 .app-shell .sales-dashboard-error { margin: 0 0 10px; color: var(--erp-danger, #a32626); font-size: 12px; }
-.app-shell .sales-pagination { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding-top: 10px; color: var(--erp-muted); font-size: 11px; }
-.app-shell .sales-pagination > div { display: flex; gap: 6px; }
-.app-shell .sales-quick-action-list { display: flex; flex-wrap: wrap; gap: 8px; }
-.app-shell .sales-quick-action-list button { min-height: 35px; padding: 7px 10px; font-size: 12px; }
 
 @media (max-width: 1120px) {
   .app-shell .sales-summary-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .app-shell .sales-dashboard-columns { grid-template-columns: minmax(0, 1fr); }
 }
+
 @media (max-width: 760px) {
-  .app-shell .sales-dashboard { gap: 11px; }
+  .app-shell .sales-dashboard { gap: 9px; }
   .app-shell .sales-dashboard-header { align-items: flex-start; }
-  .app-shell .sales-dashboard-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 11px; }
-  .app-shell .sales-dashboard-filters label:first-child { grid-column: 1 / -1; }
   .app-shell .sales-summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .app-shell .sales-dashboard-summary,
-  .app-shell .sales-dashboard-section,
-  .app-shell .sales-dashboard-quick-actions { padding: 13px 10px; }
-  .app-shell .sales-dashboard-summary h2 { margin: -13px -10px 12px; padding: 8px 10px; }
+  .app-shell .sales-dashboard-panel { padding: 9px 10px; }
+  .app-shell .sales-kpi-copy strong { font-size: 19px; }
+}
+
+@media (max-width: 480px) {
+  .app-shell .sales-summary-grid { grid-template-columns: minmax(0, 1fr); }
 }

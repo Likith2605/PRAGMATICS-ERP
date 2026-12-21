@@ -215,7 +215,7 @@ try {
   console.log('\n== Foreign currency requires an exchange rate ==');
   await fillCustomerProject('PRJ-CUR-01');
   await pickTemplate('standard_part');
-  await fillItem(0, { 'Drawing No.': 'DWG-CUR-01', 'Item Description': 'Currency Test Part', 'Qty': '2', 'Price': '100' });
+  await fillItem(0, { 'Item / Part No.': 'DWG-CUR-01', 'Item Description': 'Currency Test Part', 'Qty': '2', 'Price': '100' });
 
   await setCurrency('USD');
   const usd0 = await evaluate(`(() => ({

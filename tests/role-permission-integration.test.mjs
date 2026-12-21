@@ -53,6 +53,9 @@ const storeFixtureItemCodes = [`AUTH-${suffix}-A`, `AUTH-${suffix}-B`];
 const storeFixtureRequestNumber = `MR-AUTH-${suffix}`;
 const productionFixtureRequestNumber = `MR-PROD-AUTH-${suffix}`;
 const adminFixtureRequestNumber = `MR-ADMIN-AUTH-${suffix}`;
+const itemRequirementSourceSalesOrderNumber = `SO-ITEM-REQ-${suffix}`;
+const itemRequirementSourcePartNo = `PROD-SO-PART-${suffix}`;
+const itemRequirementSourceLineId = `SO-LINE-ITEM-REQ-${suffix}`;
 const detailFixtureRequestNumber = `MR-DETAIL-${suffix}`;
 const detailFixtureJobCardNumber = `JC-DETAIL-${suffix}`;
 const detailFixtureSalesOrderNumber = `SO-DETAIL-${suffix}`;
@@ -82,6 +85,7 @@ let workflowStockMovementId = '';
 const quantityRequestNumbers = [];
 const quantityInventoryCodes = [];
 const quantityStockMovementIds = [];
+const itemRequirementNumbers = [];
 let quantityRequirementNumber = '';
 let quantityIssueNumber = '';
 let testUomId = '';
@@ -100,6 +104,51 @@ try {
   assert.equal((await getPool().query(
     "SELECT 1 FROM schema_migrations WHERE version='075_production_material_request_workflow_permissions'"
   )).rowCount, 1, 'Production Material Request permission migration is applied in the isolated PostgreSQL test database');
+  const itemRequirementSourceOrderPayload = {
+    soDetails: {
+      soNumber: itemRequirementSourceSalesOrderNumber,
+      soDate: new Date().toISOString().slice(0, 10),
+      projectId: `PROJECT-SO-ITEM-REQ-${suffix}`,
+      deliveryDate: new Date(Date.now() + 86400000).toISOString().slice(0, 10)
+    },
+    customerDetails: { customerName: 'Item Requirement Permission Customer', companyName: 'Item Requirement Permission Customer' },
+    items: [{
+      lineId: itemRequirementSourceLineId,
+      partNumber: itemRequirementSourcePartNo,
+      itemName: 'Production source Sales Order description',
+      quantity: 4,
+      unit: 'Set',
+      specification: 'S235',
+      size: '40mm',
+      purpose: 'Production source'
+    }, {
+      lineId: `${itemRequirementSourceLineId}-DRAWING`,
+      partNumber: '',
+      drawingNo: `DRAWING-ONLY-${suffix}`,
+      itemName: 'Drawing-only Sales Order line',
+      quantity: 2,
+      unit: 'Nos'
+    }]
+  };
+  await getPool().query(
+    `INSERT INTO sales_orders(so_number,so_date,customer_name,project_id,status,payload,created_by,updated_by)
+     VALUES($1,$2,$3,$4,'Confirmed',$5::jsonb,$6,$6)`,
+    [
+      itemRequirementSourceSalesOrderNumber,
+      itemRequirementSourceOrderPayload.soDetails.soDate,
+      itemRequirementSourceOrderPayload.customerDetails.customerName,
+      itemRequirementSourceOrderPayload.soDetails.projectId,
+      JSON.stringify(itemRequirementSourceOrderPayload),
+      adminLogin.data.user?.email || process.env.ERP_ADMIN_EMAIL
+    ]
+  );
+  for (const [index, item] of itemRequirementSourceOrderPayload.items.entries()) {
+    await getPool().query(
+      `INSERT INTO sales_order_items(so_number,line_number,item_name,quantity,payload)
+       VALUES($1,$2,$3,$4,$5::jsonb)`,
+      [itemRequirementSourceSalesOrderNumber, index + 1, item.itemName, item.quantity, JSON.stringify(item)]
+    );
+  }
 
   const anonList = await request('/api/organization-catalogs/departments');
   assert.equal(anonList.status, 401, 'catalog APIs require authentication');
@@ -385,6 +434,40 @@ try {
   });
   assert.equal(storeIdentity.data.user.department, 'Store Department');
   assert.equal(storeIdentity.data.user.roleKey, 'store_manager', 'the active Store Department resolves to Store Manager');
+  const salesToken = await createBuiltinRoleUser('sales', 'Sales Department', 'Sales Manager', 'sales_manager');
+  assert.equal((await request('/api/store/sales-orders/lookup', { token: storeToken })).status, 200,
+    'Store Manager can read the narrowly scoped Sales Order lookup');
+  assert.equal((await request('/api/store/sales-orders/lookup', { token: salesToken })).status, 403,
+    'Sales Manager cannot read the Store scoped Sales Order lookup');
+  assert.equal((await request('/api/store/sales-orders/lookup')).status, 401,
+    'Unauthenticated access to the Store Sales Order lookup is denied');
+  assert.equal((await request('/api/sales-orders', { token: storeToken })).status, 200,
+    'Store Manager can read Sales Orders required to prepare Delivery Challans');
+  assert.equal((await request('/api/sales-orders', { method: 'POST', token: storeToken, body: json({ data: {} }) })).status, 403,
+    'Store Manager cannot create Sales Orders');
+  assert.equal((await request('/api/sales-orders/SO-NOT-FOUND', { method: 'PUT', token: storeToken, body: json({ data: {}, version: 1 }) })).status, 403,
+    'Store Manager cannot edit Sales Orders');
+  assert.equal((await request('/api/sales-orders/SO-NOT-FOUND', { method: 'DELETE', token: storeToken, body: json({ version: 1, reason: 'test' }) })).status, 403,
+    'Store Manager cannot delete Sales Orders');
+  assert.equal((await request('/api/customer-invoices', { token: storeToken })).status, 200,
+    'Store Manager can read Customer Invoices required to prepare Delivery Challans');
+  assert.equal((await request('/api/customer-invoices', { method: 'POST', token: storeToken, body: json({ data: {} }) })).status, 403,
+    'Store Manager cannot create Customer Invoices');
+  assert.equal((await request('/api/customer-invoices/INV-NOT-FOUND', { method: 'PUT', token: storeToken, body: json({ data: {}, version: 1 }) })).status, 403,
+    'Store Manager cannot edit Customer Invoices');
+  assert.equal((await request('/api/customer-invoices/INV-NOT-FOUND', { method: 'DELETE', token: storeToken, body: json({ version: 1, reason: 'test' }) })).status, 403,
+    'Store Manager cannot delete Customer Invoices');
+  assert.equal((await request('/api/customer-invoices', { method: 'POST', token: salesToken, body: json({ data: {} }) })).status, 400,
+    'Existing Sales access to Customer Invoice write routes is unchanged');
+  assert.equal((await request('/api/delivery-challans/invoice/INV-NOT-FOUND', { token: storeToken })).status, 404,
+    'Store Manager passes the Delivery Challan invoice-line read guard');
+  assert.equal((await request('/api/delivery-challans', { token: storeToken })).status, 200, 'Store Manager can open the Delivery Challan API');
+  assert.equal((await request('/api/records/productionDispatchRequests', {
+    method: 'PUT', token: storeToken, body: json({ records: [{ id: 'forged-request', data: { status: 'Pending' }, version: 0 }] })
+  })).status, 403, 'Store cannot bypass Final QC by writing dispatch requests through generic record sync');
+  assert.equal((await request('/api/delivery-challan-references', { token: salesToken })).status, 200, 'Sales Manager can read compact Delivery Challan status references');
+  assert.equal((await request('/api/delivery-challans', { token: salesToken })).status, 403, 'Sales Manager cannot open the Store-owned Delivery Challan API');
+  assert.equal((await request('/api/delivery-challans', { method: 'POST', token: salesToken, body: json({ data: {} }) })).status, 403, 'Sales Manager cannot create Delivery Challans');
 
   workflowInventoryCode = `MR-WORKFLOW-ITEM-${suffix}`;
   workflowStockMovementId = `mr-workflow-stock-${suffix}`;
@@ -828,6 +911,40 @@ try {
     });
     assert.equal(stockAdded.status, 201, `eligible stock is established for ${itemCode}`);
   }
+  const quantitySalesOrderProject = `PROJECT-QTY-${suffix}`;
+  const quantitySalesOrderPayload = {
+    soDetails: {
+      soNumber: quantitySalesOrder,
+      soDate: new Date().toISOString().slice(0, 10),
+      projectId: quantitySalesOrderProject
+    },
+    customerDetails: { customerName: 'Material Request Quantity Test' },
+    items: quantityMaterialNames.map((materialName, index) => ({
+      lineId: quantityLineIds[index],
+      itemCode: quantityMaterialCodes[index],
+      itemName: materialName,
+      quantity: 12,
+      unit: 'Nos'
+    }))
+  };
+  await getPool().query(
+    `INSERT INTO sales_orders(so_number,so_date,customer_name,project_id,status,payload,created_by,updated_by)
+     VALUES($1,$2,'Material Request Quantity Test',$3,'Confirmed',$4::jsonb,$5,$5)`,
+    [
+      quantitySalesOrder,
+      quantitySalesOrderPayload.soDetails.soDate,
+      quantitySalesOrderProject,
+      JSON.stringify(quantitySalesOrderPayload),
+      adminLogin.data.user?.email || process.env.ERP_ADMIN_EMAIL
+    ]
+  );
+  for (const [index, item] of quantitySalesOrderPayload.items.entries()) {
+    await getPool().query(
+      `INSERT INTO sales_order_items(so_number,line_number,item_name,quantity,payload)
+       VALUES($1,$2,$3,$4,$5::jsonb)`,
+      [quantitySalesOrder, index + 1, item.itemName, item.quantity, JSON.stringify(item)]
+    );
+  }
   const requirementToken = `material-request-quantity-${suffix}`;
   tokens.push(requirementToken);
   const quantityRequirement = await request('/api/production/requirements', {
@@ -837,8 +954,9 @@ try {
       data: {
         soNumber: quantitySalesOrder,
         jobCardNumber: quantityJobCard,
-        projectId: `PROJECT-QTY-${suffix}`,
+        projectId: quantitySalesOrderProject,
         partName: 'Material Request Quantity Test',
+        purchaseType: 'REGULAR_PO',
         requiredQty: 1,
         status: 'Draft',
         items: quantityMaterialNames.map((materialName, index) => ({
@@ -1065,6 +1183,12 @@ try {
   )).rows[0].count >= 3, true, 'Material Request create, update and submit are audited');
 
   assert.equal((await request('/api/sales-orders', { token: storeToken })).status, 403, 'Store Manager cannot read the Sales-only Sales Order API');
+  const storeSalesOrderLookup = await request('/api/store/sales-orders/lookup', { token: storeToken });
+  assert.equal(storeSalesOrderLookup.status, 200, 'Store Manager can read the Store-scoped Sales Order lookup');
+  assert.equal(JSON.stringify(storeSalesOrderLookup.data).includes('created_by'), false, 'Store Sales Order lookup omits internal audit fields');
+  assert.equal((await request('/api/store/sales-orders/lookup', { token: productionToken })).status, 403, 'Production cannot use the Store Sales Order lookup');
+  assert.equal((await request('/api/store/sales-orders/lookup')).status, 401, 'Unauthenticated users cannot use the Store Sales Order lookup');
+  assert.equal((await request('/api/delivery-challans', { token: storeToken })).status, 200, 'Store Manager can open the Delivery Challan API');
   assert.equal((await request('/api/advances/customer', { token: storeToken })).status, 403, 'Store Manager cannot read customer financial advances');
   assert.equal((await request('/api/organization-catalogs/roles', { token: storeToken })).status, 403, 'Store Manager cannot manage role catalogs');
   assert.equal((await request('/api/sales-orders', {
@@ -1112,8 +1236,8 @@ try {
   assert.equal((await request('/api/procurement/purchase-orders', { token: purchaseEmployeeToken })).status, 200, 'Purchase Employee retains authorized Purchase Order reads');
   assert.equal((await request('/api/store/issues', { token: purchaseEmployeeToken })).status, 403, 'Purchase Employee cannot read unrelated Store Issues');
 
-  const salesToken = await createBuiltinRoleUser('sales', 'Sales Department', 'Sales Manager', 'sales_manager');
   assert.equal((await request('/api/sales-orders', { token: salesToken })).status, 200, 'Sales Manager Sales Order access remains unchanged');
+  assert.equal((await request('/api/store/sales-orders/lookup', { token: salesToken })).status, 403, 'Sales users cannot use the Store-scoped Sales Order lookup');
   assert.equal((await request('/api/procurement/purchase-orders', { token: salesToken })).status, 403, 'Sales Manager remains restricted from Purchase Orders');
   assert.equal((await request('/api/inventory/valuation', { token: salesToken })).status, 403, 'Sales Manager cannot read Store inventory valuation');
   assert.equal((await request('/api/inventory/lots', { token: salesToken })).status, 403, 'Sales Manager cannot read Store expiry lot records');
@@ -1122,6 +1246,10 @@ try {
   assert.equal(JSON.stringify(salesItemLookup.data).includes('current_qty'), false, 'Sales item lookup omits stock quantities');
   assert.equal(JSON.stringify(salesItemLookup.data).includes('unit_price'), false, 'Sales item lookup omits inventory cost');
   assert.equal((await request('/api/inventory/items', { token: salesToken })).status, 403, 'Sales Manager cannot use the general Inventory API');
+  assert.equal((await request(
+    `/api/production/sales-order-references/${encodeURIComponent(itemRequirementSourceSalesOrderNumber)}`,
+    { token: salesToken }
+  )).status, 403, 'Sales Manager cannot access the Item Requirements Sales Order detail endpoint');
 
   assert.equal((await request('/api/production/requirements', { token: productionToken })).status, 200, 'Production Manager requirement access remains unchanged');
   assert.equal((await request('/api/procurement/purchase-indent-quality-checks', { token: productionToken })).status, 200, 'Production Manager Quality read access remains unchanged');
@@ -1144,12 +1272,118 @@ try {
   })).status, 403, 'Production Manager cannot perform Inventory write operations');
   assert.equal((await request('/api/inventory/items', { token: productionToken })).status, 403, 'Production Manager cannot access the general Inventory API');
   assert.equal((await request('/api/store/issues', { token: productionToken })).status, 200, 'Production Manager can read Store Issue information related to material requests');
+  const verifyProductionRequirementAccess = async (label, token) => {
+    const lookup = await request(
+      `/api/production/requirement-item-lookup?search=${encodeURIComponent(quantityInventoryCodes[0])}`,
+      { token }
+    );
+    assert.equal(lookup.status, 200, `${label} can search Inventory from Item Requirements`);
+    assert.ok(lookup.data.records.some((item) => item.itemCode === quantityInventoryCodes[0]),
+      `${label} receives matching Inventory suggestions`);
+
+    const sourceOrder = await request(
+      `/api/production/sales-order-references/${encodeURIComponent(itemRequirementSourceSalesOrderNumber)}`,
+      { token }
+    );
+    assert.equal(sourceOrder.status, 200, `${label} can fetch an authorized Sales Order`);
+    const sourceItems = sourceOrder.data.record?.payload?.items || [];
+    assert.equal(sourceItems.length, 2, `${label} receives all ordered Sales Order lines`);
+    assert.equal(sourceItems[0]?.itemPartNo, itemRequirementSourcePartNo,
+      `${label} gets the stored Item / Part No. rather than the Drawing No.`);
+    assert.equal(sourceItems[0]?.itemName, 'Production source Sales Order description',
+      `${label} gets the Sales Order Item Description`);
+    assert.equal(sourceItems[0]?.quantity, 4, `${label} gets the Sales Order quantity`);
+    assert.equal(sourceItems[1]?.itemPartNo, '', `${label} does not substitute a Drawing No for Item / Part No.`);
+
+    const partNo = `MANUAL-${label.replace(/\s+/g, '-')}-${suffix}`;
+    const createToken = `item-requirement-${label.replace(/\s+/g, '-')}-${suffix}`;
+    tokens.push(createToken);
+    const created = await request('/api/production/requirements', {
+      method: 'POST',
+      token,
+      body: json({
+        createToken,
+        data: {
+          projectId: itemRequirementSourceOrderPayload.soDetails.projectId,
+          soNumber: itemRequirementSourceSalesOrderNumber,
+          partName: 'Permission Regression Requirement',
+          purchaseType: 'REGULAR_PO',
+          requiredQty: 1,
+          items: [
+            {
+              itemPartNo: sourceItems[0].itemPartNo,
+              materialDescription: sourceItems[0].itemName,
+              sourceSalesOrderRef: itemRequirementSourceSalesOrderNumber,
+              sourceSalesOrderLineId: sourceItems[0].lineId,
+              requiredQty: sourceItems[0].quantity,
+              unit: sourceItems[0].unit,
+              specification: sourceItems[0].specification,
+              size: sourceItems[0].size,
+              purpose: sourceItems[0].purpose
+            },
+            { itemPartNo: partNo, materialDescription: `${label} manual component`, requiredQty: 1, unit: 'Nos' }
+          ]
+        }
+      })
+    });
+    assert.equal(created.status, 201, `${label} can create an Item Requirement (${created.data.error || ''})`);
+    const requirementNumber = created.data.record.requirementNumber;
+    itemRequirementNumbers.push(requirementNumber);
+
+    const reopened = await request(`/api/production/requirements/${encodeURIComponent(requirementNumber)}`, { token });
+    assert.equal(reopened.status, 200, `${label} can reopen a saved Item Requirement`);
+    assert.equal(reopened.data.record.items[0]?.itemPartNo, itemRequirementSourcePartNo,
+      `${label} retrieves the fetched Item / Part No.`);
+    assert.equal(reopened.data.record.items[0]?.sourceSalesOrderRef, itemRequirementSourceSalesOrderNumber,
+      `${label} retrieves the source Sales Order reference`);
+
+    const updated = await request(`/api/production/requirements/${encodeURIComponent(requirementNumber)}`, {
+      method: 'PUT',
+      token,
+      body: json({
+        version: reopened.data.record.version,
+        data: {
+          ...reopened.data.record,
+          items: [
+            {
+              ...reopened.data.record.items[0],
+              itemPartNo: `EDITED-${itemRequirementSourcePartNo}`,
+              materialDescription: `${label} edited component`,
+              requiredQty: 5,
+              quantity: 5
+            },
+            reopened.data.record.items[1]
+          ]
+        }
+      })
+    });
+    assert.equal(updated.status, 200, `${label} can edit an Item Requirement (${updated.data.error || ''})`);
+    assert.equal(updated.data.record.items[0]?.materialDescription, `${label} edited component`,
+      `${label} persists edited material description`);
+    const savedItem = await getPool().query(
+      'SELECT item_part_no,material_description,inventory_item_id,source_sales_order_ref,source_sales_order_line_id FROM production_requirement_items WHERE requirement_number=$1 ORDER BY line_number',
+      [requirementNumber]
+    );
+    assert.equal(savedItem.rows[0]?.item_part_no, `EDITED-${itemRequirementSourcePartNo}`,
+      `${label} saves an edited fetched part number in PostgreSQL`);
+    assert.equal(savedItem.rows[0]?.inventory_item_id, null, `${label} manual source entry does not require an Inventory reference`);
+    assert.equal(savedItem.rows[0]?.source_sales_order_ref, itemRequirementSourceSalesOrderNumber,
+      `${label} preserves source Sales Order reference through edits`);
+    assert.equal(savedItem.rows[0]?.source_sales_order_line_id, itemRequirementSourceLineId,
+      `${label} preserves source Sales Order line ID through edits`);
+    const originalOrderAfterEdit = await getPool().query(
+      'SELECT version,payload FROM sales_orders WHERE so_number=$1',
+      [itemRequirementSourceSalesOrderNumber]
+    );
+    assert.equal(originalOrderAfterEdit.rows[0]?.version, 1, `${label} editing requirements does not update the Sales Order`);
+    assert.equal(originalOrderAfterEdit.rows[0]?.payload?.items?.[0]?.partNumber, itemRequirementSourcePartNo,
+      `${label} leaves the original Sales Order item unchanged`);
+  };
+  await verifyProductionRequirementAccess('Production Manager', productionToken);
   const productionEmployeeToken = await createBuiltinRoleUser('production-employee', 'Production Department', 'Production Employee', 'production_employee');
   assert.equal((await request('/api/material-receipts', { token: productionEmployeeToken })).status, 200, 'Production Employee can read Store receipt data');
   assert.equal((await request('/api/production/requirements', { token: productionEmployeeToken })).status, 200, 'Production Employee can read item requirements');
-  assert.equal((await request('/api/production/requirements', {
-    method: 'POST', token: productionEmployeeToken, body: json({ data: {} })
-  })).status, 403, 'Production Employee cannot manage Item Requirements');
+  await verifyProductionRequirementAccess('Production Employee', productionEmployeeToken);
   assert.equal((await request('/api/production/inventory-availability', { token: productionEmployeeToken })).status, 200, 'Production Employee can read scoped stock availability');
   assert.equal((await request('/api/inventory/item-lookup', { token: productionEmployeeToken })).status, 200, 'Production Employee can use the shared Item Master lookup');
   assert.equal((await request('/api/production/sales-order-references', { token: productionEmployeeToken })).status, 200, 'Production Employee can read scoped Sales Order references');
@@ -1171,6 +1405,16 @@ try {
       await getPool().query('DELETE FROM erp_sessions WHERE lower(email)=lower($1)', [user.email]);
       await getPool().query('DELETE FROM employees WHERE id=$1', [user.id]);
     }
+    if (itemRequirementNumbers.length) {
+      await getPool().query(
+        "DELETE FROM erp_audit_log WHERE module='production_requirements' AND record_id=ANY($1::text[])",
+        [itemRequirementNumbers]
+      );
+      await getPool().query('DELETE FROM production_requirement_items WHERE requirement_number=ANY($1::text[])', [itemRequirementNumbers]);
+      await getPool().query('DELETE FROM production_requirements WHERE requirement_number=ANY($1::text[])', [itemRequirementNumbers]);
+    }
+    await getPool().query('DELETE FROM sales_order_items WHERE so_number=$1', [itemRequirementSourceSalesOrderNumber]);
+    await getPool().query('DELETE FROM sales_orders WHERE so_number=$1', [itemRequirementSourceSalesOrderNumber]);
     if (quantityIssueNumber) {
       await getPool().query('DELETE FROM store_issue_items WHERE issue_number=$1', [quantityIssueNumber]);
       await getPool().query('DELETE FROM store_issues WHERE issue_number=$1', [quantityIssueNumber]);
@@ -1198,6 +1442,8 @@ try {
       await getPool().query('DELETE FROM production_requirement_items WHERE requirement_number=$1', [quantityRequirementNumber]);
       await getPool().query('DELETE FROM production_requirements WHERE requirement_number=$1', [quantityRequirementNumber]);
     }
+    await getPool().query('DELETE FROM sales_order_items WHERE so_number=$1', [`SO-QTY-${suffix}`]);
+    await getPool().query('DELETE FROM sales_orders WHERE so_number=$1', [`SO-QTY-${suffix}`]);
     if (testUomId) {
       await getPool().query('DELETE FROM uom_master WHERE id=$1', [testUomId]);
       await getPool().query("DELETE FROM erp_audit_log WHERE module='Master Data: UOM' AND record_id=$1", [testUomId]);

@@ -180,6 +180,27 @@
   margin-top: 3px;
 }
 
+.vendor-quotation-page .vq-save-message {
+  margin: 16px 0 0;
+  padding: 10px 12px;
+  border: 1px solid #fecaca;
+  border-radius: 7px;
+  background: #fef2f2;
+  color: #b91c1c;
+  font-size: 13px;
+}
+
+.vendor-quotation-page .vq-save-success {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border: 1px solid #bbf7d0;
+  border-radius: 7px;
+  background: #f0fdf4;
+  color: #15803d;
+  font-size: 13px;
+  font-weight: 600;
+}
+
 .vq-review-email-body {
   margin: 8px 0;
   white-space: pre-wrap;

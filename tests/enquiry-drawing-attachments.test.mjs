@@ -53,7 +53,7 @@ globalThis.fetch = async (input, options = {}) => {
   const contentIndex = url.pathname.indexOf('/files/');
   const encoded = url.pathname.slice(contentIndex + '/files/'.length).replace(/\/content$/, '');
   const id = decodeURIComponent(encoded);
-  if (options.method === 'PUT') {
+  if (options.method === 'PUT' || options.method === 'POST') {
     putCount += 1;
     if (failNextPut) {
       failNextPut = false;
@@ -126,16 +126,16 @@ try {
   const putsAfterFirstSave = putCount;
   const secondRetry = await saveDrawing('PE-ATTACH-2', 'DWG-002', retryUrl, 'retry.pdf');
   assert.equal(secondRetry.id, retried.id);
-  assert.equal(putCount, putsAfterFirstSave, 'retry reuses the already-uploaded valid drawing without overwriting it');
+  assert.equal(putCount, putsAfterFirstSave + 1, 'retry reaches the backend, which confirms the identical drawing without changing it');
 
   const preservedId = 'drawing::PE-ATTACH-2::DWG-002';
   const differentDrawing = `data:application/pdf;base64,${Buffer.from('%PDF-1.4\nreplacement\n%%EOF\n').toString('base64')}`;
   await assert.rejects(
     saveDrawing('PE-ATTACH-2', 'DWG-002', differentDrawing, 'replacement.pdf'),
-    /already exists.*preserved/,
+    /different valid content and cannot be replaced/,
     'a different drawing cannot overwrite the existing valid attachment'
   );
-  assert.equal(putCount, putsAfterFirstSave, 'attempted replacement did not issue another upload');
+  assert.equal(putCount, putsAfterFirstSave + 2, 'attempted replacement is rejected by the backend duplicate checksum guard');
   assert.equal(files.get(preservedId).fileName, 'retry.pdf', 'existing attachment metadata remains intact');
 
   failNextPut = true;

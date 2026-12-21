@@ -37,8 +37,10 @@ export const normalizeSalesOrderItemLines = (record = {}) => {
       ...merged,
       lineNumber: index + 1,
       lineId: String(merged.lineId || merged.line_id || merged.id || '').trim(),
+      itemPartNo: String(merged.itemPartNo ?? merged.item_part_no ?? merged.partNumber ?? merged.part_number ?? merged.partNo ?? merged.part_no ?? '').trim(),
       itemCode: String(merged.itemCode || merged.item_code || merged.materialCode || '').trim(),
       itemName: String(merged.itemName || merged.item_name || merged.name || '').trim(),
+      description: String(merged.description || merged.itemDescription || merged.item_description || merged.itemName || merged.item_name || '').trim(),
       drawingNo: String(merged.drawingNo || merged.drawingNumber || merged.drawing_no || '').trim(),
       quantity,
       unit: String(merged.unit || 'Nos').trim() || 'Nos',
@@ -60,8 +62,10 @@ export const normalizeSalesOrderRecord = (record = {}) => {
   };
 };
 
-export const listSalesOrders = async () =>
-  ((await request('/sales-orders')).records || []).map(normalizeSalesOrderRecord);
+export const listSalesOrders = async () => {
+  const records = (await request('/sales-orders')).records;
+  return (Array.isArray(records) ? records : []).map(normalizeSalesOrderRecord);
+};
 export const getSalesOrder = async (number) =>
   normalizeSalesOrderRecord((await request(`/sales-orders/${encodeURIComponent(number)}`)).record);
 export const createSalesOrder = (data, createToken) => request('/sales-orders', { method: 'POST', body: JSON.stringify({ data, createToken }) });

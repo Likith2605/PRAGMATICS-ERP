@@ -19,6 +19,11 @@ import { listProcurementRecords } from '../services/procurementIntakeApi.js';
 
 const badgeClass = (status) =>
   `status-badge st-${String(status || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}`;
+const purchaseTypeLabel = (purchaseType) => ({
+  REGULAR_PO: 'Regular PO',
+  PROJECT_PO: 'Project PO',
+  CONSUMABLES: 'Consumables'
+}[purchaseType] || 'Regular PO');
 
 const qty = (v) => Number(v) || 0;
 const requirementInventoryCodes = (rows) => (rows || []).flatMap((record) =>
@@ -108,7 +113,9 @@ const StoreItemRequirementsPage = () => {
   }, []);
 
   const authoritativeRequirements = useMemo(
-    () => requirements.filter((r) => r.status !== REQUIREMENT_STATUS.DRAFT),
+    () => requirements.filter((r) =>
+      r.status !== REQUIREMENT_STATUS.DRAFT && r.purchaseType !== 'PROJECT_PO'
+    ),
     [requirements]
   );
   const flash = (type, text) => {
@@ -266,6 +273,10 @@ const StoreItemRequirementsPage = () => {
   };
 
   const handleCreateIndent = async () => {
+    if (requirement.purchaseType === 'PROJECT_PO') {
+      flash('err', 'Project PO requirements are routed directly to Purchase.');
+      return;
+    }
     if (!indentSyncReady) { flash('err', 'Purchase Indents are not refreshed from PostgreSQL yet. Retry after the server connection is restored.'); return; }
     try {
       const indent = await createIndentFromRequirement({
@@ -331,6 +342,7 @@ const StoreItemRequirementsPage = () => {
   if (requirement) {
     const reviewed = Boolean(requirement.storeReview);
     const canReview =
+      requirement.purchaseType !== 'PROJECT_PO' &&
       requirement.status !== REQUIREMENT_STATUS.DRAFT &&
       requirement.status !== REQUIREMENT_STATUS.COMPLETED &&
       requirement.status !== REQUIREMENT_STATUS.CANCELLED;
@@ -368,6 +380,7 @@ const StoreItemRequirementsPage = () => {
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' }}>
             <div><strong>Requirement No:</strong> {requirement.requirementNumber}</div>
+            <div><strong>Purchase Type:</strong> <span className={badgeClass(requirement.purchaseType)}>{purchaseTypeLabel(requirement.purchaseType)}</span></div>
             <div><strong>Project ID:</strong> {requirement.projectId || '—'}</div>
             <div><strong>Sales Order:</strong> {requirement.soNumber || '—'}</div>
             <div><strong>Job Card:</strong> {requirement.jobCardNumber || '—'}</div>
@@ -739,6 +752,7 @@ const StoreItemRequirementsPage = () => {
                 <th>Production Job</th>
                 <th>Sales Order</th>
                 <th>Customer</th>
+                <th>Purchase Type</th>
                 <th>Items</th>
                 <th>Submitted By</th>
                 <th>Status</th>
@@ -748,7 +762,7 @@ const StoreItemRequirementsPage = () => {
             <tbody>
               {filtered.length === 0 ? (
                 <tr>
-                  <td colSpan="10" className="no-history-row">
+                  <td colSpan="11" className="no-history-row">
                     No Item Requirements awaiting Store action.
                   </td>
                 </tr>
@@ -761,6 +775,7 @@ const StoreItemRequirementsPage = () => {
                     <td>{r.productionJob || '—'}</td>
                     <td>{r.soNumber || '—'}</td>
                     <td>{r.customer || '—'}</td>
+                    <td><span className={badgeClass(r.purchaseType)}>{purchaseTypeLabel(r.purchaseType)}</span></td>
                     <td>{r.items?.length || 0}</td>
                     <td>{r.createdBy || '—'}</td>
                     <td><span className={badgeClass(r.status)}>{r.status}</span></td>

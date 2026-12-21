@@ -34,7 +34,8 @@ const SearchableSelect = ({
   onChange,
   placeholder = 'Search...',
   disabled = false,
-  label = 'Options'
+  label = 'Options',
+  allowFreeText = false
 }) => {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -107,6 +108,7 @@ const SearchableSelect = ({
           setQuery(e.target.value);
           setActive(0);
           setOpen(true);
+          if (allowFreeText && onChange) onChange(e.target.value);
         }}
         onFocus={() => setOpen(true)}
         onKeyDown={onKeyDown}

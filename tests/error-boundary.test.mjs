@@ -13,11 +13,11 @@ try {
 
   assert.match(markup, /This page could not be displayed/);
   assert.match(markup, /Synthetic page render failure/);
-  assert.match(markup, /Reload page/);
-  assert.match(markup, /href="\/dashboard">Go to dashboard/);
+  assert.match(markup, /Retry rendering/);
+  assert.match(markup, /Reload application/);
 
   const appSource = readFileSync('src/App.jsx', 'utf8');
-  assert.match(appSource, /<ErrorBoundary key=\{location\.key\}>/);
+  assert.match(appSource, /<ErrorBoundary>/);
   assert.match(appSource, /<RouteErrorBoundary>\s*<Routes>/);
   console.log('ErrorBoundary fallback rendering and route reset checks passed.');
 } finally {

@@ -29,7 +29,7 @@ import {
   INDENT_STATUS,
   INDENT_QC_STATUS
 } from '../utils/workflowService.js';
-import { listProcurementRecords } from '../services/procurementIntakeApi.js';
+import { listProcurementRecords, getProcurementRecord, cacheConfirmedProcurementRecord } from '../services/procurementIntakeApi.js';
 
 /**
  * Store Department staff don't raise vendor enquiries from this menu — the
@@ -90,6 +90,11 @@ const IndentDetailSafe = ({ children, fallback }) => {
 
 const badgeClass = (status) => `status-badge st-${String(status || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}`;
 const num = (v) => Number(v) || 0;
+const purchaseTypeLabel = (type) => ({
+  REGULAR_PO: 'Regular PO',
+  PROJECT_PO: 'Project PO',
+  CONSUMABLES: 'Consumables'
+}[type] || '—');
 
 /** Rejection reports of an indent that still need a repurchase. */
 const pendingRepurchaseFor = (indentNumber) =>
@@ -124,10 +129,20 @@ const debitNoteStateFor = (qc) => {
   }
 };
 
-const PurchaseIndentsPage = () => {
+const INDENT_SCOPE_PROJECT = 'PROJECT_PO';
+const INDENT_SCOPE_REGULAR = 'REGULAR_PO';
+const indentMatchesScope = (indent, scope) => {
+  const isProject = String(indent?.purchaseType || '').toUpperCase() === INDENT_SCOPE_PROJECT
+    || String(indent?.sourceType || '') === 'productionProjectRequirement';
+  return scope === INDENT_SCOPE_PROJECT ? isProject : !isProject;
+};
+
+const PurchaseIndentsPage = ({ purchaseTypeScope = INDENT_SCOPE_REGULAR } = {}) => {
   const location = useLocation();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
+  const scope = purchaseTypeScope === INDENT_SCOPE_PROJECT ? INDENT_SCOPE_PROJECT : INDENT_SCOPE_REGULAR;
+  const projectScope = scope === INDENT_SCOPE_PROJECT;
   const [openIndent, setOpenIndent] = useState(
     searchParams.get('indent') || location.state?.openIndent || null
   );
@@ -152,7 +167,8 @@ const PurchaseIndentsPage = () => {
 
   useEffect(() => {
     let active = true;
-    Promise.all([listProcurementRecords('purchaseIndent'), listDebitNotes()])
+    setRecordsLoaded(false);
+    Promise.all([listProcurementRecords('purchaseIndent', { purchaseType: scope }), listDebitNotes()])
       .then(([, notes]) => {
       if (!active) return;
       setDebitNotes(notes);
@@ -163,14 +179,17 @@ const PurchaseIndentsPage = () => {
       setRecordsLoaded(false);
     });
     return () => { active = false; };
-  }, []);
+  }, [scope]);
 
   const info = getCurrentUserInfo();
   const userDept = info.employee?.department || '';
   // Hidden for anyone working under the Production Department (admin login still sees everything).
   const isAdminAccount = info.auth?.roleKey === 'admin' || info.auth?.role === 'Administrator';
   const productionOnly = userDept === 'Production Department' && !isAdminAccount;
-  const indents = useMemo(() => recordsLoaded ? getIndents() : [], [tick, recordsLoaded]);
+  const indents = useMemo(
+    () => (recordsLoaded ? getIndents().filter((item) => indentMatchesScope(item, scope)) : []),
+    [tick, recordsLoaded, scope]
+  );
   const filtered = useMemo(() => {
     const q = search.toLowerCase().trim();
     return indents.filter((i) => {
@@ -180,7 +199,40 @@ const PurchaseIndentsPage = () => {
     });
   }, [indents, statusFilter, search, tick]);
 
-  const indent = recordsLoaded && openIndent ? getIndent(openIndent) : null;
+  useEffect(() => {
+    if (!recordsLoaded || !openIndent) return undefined;
+    let active = true;
+    const redirectToScope = () => {
+      // /purchase-indents opens the Regular Store list and stays reachable for
+      // Purchase/Admin roles that do not hold the Store module permission.
+      const target = projectScope ? '/purchase-indents' : '/store/project/purchase-indents';
+      navigate(`${target}?indent=${encodeURIComponent(openIndent)}`, { replace: true });
+    };
+    const cached = getIndent(openIndent);
+    if (cached) {
+      if (!indentMatchesScope(cached, scope)) redirectToScope();
+      return undefined;
+    }
+    // Legacy links (old notifications/dashboard shortcuts) still open indents
+    // at /purchase-indents. Ask PostgreSQL whether an uncached indent belongs
+    // to the other store type and hand it over to the matching page.
+    const otherScope = projectScope ? INDENT_SCOPE_REGULAR : INDENT_SCOPE_PROJECT;
+    getProcurementRecord('purchaseIndent', openIndent, { purchaseType: otherScope })
+      .then((record) => {
+        if (!active || !record) return;
+        cacheConfirmedProcurementRecord('purchaseIndent', record);
+        redirectToScope();
+      })
+      .catch(() => { /* unknown indent remains shown as not found */ });
+    return () => { active = false; };
+  }, [recordsLoaded, openIndent, scope, projectScope, navigate]);
+
+  const indent = recordsLoaded && openIndent
+    ? (() => {
+      const cached = getIndent(openIndent);
+      return cached && indentMatchesScope(cached, scope) ? cached : null;
+    })()
+    : null;
   const editable = indent ? canEditIndent(indent) : false;
 
   const flash = (type, text) => {
@@ -323,7 +375,12 @@ const PurchaseIndentsPage = () => {
     <section className="page-section">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Purchase Indents</h1>
+          <h1 className="page-title">{projectScope ? 'Project PO Purchase Indents' : 'Purchase Indents'}</h1>
+          {projectScope && (
+            <p className="page-description">
+              Project PO Purchase Indents raised from Production Item Requirements for Project Store procurement.
+            </p>
+          )}
         </div>
         <div className="header-actions">
           <NotificationsPanel />
@@ -349,7 +406,7 @@ const PurchaseIndentsPage = () => {
 
       <div className="content-block">
         <div className="block-header">
-          <h3 className="block-title">Indents ({filtered.length})</h3>
+          <h3 className="block-title">{projectScope ? `Project PO Indents (${filtered.length})` : `Indents (${filtered.length})`}</h3>
         </div>
         <div className="list-filters">
           <input
@@ -375,6 +432,7 @@ const PurchaseIndentsPage = () => {
                 <th>Date</th>
                 <th>Sales Order</th>
                 <th>Project ID</th>
+                <th>Purchase Type</th>
                 <th>Customer</th>
                 <th>Materials</th>
                 <th>Purchase Qty</th>
@@ -388,8 +446,8 @@ const PurchaseIndentsPage = () => {
             <tbody>
               {filtered.length === 0 ? (
                 <tr>
-                  <td colSpan="12" className="no-history-row">
-                    No purchase indents yet.
+                  <td colSpan="13" className="no-history-row">
+                    {projectScope ? 'No Project PO purchase indents yet.' : 'No purchase indents yet.'}
                   </td>
                 </tr>
               ) : (
@@ -399,6 +457,7 @@ const PurchaseIndentsPage = () => {
                     <td>{i.indentDate}</td>
                     <td>{i.soNumber || '—'}</td>
                     <td>{i.projectId || '—'}</td>
+                    <td>{purchaseTypeLabel(i.purchaseType)}</td>
                     <td>{i.customer || '—'}</td>
                     <td>{i.items?.length || 0}</td>
                     <td>{(i.items || []).reduce((a, it) => a + (Number(it.purchaseQty) || 0), 0)}</td>
@@ -462,6 +521,12 @@ const IndentDetail = ({ indent, editable, userDept, productionOnly = false, mess
   const isPurchaseDept = userDept === 'Purchase Department' || hasPermission('*');
   const isStoreDept = userDept === 'Store Department' || hasPermission('*');
   const canApprove = hasPermission('indent.admin_approve');
+  const canStartVendorEnquiry =
+    isPurchaseDept &&
+    hasPermission('vendor_enquiry.create') &&
+    Boolean(indent.adminApprovedAt) &&
+    !indent.poNumber &&
+    [INDENT_STATUS.SUBMITTED, INDENT_STATUS.UNDER_REVIEW].includes(indent.status);
   const needsApproval =
     !historicalOnly &&
     !indent.adminApprovedAt &&
@@ -589,6 +654,16 @@ const IndentDetail = ({ indent, editable, userDept, productionOnly = false, mess
               Approve (Admin)
             </button>
           )}
+          {canStartVendorEnquiry && (
+            <button
+              type="button"
+              className="button-primary no-print"
+              title="Start the Vendor Enquiry workflow for this approved Purchase Indent"
+              onClick={() => navigate('/vendor-enquiry', { state: { purchaseIndent: indent.indentNumber } })}
+            >
+              Create Vendor Enquiry
+            </button>
+          )}
           <button className="button-secondary" onClick={onBack}>
              Back to Indents
           </button>
@@ -637,6 +712,7 @@ const IndentDetail = ({ indent, editable, userDept, productionOnly = false, mess
           <div><strong>Indent No:</strong> {indent.indentNumber}</div>
           <div><strong>Sales Order:</strong> {indent.soNumber || '—'}</div>
           <div><strong>Requirement:</strong> {indent.requirementNumber || '—'}</div>
+          <div><strong>Purchase Type:</strong> {purchaseTypeLabel(indent.purchaseType)}</div>
           <div><strong>Production Job:</strong> {indent.productionJob || '—'}</div>
           <div><strong>Customer:</strong> {indent.customer || '—'}</div>
           <div><strong>Indent Date:</strong> {indent.indentDate}</div>
@@ -976,7 +1052,7 @@ const IndentDetail = ({ indent, editable, userDept, productionOnly = false, mess
             <thead>
               <tr>
                 <th>SL.No</th>
-                <th>Material Name</th>
+                <th>Item / Part No.</th>
                 <th>Unit</th>
                 <th>Ordered (SO)</th>
                 <th>Available</th>
@@ -991,21 +1067,31 @@ const IndentDetail = ({ indent, editable, userDept, productionOnly = false, mess
                 <tr key={`${it.materialCode}-${idx}`}>
                   <td>{idx + 1}</td>
                   <td>
+                    <strong>{it.itemPartNo || it.itemCode || it.materialCode || '—'}</strong>
+                    {(it.materialDescription || it.description || it.materialName) && (
+                      <div style={{ marginTop: '3px', color: '#64748b', fontSize: '12px', whiteSpace: 'normal' }}>
+                        {it.materialDescription || it.description || it.materialName}
+                      </div>
+                    )}
                     {editable ? (
-                    <MaterialNameSelector
-                      value={it.materialName || ''}
-                      onSelect={(item) => setItems((prev) => prev.map((row, i) => i === idx ? {
-                        ...row,
-                        materialCode: item.itemCode,
-                        materialId: item.id,
-                        materialName: item.itemName,
-                        unit: item.unit || 'Nos'
-                      } : row))}
-                      placeholder="Select from Inventory..."
-                      showAvailability={false}
-                    />
+                      <div style={{ marginTop: '6px' }}>
+                        <MaterialNameSelector
+                          value={it.materialName || ''}
+                          onSelect={(item) => setItems((prev) => prev.map((row, i) => i === idx ? {
+                            ...row,
+                            materialCode: item.itemCode,
+                            materialId: item.id,
+                            itemPartNo: row.itemPartNo || item.itemCode,
+                            materialName: item.itemName,
+                            materialDescription: item.itemName,
+                            unit: item.unit || 'Nos'
+                          } : row))}
+                          placeholder="Select from Inventory..."
+                          showAvailability={false}
+                        />
+                      </div>
                     ) : (
-                      it.materialName
+                      null
                     )}
                   </td>
                   <td>{it.unit}</td>

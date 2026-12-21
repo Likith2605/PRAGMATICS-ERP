@@ -24,7 +24,7 @@ const records = buildSalesDashboardRecords({
     { reference: 'SO-001', company: 'Northwind', date: '2026-01-06', status: 'Ready for Dispatch', total: '10,000.00', payload: { soDetails: { soNumber: 'SO-001', projectId: 'PE-2601-0001', customerPoNumber: 'PO-001', quotationRef: 'QT-001' } } }
   ],
   deliveryChallans: [
-    { reference: 'DC-001', company: 'Northwind', date: '2026-01-07', status: 'Dispatched', payload: { dcDetails: { dcNumber: 'DC-001', projectId: 'PE-2601-0001', dispatchDate: '2026-01-07' } } },
+    { reference: 'DC-001', company: 'Northwind', date: '2026-01-07', status: 'Dispatched', payload: { dcDetails: { dcNumber: 'DC-001', projectId: 'PE-2601-0001', dispatchDate: '2026-01-07' }, items: [{ itemName: 'Component', quantity: 2 }] } },
     { reference: 'DC-002', status: 'Dispatched', payload: { dcDetails: { dcNumber: 'DC-002' } } }
   ],
   customerInvoices: [
@@ -57,12 +57,13 @@ assert.deepEqual(getSalesDashboardActivities(records).map((record) => record.ref
 assert.deepEqual(getSalesDashboardStatuses(records), ['Accepted', 'Dispatched', 'Pending', 'Ready for Dispatch', 'Received']);
 
 const dashboardSource = await readFile(new URL('../src/pages/SalesDashboardPage.jsx', import.meta.url), 'utf8');
-for (const service of ['listEnquiries', 'listQuotations', 'getCustomerPurchaseOrders', 'listSalesOrders', 'listDeliveryChallans', 'listCustomerInvoices']) {
+for (const service of ['listEnquiries', 'listQuotations', 'getCustomerPurchaseOrders', 'listSalesOrders', 'listDeliveryChallanReferences', 'listCustomerInvoices']) {
   assert.ok(dashboardSource.includes(service), `${service} is used as the dashboard source`);
 }
 assert.doesNotMatch(dashboardSource, /localStorage|indexedDB/i, 'dashboard business data does not use browser storage');
-for (const route of ['/project-request/new', '/quotation', '/customer-purchase-order', '/sales-order', '/delivery-challan', '/customer-invoice']) {
-  assert.ok(dashboardSource.includes(route), `${route} is an existing quick-action destination`);
+for (const route of ['/project-request', '/quotation', '/customer-purchase-order', '/sales-order', '/store/regular/delivery-challans', '/customer-invoice']) {
+  assert.ok(dashboardSource.includes(route), `${route} is an existing stage-record destination`);
 }
+assert.doesNotMatch(dashboardSource, /Quick Actions|sales-funnel/, 'Dashboard omits duplicate funnel and quick-action sections');
 
 console.log('Sales dashboard PostgreSQL record mapping, filters, summary and pending actions passed.');

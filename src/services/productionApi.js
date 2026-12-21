@@ -30,10 +30,14 @@ const mutation = (path, method, body) => request(path, { method, body });
 
 export const listProductionInventoryItems = async () =>
   (await request('/inventory-availability')).records || [];
+export const searchProductionRequirementItems = async (search) =>
+  (await request(`/requirement-item-lookup?search=${encodeURIComponent(search)}`)).records || [];
 export const listProductionSalesOrderReferences = async () =>
   (await request('/sales-order-references')).records || [];
 export const getProductionSalesOrderReference = async (number) =>
   (await request(`/sales-order-references/${encodeURIComponent(number)}`)).record;
+export const listProjectPurchaseRequirements = async () =>
+  (await request('/project-purchase-requirements')).records || [];
 export const listProductionCustomerOrderReferences = async () =>
   (await request('/customer-order-references')).records || [];
 
@@ -144,7 +148,10 @@ export const deleteHtOutsource = (number, version, reason) => mutation(`/ht-outs
 export const getHtAudit = async (number) => (await request(`/ht-outsource/${encodeURIComponent(number)}/audit`)).entries || [];
 
 /* Shared dispatch requests */
-export const listDispatchRequests = async () => (await request('/dispatch-requests')).records || [];
+export const listDispatchRequests = async () => {
+  const records = (await request('/dispatch-requests')).records;
+  return Array.isArray(records) ? records : [];
+};
 export const linkDispatchRequestToChallan = (id, version, challanNumber, quantity) =>
   mutation(`/dispatch-requests/${encodeURIComponent(id)}/link`, 'POST', { version, challanNumber, quantity });
 export const markDispatchRequestDispatched = (id, version, challanNumber) =>

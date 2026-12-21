@@ -7,22 +7,30 @@ import { useCompanyBranding, getCompanyProfile } from '../utils/companyBranding.
 import { calculateLineAmount, calculateGSTAmount, calculateTotals } from '../utils/calculations.js';
 import { numberToWords } from '../utils/numberToWords.js';
 import { amountInWords as wordsFor, convertToINR, CURRENCIES, getCurrency, isForeignCurrency, money, moneyPlain } from '../utils/currency.js';
-import { generateQuotationPDF } from '../services/pdfGenerator.js';
-import { getAllProjectsSummary, getFullProjectData } from '../utils/projectTracker.js';
+import { generateTransactionDocumentPDF } from '../services/pdfGenerator.js';
 import { listMasters } from '../services/masterApi.js';
 import { listSalesOrders } from '../services/salesOrderApi.js';
+import { listEnquiries } from '../services/enquiryApi.js';
 import { getCustomerPurchaseOrders } from '../services/customerPurchaseOrderApi.js';
 import { getInvoiceBillTo, getInvoiceShipTo, makeInvoiceAddress } from '../utils/invoiceAddresses.js';
 import { pushNotification, appendAuditLog } from '../utils/storeService.js';
 import WorkflowNavigator from '../components/WorkflowNavigator.jsx';
 import ProjectIdAutocomplete from '../components/ProjectIdAutocomplete.jsx';
-import { getCustomerInvoiceCustomerPONumber, getCustomerInvoiceProjectId } from '../utils/customerInvoiceProject.js';
+import {
+  buildCustomerInvoiceProjectOptions,
+  getCustomerInvoiceCustomerPONumber,
+  getCustomerInvoiceProjectData,
+  getCustomerInvoiceProjectId
+} from '../utils/customerInvoiceProject.js';
 import { isAdmin } from '../utils/auth.js';
 import { listCustomerInvoices, reserveNextCustomerInvoiceNumber, createCustomerInvoice, updateCustomerInvoice, deleteCustomerInvoice } from '../services/customerInvoiceApi.js';
 import { normalizeCustomerDetails } from '../utils/customerDetails.js';
+import CountryCodePhoneInput from '../components/CountryCodePhoneInput.jsx';
+import { formatCustomerPhone } from '../../shared/customerPhone.js';
 
 const emptyItem = {
   itemCode: '',
+  itemPartNo: '',
   itemName: '',
   drawingNo: '',
   lotNumber: '',
@@ -31,6 +39,26 @@ const emptyItem = {
   unit: 'Nos',
   unitPrice: '',
   gst: '18'
+};
+
+const normalizeInvoiceItem = (item = {}) => {
+  const itemPartNo = String(
+    item.itemPartNo ?? item.item_part_no ?? item.partNumber ?? item.part_number ??
+    item.partNo ?? item.part_no ?? ''
+  ).trim();
+  return {
+    ...emptyItem,
+    ...item,
+    itemPartNo,
+    itemName: String(item.itemName || item.item_name || item.description || item.itemDescription || '').trim(),
+    drawingNo: String(item.drawingNo || item.drawingNumber || item.drawing_no || '').trim(),
+    lotNumber: String(item.lotNumber || item.lotNo || '').trim(),
+    hsnSac: String(item.hsnSac || item.hsnSacNo || item.hsn_sac || '').trim(),
+    quantity: item.quantity ?? '',
+    unit: String(item.unit || 'Nos').trim() || 'Nos',
+    unitPrice: item.unitPrice ?? item.unit_price ?? '',
+    gst: item.gst ?? item.gstPercent ?? '18'
+  };
 };
 
 const normalizeCustomerName = (name) => String(name || '').trim().replace(/\s+/g, ' ').toLowerCase();
@@ -51,6 +79,9 @@ const customerDetailsFromMaster = (master, fallback = {}) => {
     companyName: master.companyName || master.customerName || fallback.companyName || '',
     address: master.address || fallback.address || '',
     contactNumber: master.contactNumber || master.phone || fallback.contactNumber || '',
+    countryCode: master.countryCode || master.country_code || fallback.countryCode || '',
+    nationalNumber: master.nationalNumber || master.national_number || fallback.nationalNumber || '',
+    countryIso: master.countryIso || master.country_iso || fallback.countryIso || '',
     email: master.email || fallback.email || '',
     gstNumber: master.gstNumber || master.gstin || fallback.gstNumber || '',
     state: master.state || masterAddress.state || fallback.state || '',
@@ -69,7 +100,7 @@ const InvoiceAddressDocumentBox = ({ title, address }) => {
         {address.address && <div className="doc-customer-address">{address.address}</div>}
         {location && <div className="doc-customer-address">{location}</div>}
         <div className="doc-customer-inline">
-          {address.contactNumber && <div>Contact: {address.contactNumber}</div>}
+          {formatCustomerPhone(address) && <div>Contact: {formatCustomerPhone(address)}</div>}
           {address.gstNumber && <div>GSTIN: {address.gstNumber}</div>}
         </div>
       </div>
@@ -89,10 +120,13 @@ const CustomerInvoicePage = () => {
   const [historyError, setHistoryError] = useState('');
   const [salesOrderError, setSalesOrderError] = useState('');
   const [customerPOError, setCustomerPOError] = useState('');
+  const [projectLookupError, setProjectLookupError] = useState('');
   const [salesOrders, setSalesOrders] = useState([]);
   const [customerPurchaseOrders, setCustomerPurchaseOrders] = useState([]);
+  const [customerEnquiries, setCustomerEnquiries] = useState([]);
   const [salesOrdersLoading, setSalesOrdersLoading] = useState(true);
   const [customerPurchaseOrdersLoading, setCustomerPurchaseOrdersLoading] = useState(true);
+  const [customerEnquiriesLoading, setCustomerEnquiriesLoading] = useState(true);
   const [historyLoading, setHistoryLoading] = useState(true);
   const [selectedInvoice, setSelectedInvoice] = useState(null);
   const [editingInvoice, setEditingInvoice] = useState(null);
@@ -111,7 +145,6 @@ const CustomerInvoicePage = () => {
     placeOfSupply: '',
     paymentTerms: 'Net 30 Days',
     paymentStatus: 'Pending', // 'Pending' | 'Partial' | 'Paid'
-    amountReceived: '',
     advanceAdjusted: 0,
     advanceAdjustedINR: 0,
     discount: '',
@@ -188,6 +221,16 @@ const CustomerInvoicePage = () => {
   const updateShipTo = (field, value) =>
     setShipTo((previous) => ({ ...previous, [field]: value }));
 
+  const updateBillToPhone = (phone) => {
+    const next = { ...billTo, ...phone, contactNumber: formatCustomerPhone(phone) };
+    const shouldCopyToShipping = addressesMatch(billTo, shipTo);
+    setBillTo(next);
+    if (shouldCopyToShipping) setShipTo(next);
+    setCustomerDetails((previous) => ({ ...previous, ...phone, contactNumber: formatCustomerPhone(phone) }));
+  };
+  const updateShipToPhone = (phone) =>
+    setShipTo((previous) => ({ ...previous, ...phone, contactNumber: formatCustomerPhone(phone) }));
+
   const [companyDetails, setCompanyDetails] = useState(() => getCompanyProfile());
 
   const [items, setItems] = useState([{ ...emptyItem }]);
@@ -217,6 +260,14 @@ const CustomerInvoicePage = () => {
     return () => { active = false; };
   }, []);
   useEffect(() => {
+    let active = true;
+    listEnquiries()
+      .then((records) => { if (active) { setCustomerEnquiries(records); setProjectLookupError(''); } })
+      .catch((error) => { if (active) { setCustomerEnquiries([]); setProjectLookupError(`Customer Enquiry projects could not be loaded: ${error.message}`); } })
+      .finally(() => { if (active) setCustomerEnquiriesLoading(false); });
+    return () => { active = false; };
+  }, []);
+  useEffect(() => {
     if (mode !== 'create' || invoiceDetails.invoiceNumber || numberReservationInFlight.current) return;
     numberReservationInFlight.current = true;
     reserveNextCustomerInvoiceNumber(new Date().toISOString().slice(0, 10))
@@ -225,7 +276,10 @@ const CustomerInvoicePage = () => {
       .finally(() => { numberReservationInFlight.current = false; });
   }, [mode, location.state]);
 
-  const [projectSummaryList, setProjectSummaryList] = useState([]);
+  const projectSummaryList = useMemo(
+    () => buildCustomerInvoiceProjectOptions(salesOrders, customerPurchaseOrders, customerEnquiries),
+    [salesOrders, customerPurchaseOrders, customerEnquiries]
+  );
   const [projectAutoLinkMsg, setProjectAutoLinkMsg] = useState('');
 
   useEffect(() => {
@@ -236,10 +290,6 @@ const CustomerInvoicePage = () => {
     return () => { active = false; };
   }, []);
 
-  useEffect(() => {
-    setProjectSummaryList(getAllProjectsSummary());
-  }, []);
-
   const handleProjectLookup = (pid, directData) => {
     setInvoiceDetails((prev) => ({ ...prev, projectId: pid }));
     if (!pid || !pid.trim()) {
@@ -247,27 +297,39 @@ const CustomerInvoicePage = () => {
       return;
     }
 
-    const data = directData || getFullProjectData(pid);
+    const data = directData || getCustomerInvoiceProjectData(pid, salesOrders, customerPurchaseOrders, customerEnquiries);
     if (data && (data.customerDetails?.customerName || data.customerDetails?.companyName || (data.items && data.items.length > 0))) {
       const master = findExactMasterCustomer(data.customerDetails?.companyName, masterCustomers) ||
         findExactMasterCustomer(data.customerDetails?.customerName, masterCustomers);
       const resolvedCustomer = master
         ? customerDetailsFromMaster(master, data.customerDetails)
         : data.customerDetails;
-      if (resolvedCustomer) applyCustomerDetails(resolvedCustomer, data.shipTo || data.shippingAddress);
+      if (resolvedCustomer) {
+        const nextBillTo = makeInvoiceAddress(resolvedCustomer);
+        const nextShipTo = makeInvoiceAddress(data.shipTo || data.shippingAddress || resolvedCustomer);
+        const fillEmpty = (current, incoming) => Object.fromEntries(
+          Object.entries({ ...current, ...incoming }).map(([key, value]) => [
+            key,
+            String(current?.[key] ?? '').trim() ? current[key] : (value ?? '')
+          ])
+        );
+        setCustomerDetails((previous) => fillEmpty(previous, normalizeCustomerDetails(resolvedCustomer)));
+        setBillTo((previous) => fillEmpty(previous, nextBillTo));
+        setShipTo((previous) => fillEmpty(previous, nextShipTo));
+      }
 
       setInvoiceDetails((prev) => ({
         ...prev,
-        quotationRef: data.quotationRef || prev.quotationRef,
-        salesOrderRef: data.soNumber || prev.salesOrderRef,
-        customerPoNumber: data.customerPoNumber || prev.customerPoNumber,
-        placeOfSupply: resolvedCustomer?.state || prev.placeOfSupply
+        quotationRef: prev.quotationRef,
+        salesOrderRef: prev.salesOrderRef || data.salesOrderNumber || data.soNumber || '',
+        customerPoNumber: prev.customerPoNumber || data.customerPoNumber || '',
+        placeOfSupply: prev.placeOfSupply || resolvedCustomer?.state || ''
       }));
 
       if (data.items && data.items.length > 0) {
         const isBlank = items.length === 1 && !items[0].itemName.trim();
         if (isBlank) {
-          setItems(data.items);
+          setItems(data.items.map(normalizeInvoiceItem));
         }
       }
 
@@ -288,6 +350,7 @@ const CustomerInvoicePage = () => {
         invoiceDate: new Date().toISOString().slice(0, 10),
         dueDate: new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
         quotationRef: q.quotationDetails?.quotationNumber || '',
+        customerPoNumber: q.quotationDetails?.customerPoNumber || '',
         salesOrderRef: '',
         projectId: q.quotationDetails?.projectId || '',
         placeOfSupply: q.quotationDetails?.placeOfSupply || '',
@@ -305,7 +368,7 @@ const CustomerInvoicePage = () => {
 
       if (q.customerDetails) applyCustomerDetails(q.customerDetails, q.shipTo || q.shippingAddress);
       if (q.companyDetails) setCompanyDetails(q.companyDetails);
-      if (q.items && q.items.length > 0) setItems(q.items);
+      if (q.items && q.items.length > 0) setItems(q.items.map(normalizeInvoiceItem));
 
       setMode('create');
     } else if (location.state?.fromSalesOrder && location.state?.salesOrder) {
@@ -315,6 +378,7 @@ const CustomerInvoicePage = () => {
         invoiceDate: new Date().toISOString().slice(0, 10),
         dueDate: new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
         quotationRef: so.soDetails?.quotationRef || '',
+        customerPoNumber: so.soDetails?.customerPoNumber || '',
         salesOrderRef: so.soDetails?.soNumber || '',
         projectId: so.soDetails?.projectId || '',
         placeOfSupply: so.soDetails?.placeOfSupply || '',
@@ -332,7 +396,7 @@ const CustomerInvoicePage = () => {
 
       if (so.customerDetails) applyCustomerDetails(so.customerDetails, so.shipTo || so.shippingAddress);
       if (so.companyDetails) setCompanyDetails(so.companyDetails);
-      if (so.items && so.items.length > 0) setItems(so.items);
+      if (so.items && so.items.length > 0) setItems(so.items.map(normalizeInvoiceItem));
 
       setMode('create');
     } else if (location.state?.fromDeliveryChallan && location.state?.deliveryChallan) {
@@ -341,7 +405,8 @@ const CustomerInvoicePage = () => {
         invoiceNumber: '',
         invoiceDate: new Date().toISOString().slice(0, 10),
         dueDate: new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
-        quotationRef: dc.dcDetails?.customerPoRef || '',
+        quotationRef: '',
+        customerPoNumber: dc.dcDetails?.customerPoRef || '',
         salesOrderRef: dc.dcDetails?.salesOrderRef || `DC: ${dc.dcDetails?.dcNumber}`,
         dcRef: dc.dcDetails?.dcNumber || '',
         jobCardNumber: dc.jobCardNumber || dc.dcDetails?.jobCardNumber || '',
@@ -366,7 +431,7 @@ const CustomerInvoicePage = () => {
         applyCustomerDetails(dc.customerDetails, dcShipTo);
       }
       if (dc.companyDetails) setCompanyDetails(dc.companyDetails);
-      if (dc.items && dc.items.length > 0) setItems(dc.items);
+      if (dc.items && dc.items.length > 0) setItems(dc.items.map(normalizeInvoiceItem));
 
       setMode('create');
     } else if (location.state?.fromJobCard && location.state?.jobCard) {
@@ -379,6 +444,7 @@ const CustomerInvoicePage = () => {
         salesOrderRef: jc.salesOrderRef || `Job Card: ${jc.jobCardNumber}`,
         jobCardNumber: jc.jobCardNumber || '',
         projectId: jc.projectId || '',
+        customerPoNumber: jc.customerPoNumber || '',
         placeOfSupply: 'Karnataka (29)',
         paymentStatus: 'Pending',
         paymentTerms: 'Due in 30 Days',
@@ -400,6 +466,7 @@ const CustomerInvoicePage = () => {
       setItems([
         {
           itemCode: jc.jobCardNumber,
+          itemPartNo: '',
           itemName: jc.partName,
           drawingNo: jc.drawingNumber,
           hsnSac: '8483',
@@ -474,10 +541,9 @@ const CustomerInvoicePage = () => {
 
   const balanceDue = useMemo(() => {
     const grandTotal = Number(totals.grandTotal) || 0;
-    const received = Number(invoiceDetails.amountReceived) || 0;
     const advanceAdjusted = Number(invoiceDetails.advanceAdjusted) || 0;
-    return Math.max(0, grandTotal - received - advanceAdjusted);
-  }, [totals.grandTotal, invoiceDetails.amountReceived, invoiceDetails.advanceAdjusted]);
+    return Math.max(0, grandTotal - advanceAdjusted);
+  }, [totals.grandTotal, invoiceDetails.advanceAdjusted]);
 
   const handleFieldChange = (index, field, value) => {
     setItems((prev) => {
@@ -499,7 +565,6 @@ const CustomerInvoicePage = () => {
       return;
     }
 
-    const receivedINR = convertToINR(Number(invoiceDetails.amountReceived) || 0, currencyCode, invoiceDetails.exchangeRate);
     const balanceINR = convertToINR(balanceDue, currencyCode, invoiceDetails.exchangeRate);
 
     const payload = {
@@ -516,7 +581,6 @@ const CustomerInvoicePage = () => {
       amountInWords,
       currency: currencyCode,
       amountINR: totalINR,
-      receivedINR,
       balanceINR
     };
 
@@ -547,39 +611,14 @@ const CustomerInvoicePage = () => {
   const handleDownloadPDF = async () => {
     if (!selectedInvoice || salesOrdersLoading || customerPurchaseOrdersLoading) return;
     try {
-      const isLegacy = selectedInvoice.isLegacy;
       const fyLabel = selectedInvoice.fyLabel || 'FY 2026-27';
-      const pdfTitle = `Tax Invoice (${fyLabel})`;
-      const pdfPayload = {
-        ...selectedInvoice,
-        documentTitle: pdfTitle,
-        forTitle: 'Billed To (Customer):',
-        detailsTitle: 'Invoice Details:',
-        documentDetails: [
-          { label: 'Invoice No', value: selectedInvoice.invoiceDetails?.invoiceNumber || '-' },
-          { label: 'Invoice Date', value: selectedInvoice.invoiceDetails?.invoiceDate || '-' },
-          { label: 'Due Date', value: selectedInvoice.invoiceDetails?.dueDate || '-' },
-          { label: 'Customer PO No.', value: viewCustomerPONumber },
-          { label: 'Tax', value: viewTaxLabel },
-          { label: 'Currency', value: viewCurrencyLabel }
-        ],
-        quotationDetails: {
-          quotationNumber: selectedInvoice.invoiceDetails?.invoiceNumber,
-          quotationDate: selectedInvoice.invoiceDetails?.invoiceDate,
-          placeOfSupply: selectedInvoice.billTo?.state || selectedInvoice.customerDetails?.state || '',
-          termsAndConditions: selectedInvoice.invoiceDetails?.termsAndConditions,
-          notes: selectedInvoice.invoiceDetails?.notes
-        }
-      };
-      const documentSheet = document.querySelector('.quotation-doc-sheet');
-      if (documentSheet) documentSheet.classList.add('invoice-pdf-capture');
-      try {
-        await generateQuotationPDF(pdfPayload);
-      } finally {
-        if (documentSheet) documentSheet.classList.remove('invoice-pdf-capture');
-      }
-    } catch {
-      alert('Error generating PDF.');
+      await generateTransactionDocumentPDF({
+        element: document.querySelector('.transaction-document'),
+        documentTitle: `Tax Invoice (${fyLabel})`
+      });
+    } catch (error) {
+      console.error('Failed to generate Tax Invoice PDF', error);
+      alert(error.message || 'Error generating PDF.');
     }
   };
 
@@ -611,6 +650,7 @@ const CustomerInvoicePage = () => {
                   invoiceDate: new Date().toISOString().slice(0, 10),
                   dueDate: new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10),
                   quotationRef: '',
+                  customerPoNumber: '',
                   salesOrderRef: '',
                   projectId: '',
                   placeOfSupply: '',
@@ -659,6 +699,7 @@ const CustomerInvoicePage = () => {
         {historyError && <div role="alert" className="alert alert-error">{historyError}</div>}
         {salesOrderError && <div role="alert" className="alert alert-error">{salesOrderError}</div>}
         {customerPOError && <div role="alert" className="alert alert-error">{customerPOError}</div>}
+        {projectLookupError && <div role="alert" className="alert alert-error">{projectLookupError}</div>}
         {customerMasterError && <div role="alert" className="alert alert-error">{customerMasterError}</div>}
         {mode === 'list' && (
           <>
@@ -679,7 +720,7 @@ const CustomerInvoicePage = () => {
                   <tr>
                     <th>Project ID</th>
                     <th>Date</th>
-                    <th>Quotation Ref</th>
+                    <th>Customer Purchase Order Number (PO No.)</th>
                     <th>Customer / Company</th>
                     <th className="customer-invoice-total-cell">Total Value</th>
                     <th>Action</th>
@@ -693,7 +734,7 @@ const CustomerInvoicePage = () => {
                       <tr key={idx}>
                         <td>{projectId || '—'}</td>
                         <td>{inv.date}</td>
-                        <td>{inv.quotationRef || '-'}</td>
+                        <td>{getCustomerInvoiceCustomerPONumber(inv, salesOrders, customerPurchaseOrders) || '-'}</td>
                         <td>{inv.company}</td>
                         <td className="customer-invoice-total-cell">{inv.total}</td>
                         <td>
@@ -716,7 +757,7 @@ const CustomerInvoicePage = () => {
                                 setBillTo(getInvoiceBillTo(p));
                                 setShipTo(getInvoiceShipTo(p));
                                 setCompanyDetails(p.companyDetails);
-                                setItems(p.items);
+                                setItems((p.items || []).map(normalizeInvoiceItem));
                                 setEditingInvoice(inv);
                                 setMode('create');
                               }}
@@ -762,12 +803,12 @@ const CustomerInvoicePage = () => {
                   />
                 </div>
                 <div className="field-group">
-                  <label>Quotation Ref</label>
+                  <label>Customer Purchase Order Number (PO No.)</label>
                   <input
                     type="text"
-                    value={invoiceDetails.quotationRef}
-                    placeholder="e.g. QT-260829-101"
-                    onChange={(e) => setInvoiceDetails({ ...invoiceDetails, quotationRef: e.target.value })}
+                    value={invoiceDetails.customerPoNumber || ''}
+                    placeholder="e.g. Customer PO number"
+                    onChange={(e) => setInvoiceDetails({ ...invoiceDetails, customerPoNumber: e.target.value })}
                   />
                 </div>
                 <div className="field-group">
@@ -793,29 +834,6 @@ const CustomerInvoicePage = () => {
                     value={invoiceDetails.paymentTerms}
                     onChange={(e) => setInvoiceDetails({ ...invoiceDetails, paymentTerms: e.target.value })}
                   />
-                </div>
-                <div className="field-group">
-                  <label>Payments Received ({getCurrency(currencyCode).symbol})</label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    placeholder="e.g. 50000"
-                    value={invoiceDetails.amountReceived || ''}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      const num = Number(val) || 0;
-                      const grandTotal = Number(totals.grandTotal) || 0;
-                      const advanceAdjusted = Number(invoiceDetails.advanceAdjusted) || 0;
-                      let st = 'Pending';
-                      if (num + advanceAdjusted >= grandTotal && grandTotal > 0) st = 'Paid';
-                      else if (num + advanceAdjusted > 0) st = 'Partial';
-                      setInvoiceDetails({ ...invoiceDetails, amountReceived: val, paymentStatus: st });
-                    }}
-                  />
-                  <div style={{ fontSize: '11px', color: balanceDue > 0 ? '#b91c1c' : '#166534', fontWeight: 'bold', marginTop: '3px' }}>
-                    Balance Due: {money(balanceDue, currencyCode)}
-                  </div>
                 </div>
                 <div className="field-group">
                   <label>Currency</label>
@@ -862,6 +880,11 @@ const CustomerInvoicePage = () => {
                     onSelectProject={(pid, fullData) => handleProjectLookup(pid, fullData)}
                     placeholder="Search or select Project ID (e.g. PE-2627-0001)..."
                     autoLinkMsg={projectAutoLinkMsg}
+                    projectOptions={projectSummaryList}
+                    projectOptionsLoading={salesOrdersLoading && customerPurchaseOrdersLoading && customerEnquiriesLoading}
+                    projectOptionsError={projectSummaryList.length === 0 ? (salesOrderError || customerPOError || projectLookupError) : ''}
+                    projectDirectoryTitle="PostgreSQL Project Directory"
+                    resolveProjectData={(pid) => getCustomerInvoiceProjectData(pid, salesOrders, customerPurchaseOrders, customerEnquiries)}
                   />
                 </div>
                 <div className="field-group">
@@ -921,11 +944,11 @@ const CustomerInvoicePage = () => {
                     <label>GSTIN</label>
                     <input value={billTo.gstNumber} onChange={(e) => updateBillTo('gstNumber', e.target.value)} />
                   </div>
-                  <div className="field-group">
+                  <div className="field-group invoice-address-full-width">
                     <label>Contact Number</label>
-                    <input value={billTo.contactNumber} onChange={(e) => updateBillTo('contactNumber', e.target.value)} />
+                    <CountryCodePhoneInput value={billTo} onChange={updateBillToPhone} idPrefix="invoice-bill-phone" />
                   </div>
-                  <div className="field-group">
+                  <div className="field-group invoice-address-full-width">
                     <label>Email</label>
                     <input
                       type="email"
@@ -972,9 +995,9 @@ const CustomerInvoicePage = () => {
                     <label>GSTIN</label>
                     <input value={shipTo.gstNumber} onChange={(e) => updateShipTo('gstNumber', e.target.value)} />
                   </div>
-                  <div className="field-group">
+                  <div className="field-group invoice-address-full-width">
                     <label>Contact Number</label>
-                    <input value={shipTo.contactNumber} onChange={(e) => updateShipTo('contactNumber', e.target.value)} />
+                    <CountryCodePhoneInput value={shipTo} onChange={updateShipToPhone} idPrefix="invoice-ship-phone" />
                   </div>
                 </div>
               </div>
@@ -989,6 +1012,7 @@ const CustomerInvoicePage = () => {
                   <thead>
                     <tr>
                       <th style={{ width: '40px' }}>SL.No</th>
+                      <th style={{ width: '150px' }}>Item / Part No.</th>
                       <th style={{ width: '260px' }}>Item Description</th>
                       <th style={{ width: '130px' }}>Drawing No.</th>
                       <th style={{ width: '120px' }}>Lot No.</th>
@@ -1005,6 +1029,13 @@ const CustomerInvoicePage = () => {
                     {computedItems.map((item, idx) => (
                       <tr key={idx} className="item-row">
                         <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{idx + 1}</td>
+                        <td>
+                          <input
+                            type="text"
+                            value={item.itemPartNo || item.item_part_no || item.partNumber || item.part_number || ''}
+                            onChange={(e) => handleFieldChange(idx, 'itemPartNo', e.target.value)}
+                          />
+                        </td>
                         <td>
                           <input
                             type="text"
@@ -1080,7 +1111,7 @@ const CustomerInvoicePage = () => {
                   </tbody>
                   <tfoot>
                     <tr>
-                      <td colSpan={11}>
+                      <td colSpan={12}>
                         <button
                           type="button"
                           className="button-secondary button-small"
@@ -1187,7 +1218,7 @@ const CustomerInvoicePage = () => {
                   setBillTo(getInvoiceBillTo(selectedInvoice));
                   setShipTo(getInvoiceShipTo(selectedInvoice));
                   setCompanyDetails(selectedInvoice.companyDetails);
-                  setItems(selectedInvoice.items);
+                  setItems((selectedInvoice.items || []).map(normalizeInvoiceItem));
                   setMode('create');
                 }}
               >
@@ -1196,7 +1227,8 @@ const CustomerInvoicePage = () => {
             </div>
 
             <div className="doc-page-container">
-              <div className="quotation-doc-sheet printable">
+              <div className={`quotation-doc-sheet printable transaction-document customer-invoice-document${viewHasAnyLotNumber ? ' has-lot' : ''}`}>
+                <div className="transaction-document-header">
                 <h1 className="doc-main-title">Tax Invoice</h1>
 
                 {/* Company Header Box */}
@@ -1232,8 +1264,8 @@ const CustomerInvoicePage = () => {
                       {selectedInvoice.invoiceDetails?.dueDate && (
                         <div><strong>Due Date:</strong> {selectedInvoice.invoiceDetails.dueDate}</div>
                       )}
-                      {selectedInvoice.invoiceDetails?.quotationRef && (
-                        <div><strong>Quotation Ref:</strong> {selectedInvoice.invoiceDetails.quotationRef}</div>
+                      {viewCustomerPONumber !== 'â€”' && (
+                        <div><strong>Customer Purchase Order Number (PO No.):</strong> {viewCustomerPONumber}</div>
                       )}
                       {selectedInvoice.invoiceDetails?.projectId && (
                         <div><strong>Project ID:</strong> {selectedInvoice.invoiceDetails.projectId}</div>
@@ -1267,62 +1299,77 @@ const CustomerInvoicePage = () => {
                   </div>
                 </div>
 
+                </div>
+
                 {/* Items Table */}
-                <table className="doc-items-table">
+                <table className="doc-items-table transaction-document-table">
+                  <colgroup>
+                    <col className="transaction-col-slno" />
+                    <col className="transaction-col-item" />
+                    <col className="transaction-col-description" />
+                    {viewHasAnyLotNumber && <col className="transaction-col-lot" />}
+                    <col className="transaction-col-hsn" />
+                    <col className="transaction-col-quantity" />
+                    <col className="transaction-col-unit" />
+                    <col className="transaction-col-price" />
+                    <col className="transaction-col-gst" />
+                    <col className="transaction-col-amount" />
+                  </colgroup>
                   <thead>
                     <tr>
-                      <th className="th-slno">SL.No</th>
-                      <th style={{ textAlign: 'left', width: '120px' }}>Drawing No.</th>
-                      <th style={{ textAlign: 'left' }}>Item Description</th>
+                      <th className="transaction-align-center">SL.No</th>
+                      <th className="transaction-align-left">Item / Part No.</th>
+                      <th className="transaction-align-left">Item Description</th>
                       {viewHasAnyLotNumber && (
-                        <th style={{ textAlign: 'left', width: '100px' }}>Lot No.</th>
+                        <th className="transaction-align-left">Lot No.</th>
                       )}
-                      <th className="th-hsnSac">HSN/SAC</th>
-                      <th className="th-quantity text-right">Qty</th>
-                      <th className="th-unit text-center">Unit</th>
-                      <th className="th-unitPrice text-right">Price</th>
-                      <th className="th-gst text-right">GST%</th>
-                      <th className="th-amount text-right">Amount</th>
+                      <th className="transaction-align-center">HSN/SAC</th>
+                      <th className="transaction-align-center">Qty</th>
+                      <th className="transaction-align-center">Unit</th>
+                      <th className="transaction-align-right">Price</th>
+                      <th className="transaction-align-center">GST%</th>
+                      <th className="transaction-align-right">Amount</th>
                     </tr>
                   </thead>
                   <tbody>
                     {selectedInvoice.items?.map((item, idx) => (
                       <tr key={idx}>
-                        <td className="text-center">{idx + 1}</td>
-                        <td className="text-left">{item.drawingNo || '-'}</td>
-                        <td className="text-left">
+                        <td className="transaction-align-center">{idx + 1}</td>
+                        <td className="transaction-align-left">{item.itemPartNo || item.item_part_no || item.partNumber || item.part_number || '-'}</td>
+                        <td className="transaction-align-left">
                           <div className="doc-item-title">{item.itemName || '-'}</div>
                         </td>
                         {viewHasAnyLotNumber && (
-                          <td className="text-left">{String(item.lotNumber || item.lotNo || '').trim() || '-'}</td>
+                          <td className="transaction-align-left">{String(item.lotNumber || item.lotNo || '').trim() || '-'}</td>
                         )}
-                        <td className="text-left">{item.hsnSac || '-'}</td>
-                        <td className="text-right">{item.quantity || 0}</td>
-                        <td className="text-center">{item.unit || 'Nos'}</td>
-                        <td className="text-right">{viewMoney(item.unitPrice)}</td>
-                        <td className="text-right">{item.gst ? `${item.gst}%` : '0%'}</td>
-                        <td className="text-right">{viewMoney(item.amount)}</td>
+                        <td className="transaction-align-center">{item.hsnSac || '-'}</td>
+                        <td className="transaction-align-center">{item.quantity || 0}</td>
+                        <td className="transaction-align-center">{item.unit || 'Nos'}</td>
+                        <td className="transaction-align-right">{viewMoney(item.unitPrice)}</td>
+                        <td className="transaction-align-center">{item.gst ? `${item.gst}%` : '0%'}</td>
+                        <td className="transaction-align-right">{viewMoney(item.amount)}</td>
                       </tr>
                     ))}
                   </tbody>
                   <tfoot>
                     <tr className="doc-total-row">
-                      <td colSpan={viewHasAnyLotNumber ? 5 : 4} className="font-bold text-left">Total</td>
-                      <td className="font-bold text-right">
+                      <td colSpan={viewHasAnyLotNumber ? 5 : 4} className="font-bold transaction-align-left">Total</td>
+                      <td className="font-bold transaction-align-center">
                         {selectedInvoice.items?.reduce((acc, curr) => acc + (Number(curr.quantity) || 0), 0)}
                       </td>
                       <td></td>
                       <td></td>
-                      <td className="font-bold text-right">
+                      <td className="font-bold transaction-align-right">
                         {viewMoney(selectedInvoice.totals?.totalGST)}
                       </td>
-                      <td className="font-bold text-right">
+                      <td className="font-bold transaction-align-right">
                         {viewMoney(selectedInvoice.totals?.subtotal)}
                       </td>
                     </tr>
                   </tfoot>
                 </table>
 
+                <div className="transaction-document-summary">
                 {/* Side-by-Side: Amount In Words (Left) & Summary Table (Right) */}
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'stretch', gap: '0px', marginTop: '14px', marginBottom: '14px' }}>
                     <div style={{ flex: '1', display: 'flex', flexDirection: 'column', gap: '14px', paddingRight: '14px' }}>
@@ -1387,16 +1434,9 @@ const CustomerInvoicePage = () => {
                           {viewMoney(selectedInvoice.totals?.grandTotal)}
                         </td>
                       </tr>
-                      {(Number(selectedInvoice.invoiceDetails?.amountReceived) > 0 ||
-                        Number(selectedInvoice.invoiceDetails?.advanceAdjusted) > 0 ||
+                      {(Number(selectedInvoice.invoiceDetails?.advanceAdjusted) > 0 ||
                         selectedInvoice.invoiceDetails?.paymentStatus === 'Paid') && (
                         <>
-                          <tr style={{ borderTop: '1px solid #cbd5e1', color: '#166534' }}>
-                            <td style={{ padding: '5px 10px', borderRight: '1px solid #cbd5e1' }}>Amount Received</td>
-                            <td style={{ padding: '5px 10px', textAlign: 'right', fontWeight: '600' }}>
-                              {viewMoney(selectedInvoice.invoiceDetails?.amountReceived)}
-                            </td>
-                          </tr>
                           {Number(selectedInvoice.invoiceDetails?.advanceAdjusted) > 0 && (
                             <tr style={{ borderTop: '1px solid #cbd5e1', color: '#1d4ed8' }}>
                               <td style={{ padding: '5px 10px', borderRight: '1px solid #cbd5e1' }}>Advance Applied</td>
@@ -1449,10 +1489,12 @@ const CustomerInvoicePage = () => {
                     <div className="doc-sign-line"></div>
                   </div>
                 </div>
+                </div>
 
                 {/* Footer */}
                 <div className="doc-sheet-footer">
-                  <span>Page 1 of 1</span>
+                  <span>Generated By VYAVASTA SOFTWARE</span>
+                  <span className="transaction-document-page-number"></span>
                 </div>
               </div>
             </div>

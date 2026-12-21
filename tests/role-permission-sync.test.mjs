@@ -34,6 +34,7 @@ for (const roleKey of ['sales_manager', 'sales_employee', 'sales_executive']) {
 for (const roleKey of ['production_manager', 'production_employee']) {
   assert.equal(hasPermissionForRole(roleKey, 'inventory.item.lookup'), true, `${roleKey} can perform the read-only item lookup`);
   assert.equal(hasPermissionForRole(roleKey, 'inventory.view'), false, `${roleKey} does not gain general Inventory access`);
+  assert.equal(hasPermissionForRole(roleKey, 'production.requirement.manage'), true, `${roleKey} can manage Production Item Requirements`);
   for (const permission of ['material_request.view', 'material_request.create', 'material_request.edit', 'material_request.submit']) {
     assert.equal(hasPermissionForRole(roleKey, permission), true, `${roleKey} has ${permission} for the Production request workflow`);
   }
@@ -49,6 +50,11 @@ for (const roleKey of ['production_manager', 'production_employee']) {
   assert.equal(hasPermissionForRole(roleKey, 'purchase.order.receipt.view'), false, `${roleKey} cannot read Store-scoped Purchase Order data`);
 }
 for (const roleKey of ['store_manager', 'store_incharge', 'store_employee']) {
+  assert.equal(hasPermissionForRole(roleKey, 'delivery.sales_order.lookup'), true, `${roleKey} can read Sales Orders for Delivery Challans`);
+  assert.equal(hasPermissionForRole(roleKey, 'delivery.invoice.lookup'), true, `${roleKey} can read Customer Invoices for Delivery Challans`);
+  assert.equal(hasPermissionForRole(roleKey, 'sales_order.view'), false, `${roleKey} does not gain the general Sales Order page permission`);
+  assert.equal(hasPermissionForRole(roleKey, 'invoice.view'), false, `${roleKey} does not gain the general Customer Invoice page permission`);
+  assert.equal(hasPermissionForRole(roleKey, 'sales.customer_order'), false, `${roleKey} cannot create or edit Sales Orders`);
   assert.equal(hasPermissionForRole(roleKey, 'purchase.order.receipt.view'), true, `${roleKey} can read Purchase Orders needed for receipt tracking`);
   assert.equal(hasPermissionForRole(roleKey, 'purchase.order'), false, `${roleKey} cannot create or manage Purchase Orders`);
   assert.equal(hasPermissionForRole(roleKey, 'receipt.create'), true, `${roleKey} can create Store receipts and pending QC records`);
@@ -64,10 +70,12 @@ assert.equal(hasPermissionForRole('store_employee', 'material_request.approve'),
 for (const permission of STORE_MANAGER_REQUIRED_READ_PERMISSIONS) {
   assert.ok(STORE_MANAGER_PERMISSION_MATRIX.includes(permission), `Store Manager matrix includes required read permission ${permission}`);
 }
-assert.equal(hasPermissionForRole('store_manager', 'sales_order.view', []), false, 'Store Manager does not inherit Sales Order access');
+assert.equal(hasPermissionForRole('store_manager', 'delivery.sales_order.lookup', []), true, 'Store Manager can read Sales Orders required for Delivery Challans');
+assert.equal(hasPermissionForRole('store_manager', 'sales.customer_order', []), false, 'Store Manager cannot create or edit Sales Orders');
 assert.equal(hasPermissionForRole('store_manager', 'purchase.order', []), false, 'Store Manager does not inherit Purchase Order write access');
 assert.equal(hasPermissionForRole('store_manager', 'purchase.supplier_invoice', []), false, 'Store Manager does not inherit Purchase invoice access');
-assert.equal(hasPermissionForRole('store_manager', 'invoice.view', []), false, 'Store Manager does not inherit Sales invoice access');
+assert.equal(hasPermissionForRole('store_manager', 'delivery.invoice.lookup', []), true, 'Store Manager can read Customer Invoices required for Delivery Challans');
+assert.equal(hasPermissionForRole('store_manager', 'invoice.view', []), false, 'Store Manager does not gain the general Customer Invoice page permission');
 assert.equal(hasPermissionForRole('store_manager', 'production.qc.manage', []), false, 'Store Manager does not inherit Quality approval access');
 assert.equal(hasPermissionForRole('store_manager', 'production.requirement.manage', []), false, 'Store Manager does not inherit Production write access');
 assert.equal(hasPermissionForRole('store_manager', 'job_card.create', []), false, 'Store Manager can read related Job Cards without creating them');
@@ -105,6 +113,7 @@ const qualityCheckPage = await readFile(new URL('../src/pages/QualityCheckPage.j
 const moduleRecordsRoutes = await readFile(new URL('../server/moduleRecordsRoutes.js', import.meta.url), 'utf8');
 const recordsSync = await readFile(new URL('../src/services/recordsSync.js', import.meta.url), 'utf8');
 const productionPermissionMigration = await readFile(new URL('../migrations/074_production_job_card_read_permissions.sql', import.meta.url), 'utf8');
+const itemRequirementPermissionMigration = await readFile(new URL('../migrations/094_production_item_requirement_permissions.sql', import.meta.url), 'utf8');
 const syncStatusBar = await readFile(new URL('../src/components/SyncStatusBar.jsx', import.meta.url), 'utf8');
 const syncStatusCss = await readFile(new URL('../src/styles/sync-status.css', import.meta.url), 'utf8');
 const productionPage = await readFile(new URL('../src/pages/ProductionPage.jsx', import.meta.url), 'utf8');
@@ -160,6 +169,7 @@ assert.match(productionMaterialRequestsPage, /const canEditRequest = \(mr\)/,
 assert.match(storeIssuesPage, /new URLSearchParams\(location\.search\)\.get\('tab'\) === 'pending'/,
   'Store submission notifications can open the Pending Requests tab directly');
 assert.match(productionRoutes, /requirePermissions\(req, 'production\.requirement\.manage', 'production\.view', 'job_card\.view', 'store\.module'\)/, 'Store role can read Production Requirements without gaining write permissions');
+assert.match(productionRoutes, /router\.get\('\/requirement-item-lookup'[\s\S]*requirePermissions\(req, 'production\.requirement\.manage'\)/, 'Item Requirements inventory search uses its scoped Production permission');
 assert.match(procurementRoutes, /authorizePurchaseOrderRead[\s\S]*purchase\.order\.receipt\.view/, 'Store Purchase Order reads use a scoped read-only permission');
 assert.match(procurementRoutes, /authorizePurchaseOrder = \(req\) => authorize\(req, \['purchase\.order'\]\)/, 'Purchase Order mutations retain the Purchase-only permission');
 assert.match(app, /if \(hasPermission\('sales_order\.view'\)\)/, 'startup hydrates Sales Order authority only for roles allowed to read it');
@@ -169,8 +179,9 @@ assert.match(workflowDashboard, /loadDashboardSource\('Availability Checks', can
 assert.match(workflowDashboard, /listProductionSalesOrderReferences/, 'Production Dashboard uses the scoped Sales Order reference API');
 assert.match(productionRoutes, /router\.get\('\/inventory-availability'[\s\S]*requirePermissions\(req, 'production\.view'\)/, 'Production stock availability uses a read-only scoped API');
 assert.match(productionRoutes, /router\.get\('\/sales-order-references'[\s\S]*requirePermissions\(req, 'production\.view'\)/, 'Production Sales Order lookups use a scoped endpoint');
+assert.match(productionRoutes, /router\.get\('\/sales-order-references\/:number'[\s\S]*requirePermissions\(req, 'production\.requirement\.manage'\)/, 'Item Requirements Sales Order detail lookup requires its scoped manage permission');
 assert.match(productionRoutes, /router\.get\('\/customer-order-references'[\s\S]*requirePermissions\(req, 'production\.view'\)/, 'Production Customer PO lookups use a scoped endpoint');
-assert.match(app, /path="\/production\/item-requirements" element={<Guard perm={\['production\.requirement\.manage', 'production\.view'\]}>/, 'Production Employee can open read-only Item Requirements');
+assert.match(app, /path="\/production\/item-requirements" element={<Guard perm={\['production\.requirement\.manage', 'production\.view'\]}>/, 'Production roles can open Item Requirements');
 assert.match(sidebar, /label: 'Item Requirements', path: '\/production\/item-requirements', perm: \['production\.requirement\.manage', 'production\.view'\]/, 'Item Requirements navigation matches its read-only route access');
 assert.doesNotMatch(productionRoutes, /productionSalesOrderView[\s\S]*unitPrice/, 'Production Sales Order references omit pricing fields');
 assert.doesNotMatch(productionRoutes, /productionCustomerOrderView[\s\S]*unitPrice/, 'Production Customer PO references omit pricing fields');
@@ -190,6 +201,9 @@ assert.match(recordsSync, /accessSkipped:\s*true[\s\S]*permissionDenied:\s*false
 assert.doesNotMatch(recordsSync, /Not synchronized for the selected department role/, 'expected role-based module skips are not surfaced as synchronization failures');
 assert.match(recordsSync, /if \(!canWriteModule\(key\) \|\| permissionDeniedKeys\.has\(key\)\) continue/, 'Unload flush respects module write permissions and terminal denials');
 assert.match(productionPermissionMigration, /role\.role_key IN \('production_manager', 'production_employee'\)/, 'the migration only repairs the two built-in Production roles');
+assert.match(itemRequirementPermissionMigration, /role\.role_key IN \('production_manager', 'production_employee'\)/, 'the Item Requirements migration only updates built-in Production roles');
+assert.match(itemRequirementPermissionMigration, /'production\.requirement\.manage'/, 'the Item Requirements migration grants the exact required permission');
+assert.doesNotMatch(itemRequirementPermissionMigration, /'inventory\.view'|'inventory\.manage'|'settings\.view'|'admin\./, 'the Item Requirements migration grants no unrelated Inventory or Admin permissions');
 for (const permission of ['production.view', 'job_card.view', 'material_request.view', 'material_issue.view', 'indent.view', 'inventory.item.lookup']) {
   assert.ok(productionPermissionMigration.includes(`'${permission}'`), `the migration restores scoped read permission ${permission}`);
 }
@@ -235,7 +249,11 @@ storage.set('erp_auth', JSON.stringify({
 for (const permission of STORE_MANAGER_PERMISSION_MATRIX) {
   assert.equal(hasClientPermission(permission), true, `frontend recognizes Store Manager permission ${permission} with a sparse catalog override`);
 }
-assert.equal(hasClientPermission('sales_order.view'), false, 'frontend does not expose Sales Order access to Store Manager');
+assert.equal(hasClientPermission('delivery.sales_order.lookup'), true, 'frontend exposes scoped Sales Order lookup for Delivery Challans');
+assert.equal(hasClientPermission('delivery.invoice.lookup'), true, 'frontend exposes scoped Customer Invoice lookup for Delivery Challans');
+assert.equal(hasClientPermission('sales_order.view'), false, 'frontend keeps the general Sales Order page unavailable to Store Manager');
+assert.equal(hasClientPermission('invoice.view'), false, 'frontend keeps the general Customer Invoice page unavailable to Store Manager');
+assert.equal(hasClientPermission('sales.customer_order'), false, 'frontend does not expose Sales Order write access to Store Manager');
 assert.equal(hasClientPermission('purchase.order'), false, 'frontend does not expose Purchase Order authority to Store Manager');
 assert.equal(hasClientPermission('production.qc.manage'), false, 'frontend does not expose Production Quality approval to Store Manager');
 assert.equal(hasClientPermission('inventory.adjust'), true, 'frontend recognizes Store Manager inventory operations');
@@ -252,6 +270,7 @@ assert.equal(hasClientPermission('receipt.view'), true, 'frontend allows Product
 assert.equal(hasClientPermission('receipt.create'), false, 'frontend keeps receipt creation Store-only');
 assert.equal(hasClientPermission('inventory.view'), false, 'frontend does not expose Inventory management pages to Production');
 assert.equal(hasClientPermission('inventory.item.lookup'), true, 'frontend permits Production item lookup without Inventory management');
+assert.equal(hasClientPermission('production.requirement.manage'), true, 'frontend permits Production Employees to manage Item Requirements');
 assert.equal(hasClientPermission('job_card.view'), true, 'frontend permits Production to read Job Card materials');
 storage.set('erp_auth', JSON.stringify({
   isLoggedIn: true,
@@ -263,6 +282,17 @@ storage.set('erp_auth', JSON.stringify({
 }));
 assert.equal(hasClientPermission('inventory.item.lookup'), true, 'frontend permits Sales item lookup for quotations');
 assert.equal(hasClientPermission('inventory.view'), false, 'frontend does not grant Sales general Inventory access');
+for (const roleKey of ['sales_manager', 'sales_executive']) {
+  storage.set('erp_auth', JSON.stringify({
+    isLoggedIn: true,
+    roleKey,
+    department: 'Sales Department',
+    activeDepartment: 'Sales Department',
+    assignments: [{ department: 'Sales Department', role: roleKey, roleKey }]
+  }));
+  assert.equal(hasClientPermission('inventory.view'), false, `frontend does not grant ${roleKey} general Inventory access`);
+  assert.equal(hasClientPermission('inventory.item.lookup'), true, `frontend preserves ${roleKey} item lookup access`);
+}
 
 storage.set('erp_auth', JSON.stringify({
   isLoggedIn: true,

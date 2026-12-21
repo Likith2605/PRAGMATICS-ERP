@@ -1,9 +1,12 @@
 import React from 'react';
-import { getTemplateColumns } from '../utils/quotationTemplates.js';
+import { formatCustomerPhone } from '../../shared/customerPhone.js';
 import { NEUTRAL_LOGO_DATA_URI as defaultLogoUrl } from '../utils/companyBranding.js';
 import { useCompanyBranding } from '../utils/companyBranding.js';
 
 import { isForeignCurrency, moneyPlain } from '../utils/currency.js';
+import { normalizeQuotationItems } from '../utils/quotationItems.js';
+import { getTemplateColumns, getTemplateConfig } from '../utils/quotationTemplates.js';
+import { QuantityPricingDocumentTable } from './QuantityPricingEntryTable.jsx';
 
 const money = (val) => {
   return Number(val || 0).toLocaleString('en-IN', {
@@ -23,24 +26,30 @@ const QuotationPreview = ({
 }) => {
   const { logoUrl, companyName: brandName, company: brandCompany } = useCompanyBranding(defaultLogoUrl);
   // Saved document snapshots win; otherwise use the current company settings.
+  const templateConfig = getTemplateConfig(quotationDetails.templateSnapshot);
   const activeCompany = { ...brandCompany, ...companyDetails };
 
-  const templateCols = getTemplateColumns(quotationDetails.quotationTemplate);
+  const templateCols = getTemplateColumns(templateConfig || quotationDetails.quotationTemplate);
   const primaryCols = templateCols.filter((c) => !c.secondary);
   const secondaryCols = templateCols.filter((c) => c.secondary);
+  const isQuantityBasedTemplate = templateConfig?.templateType === 'quantity_based';
+  const display = templateConfig?.display || {};
+  const customLogo = templateConfig?.branding?.logoUrl;
 
   const currencyCode = quotationDetails.currency || 'INR';
   const taxMode = quotationDetails.taxMode || 'intra';
   const showMoney = (val) =>
     isForeignCurrency(currencyCode) ? `${currencyCode} ${moneyPlain(val, currencyCode)}` : money(val);
 
-  const printableItems = items.filter((item) => {
+  const printableItems = normalizeQuotationItems(items, quotationDetails.quotationTemplate).filter((item) => {
     const hasName = Boolean(item.itemName?.trim());
+    const hasPartNumber = Boolean(item.partNumber?.trim());
     const hasQty = Number(item.quantity) > 0;
     const hasPrice = Number(item.unitPrice) > 0;
     const hasGst = Number(item.gst) > 0;
     const hasAmount = Number(item.amount) > 0;
-    return hasName || hasQty || hasPrice || hasGst || hasAmount;
+    const hasTierPrice = Object.values(item.tierPrices || {}).some((price) => price !== '' && price != null);
+    return hasName || hasPartNumber || hasQty || hasPrice || hasGst || hasAmount || hasTierPrice;
   });
 
   const totalQty = printableItems.reduce((sum, item) => sum + Number(item.quantity || 0), 0);
@@ -55,12 +64,16 @@ const QuotationPreview = ({
 
   return (
     <div className="doc-page-container">
-      <article className="quotation-doc-sheet">
-        {/* Document Title */}
-        <h1 className="doc-main-title">Quotation</h1>
+      <article
+        className={`quotation-doc-sheet${isQuantityBasedTemplate ? ' quantity-pricing-document' : ''}`}
+        data-template-type={templateConfig?.templateType || 'standard'}
+      >
+        {/* Company Header Box */}
+        <h1 className="doc-main-title">{display.header === false ? '' : (templateConfig?.header?.title || 'Quotation')}</h1>
+        {display.header !== false && templateConfig?.header?.text && <div className="quotation-template-header-text">{templateConfig.header.text}</div>}
 
         {/* Company Header Box */}
-        <div className="doc-company-box">
+        {display.companyInfo !== false && <div className="doc-company-box">
             <div className="doc-company-left">
               <div className="doc-company-name">{activeCompany.companyName}</div>
               <div className="doc-company-details">
@@ -74,54 +87,60 @@ const QuotationPreview = ({
               <div>State: {activeCompany.state}</div>
             </div>
             <div className="doc-company-logo">
-              <img src={logoUrl} alt="Company Logo" />
+              <img src={customLogo || logoUrl} alt="Company Logo" />
             </div>
-          </div>
+          </div>}
 
           {/* Quotation For & Quotation Details Split Box */}
         <div className="doc-split-box">
-          <div className="doc-half-box doc-half-left">
+          {display.customerInfo !== false && <div className="doc-half-box doc-half-left">
             <div className="doc-box-header">Quotation For:</div>
             <div className="doc-box-body">
+              {String(customerDetails.customerName || '').trim() && (
+                <div className="doc-customer-contact">Kind Attn: {customerDetails.customerName}</div>
+              )}
               <div className="doc-customer-name">
-                {customerDetails.companyName || customerDetails.customerName || '-'}
+                {customerDetails.companyName || '-'}
               </div>
               <div className="doc-customer-address">{customerDetails.address || '-'}</div>
-              <div className="doc-customer-inline">
-                <span>Contact No: {customerDetails.contactNumber || '-'}</span>
-                <span>State: {customerDetails.state || '-'}</span>
-              </div>
+              <div>Contact No: {formatCustomerPhone(customerDetails) || '-'}</div>
+              <div>GSTIN: {customerDetails.gstNumber || customerDetails.gstin || '-'}</div>
+              <div>State: {customerDetails.state || '-'}</div>
             </div>
-          </div>
+          </div>}
 
-          <div className="doc-half-box doc-half-right">
+          <div className="doc-half-box doc-half-right" style={{ flex: display.customerInfo === false ? 1 : undefined }}>
             <div className="doc-box-header">Quotation Details:</div>
             <div className="doc-box-body">
               <div>
                 Quotation No.: <strong>{quotationDetails.quotationNumber || '-'}</strong>
               </div>
               <div>Date: {quotationDetails.quotationDate || '-'}</div>
+              {quotationDetails.validUntil && <div>Valid Until: {quotationDetails.validUntil}</div>}
               <div>Place Of Supply: {quotationDetails.placeOfSupply || '-'}</div>
-              <div>
+              {display.currency !== false && <div>
                 Currency: <strong>{currencyCode}</strong>
                 {isForeignCurrency(currencyCode) && quotationDetails.exchangeRate
                   ? ` (1 ${currencyCode} = ${quotationDetails.exchangeRate} INR)`
                   : ''}
-              </div>
-              <div>
+              </div>}
+              {display.tax !== false && <div>
                 Tax:{' '}
                 {taxMode === 'inter'
                   ? 'IGST (inter-state)'
                   : taxMode === 'export'
                   ? 'Export / LUT - zero rated'
                   : 'CGST + SGST'}
-              </div>
+              </div>}
               {quotationDetails.projectId && <div>Project ID: {quotationDetails.projectId}</div>}
             </div>
           </div>
         </div>
 
         {/* Items Table */}
+        {isQuantityBasedTemplate ? (
+          <QuantityPricingDocumentTable items={printableItems} config={templateConfig} currencyCode={currencyCode} taxMode={taxMode} />
+        ) : (
         <table className="doc-items-table">
           <thead>
             <tr>
@@ -163,7 +182,7 @@ const QuotationPreview = ({
                           })}
                           {(() => {
                             const subParts = (Array.isArray(item.subParts) ? item.subParts : []).filter(
-                              (sp) => sp && String(sp.description || '').trim() !== ''
+                              (sp) => sp && String(sp.subPartName || sp.inventoryItemName || sp.description || '').trim() !== ''
                             );
                             if (subParts.length === 0) return null;
                             return (
@@ -171,9 +190,10 @@ const QuotationPreview = ({
                                 <div className="doc-sub-parts-title">Sub Parts</div>
                                 {subParts.map((sp, spIndex) => (
                                   <div key={spIndex} className="doc-sub-part-line">
-                                    {spIndex + 1}. {String(sp.description).trim()}{' '}
-                                    {sp.inventoryItemCode ? <span>({sp.inventoryItemCode}) </span> : null}
-                                    <span className="doc-sub-part-qty">Qty: {sp.quantity || 1}</span>
+                                    {spIndex + 1}. {String(sp.subPartName || sp.inventoryItemName || sp.description).trim()}{' '}
+                                    {(sp.partNumber || sp.inventoryItemCode) ? <span>({sp.partNumber || sp.inventoryItemCode}) </span> : null}
+                                    {sp.description && (sp.subPartName || sp.inventoryItemName) ? <span> — {sp.description}</span> : null}
+                                    <span className="doc-sub-part-qty">Qty: {sp.quantity || 1}{sp.unit ? ` ${sp.unit}` : ''}</span>
                                   </div>
                                 ))}
                               </div>
@@ -255,8 +275,9 @@ const QuotationPreview = ({
             })()}
           </tbody>
         </table>
+        )}
 
-        {/* Side-by-Side: Amount In Words (Left) & Summary Table (Right) */}
+        {!isQuantityBasedTemplate && (
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'stretch', gap: '0px', marginTop: '14px', marginBottom: '14px' }}>
                     <div style={{ flex: '1', display: 'flex', flexDirection: 'column', gap: '14px', paddingRight: '14px' }}>
                       <div className="doc-full-box" style={{ margin: 0, border: '1px solid #000', minHeight: '60px', flex: 'auto', boxSizing: 'border-box' }}>
@@ -292,14 +313,18 @@ const QuotationPreview = ({
                 <td style={{ padding: '5px 10px', fontWeight: '500', borderRight: '1px solid #cbd5e1' }}>Taxable</td>
                 <td style={{ padding: '5px 10px', textAlign: 'right' }}>{showMoney(totals.taxableAmount || totals.subtotal)}</td>
               </tr>
-              <tr style={{ borderBottom: '1px solid #cbd5e1', background: '#f8fafc' }}>
-                <td style={{ padding: '5px 10px', fontWeight: '500', borderRight: '1px solid #cbd5e1' }}>Tax rate</td>
-                <td style={{ padding: '5px 10px', textAlign: 'right' }}>{gstRate ? `${gstRate}%` : '0%'}</td>
-              </tr>
-              <tr style={{ borderBottom: '1px solid #cbd5e1' }}>
-                <td style={{ padding: '5px 10px', fontWeight: '500', borderRight: '1px solid #cbd5e1' }}>Tax Amount</td>
-                <td style={{ padding: '5px 10px', textAlign: 'right' }}>{showMoney(totals.totalGST)}</td>
-              </tr>
+              {display.tax !== false && (
+                <>
+                  <tr style={{ borderBottom: '1px solid #cbd5e1', background: '#f8fafc' }}>
+                    <td style={{ padding: '5px 10px', fontWeight: '500', borderRight: '1px solid #cbd5e1' }}>Tax rate</td>
+                    <td style={{ padding: '5px 10px', textAlign: 'right' }}>{gstRate ? `${gstRate}%` : '0%'}</td>
+                  </tr>
+                  <tr style={{ borderBottom: '1px solid #cbd5e1' }}>
+                    <td style={{ padding: '5px 10px', fontWeight: '500', borderRight: '1px solid #cbd5e1' }}>Tax Amount</td>
+                    <td style={{ padding: '5px 10px', textAlign: 'right' }}>{showMoney(totals.totalGST)}</td>
+                  </tr>
+                </>
+              )}
               <tr style={{ borderBottom: '1.5px solid #0f172a', background: '#f8fafc' }}>
                 <td style={{ padding: '5px 10px', fontWeight: '500', borderRight: '1px solid #cbd5e1' }}>Other</td>
                 <td style={{ padding: '5px 10px', textAlign: 'right' }}>{showMoney(totals.otherCharges || 0)}</td>
@@ -311,25 +336,22 @@ const QuotationPreview = ({
             </tbody>
           </table>
         </div>
+        )}
 
         
 
         {/* Bottom Terms & Conditions and Signature Split Box */}
-        <div className="doc-bottom-split">
-          <div className="doc-terms-box">
+        <div className={`doc-bottom-split${display.terms === false ? ' terms-hidden' : ''}`}>
+          {display.terms !== false && <div className="doc-terms-box">
             <div className="doc-box-title">Terms &amp; Conditions</div>
             <div className="doc-terms-list">
               {termsLines.length > 0 ? (
-                termsLines.map((line, idx) => (
-                  <div key={idx} className="doc-term-item">
-                    {line}
-                  </div>
-                ))
+                termsLines.map((line, idx) => <div key={idx} className="doc-term-item">{line}</div>)
               ) : (
                 <div className="doc-term-item">N/A</div>
               )}
             </div>
-          </div>
+          </div>}
 
           <div className="doc-sign-box">
             <div className="doc-sign-company">For {activeCompany.companyName}</div>
@@ -340,7 +362,7 @@ const QuotationPreview = ({
 
         {/* Document Footer */}
         <div className="doc-sheet-footer">
-          <span>Page 1 of 1</span>
+          <span>{display.footer === false ? '' : (templateConfig?.footer || 'Page 1 of 1')}</span>
         </div>
       </article>
     </div>

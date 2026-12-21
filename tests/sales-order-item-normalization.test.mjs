@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { normalizeSalesOrderItemLines, normalizeSalesOrderRecord } from '../src/services/salesOrderApi.js';
+import { buildSalesOrderRequirementItems } from '../src/utils/salesOrderRequirementItems.js';
 
 const multiple = normalizeSalesOrderRecord({
   reference: 'SO-MULTI',
@@ -40,4 +41,49 @@ const missing = normalizeSalesOrderRecord({
 });
 assert.equal(normalizeSalesOrderItemLines(missing).length, 0);
 
-console.log('Sales Order item normalization: 3 scenarios passed.');
+const actualOrderLines = normalizeSalesOrderItemLines(normalizeSalesOrderRecord({
+  reference: 'SO-261217-536',
+  payload: {
+    items: [
+      { itemPartNo: 'AN-ENC-NGS-N-TOP', itemName: 'NGS enclosure Top- N variant', quantity: 200, unit: 'Nos' },
+      { itemPartNo: 'AN-ENC-NGS-D-TOP', itemName: 'NGS enclosure Top- N variant', quantity: 300, unit: 'Nos' },
+      { itemPartNo: 'AN-ENC-NGS-A-TOP', itemName: 'NGS enclosure Top- N variant', quantity: 500, unit: 'Nos' },
+      { itemPartNo: 'AN-ENC-NGS-BM', itemName: 'NGS enclosure Top- N variant', quantity: 500, unit: 'Nos' }
+    ]
+  }
+}));
+assert.deepEqual(
+  buildSalesOrderRequirementItems(actualOrderLines, 'SO-261217-536').map((line) => line.itemPartNo),
+  ['AN-ENC-NGS-N-TOP', 'AN-ENC-NGS-D-TOP', 'AN-ENC-NGS-A-TOP', 'AN-ENC-NGS-BM'],
+  'each Requirement row keeps the Part Number from its corresponding Sales Order line'
+);
+assert.equal(
+  buildSalesOrderRequirementItems(actualOrderLines, 'SO-261217-536').length,
+  4,
+  'the mapper preserves the original four-line count'
+);
+assert.deepEqual(
+  buildSalesOrderRequirementItems([
+    { itemPartNo: 'ONE-ITEM-PART', itemName: 'One item', quantity: 7, unit: 'Set' }
+  ], 'SO-ANOTHER').map((line) => ({
+    partNo: line.itemPartNo,
+    source: line.sourceSalesOrderRef
+  })),
+  [{ partNo: 'ONE-ITEM-PART', source: 'SO-ANOTHER' }],
+  'another Sales Order with one item maps independently'
+);
+assert.deepEqual(
+  buildSalesOrderRequirementItems(actualOrderLines, 'SO-261217-536').map((line) => ({
+    quantity: line.quantity,
+    unit: line.unit,
+    description: line.materialDescription
+  })),
+  actualOrderLines.map((line) => ({
+    quantity: String(line.quantity),
+    unit: line.unit,
+    description: line.description
+  })),
+  'the extracted mapper preserves description, quantity and unit mapping'
+);
+
+console.log('Sales Order item normalization: 4 scenarios passed.');

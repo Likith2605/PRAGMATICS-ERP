@@ -1,3 +1,5 @@
+import { parseCustomerPhone } from './customerPhone.js';
+
 export const PHONE_ERROR = 'Phone number must contain exactly 10 digits.';
 export const EMAIL_ERROR = 'Please enter a valid email address.';
 export const GSTIN_ERROR = 'GSTIN must contain exactly 15 alphanumeric characters.';
@@ -12,8 +14,16 @@ const EMAIL_REGEX = new RegExp(`^(?=.{3,254}$)${EMAIL_PATTERN}$`, 'i');
 
 const empty = (value) => value == null || String(value).length === 0;
 
+export const isValidISODate = (value) => {
+  const date = String(value ?? '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+  const parsed = new Date(`${date}T00:00:00Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date;
+};
+
 export const validatePhoneNumber = (value, { required = false } = {}) => {
   if (empty(value)) return required ? PHONE_ERROR : null;
+  if (String(value).startsWith('+')) return parseCustomerPhone(value) ? null : 'Enter a valid international phone number.';
   return /^[0-9]{10}$/.test(String(value)) ? null : PHONE_ERROR;
 };
 

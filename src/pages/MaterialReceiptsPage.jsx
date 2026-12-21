@@ -37,6 +37,18 @@ const badgeClass = (status) => `status-badge st-${String(status || '').toLowerCa
 const num = (v) => Number(v) || 0;
 const debitNoteLabels = (numbers = []) =>
   numbers.map(({ debitNoteNumber, status }) => `${debitNoteNumber} (${status})`);
+
+/** Strip technical identifiers that appear in material names from DB. */
+const cleanMaterialName = (name) => {
+  if (!name) return '';
+  const cleaned = String(name)
+    .replace(/\s*xhm\b/gi, '')        // remove "xhm"
+    .replace(/\s+Req:\s*\S+/gi, '')   // remove "Req: <number>"
+    .replace(/\s+Line:\s*\d+/gi, '')  // remove "Line: <number>"
+    .replace(/\s+Indent:\s*\S+/gi, '')// remove "Indent: <value>"
+    .replace(/^\s+|\s+$/g, '');       // trim leading/trailing spaces
+  return cleaned || '';
+};
 const createVendorDeliveryToken = () =>
   `vendor-delivery:${Date.now()}:${Math.random().toString(36).slice(2, 12)}`;
 
@@ -295,7 +307,11 @@ const MaterialReceiptsPage = () => {
   /* Receipts and Purchase Orders are resolved only from PostgreSQL responses;
    * a failed API load is shown as an error, not silently replaced by a cache. */
   const receiptFromServer = (id) => serverReceipts.find((row) => String(row.receiptNumber) === String(id)) || null;
-  const receipt = openReceipt ? receiptFromServer(openReceipt) : null;
+  const receipt = openReceipt
+  ? typeof openReceipt === 'object'
+    ? receiptFromServer(openReceipt.receiptNumber)
+    : receiptFromServer(openReceipt)
+  : null;
 
   // Purchase Orders still awaiting a material receipt (spec: pending > 0, not cancelled/closed)
   const awaitingPOs = useMemo(
@@ -394,7 +410,7 @@ const MaterialReceiptsPage = () => {
             <h3 className="block-title">Created Purchase Orders ({createdPOs.length})</h3>
             <span className="muted-text">Purchase Orders issued by Purchase for Store receipt tracking.</span>
           </div>
-          <div className="history-table-wrapper">
+          <div className="history-table-wrapper" style={{ overflowX: 'auto' }}>
             <table className="history-table">
               <thead>
                 <tr>
@@ -455,7 +471,7 @@ const MaterialReceiptsPage = () => {
           <p style={{ margin: '0 0 16px', color: '#4b5563', fontSize: '13.5px', lineHeight: '1.6' }}>
             Partial deliveries are allowed up to the original PO delivery balance. Replacement quantities are tracked against rejection reports and do not reduce that balance. Fulfillment status updates after inspection; inventory is only updated after Quality approval.
           </p>
-          <div className="history-table-wrapper">
+          <div className="history-table-wrapper" style={{ overflowX: 'auto' }}>
             <table className="history-table">
               <thead>
                 <tr>
@@ -615,6 +631,7 @@ const MaterialReceiptsPage = () => {
                 } catch (err) { flash('err', err.message); }
               })();
             }}
+            mode={openReceipt && typeof openReceipt === 'object' ? openReceipt.mode : 'view'}
             flash={flash}
             canCreate={canCreate}
             onReportUpdated={(updated) => setServerReceiptQCs((current) => [
@@ -631,7 +648,7 @@ const MaterialReceiptsPage = () => {
               )}
             </div>
             <RecordSearchBar value={receiptSearch} onChange={setReceiptSearch} placeholder="Search receipt, PO, SO, vendor, invoice..." label="Search material receipts" />
-            <div className="history-table-wrapper">
+            <div className="history-table-wrapper" style={{ overflowX: 'auto' }}>
               <table className="history-table">
                 <thead>
                   <tr>
@@ -673,7 +690,7 @@ const MaterialReceiptsPage = () => {
                         <td><span className={badgeClass(r.qcStatus || 'Pending')}>{r.qcStatus || 'Pending Quality Check'}</span></td>
                         <td><span className={badgeClass(r.postedToInventory ? 'Posted' : 'Pending')}>{r.postedToInventory ? 'Posted' : 'Pending'}</span></td>
                         <td>
-                          <button className="button-small button-secondary" onClick={() => setOpenReceipt(r.receiptNumber)}>View</button>
+                          <button className="button-small button-secondary" onClick={() => setOpenReceipt({ receiptNumber: r.receiptNumber, mode: "view" })}>View</button>
                         </td>
                       </tr>
                     ))
@@ -1393,7 +1410,7 @@ export const ReceiptForm = ({
               {!isReplacement && (progress.status === 'Fully Received' ? ' — Fully Received' : progress.status === 'Received / Awaiting QC' ? ' — Awaiting Quality Check' : '')}
             </h3>
           </div>
-          <div className="history-table-wrapper">
+          <div className="history-table-wrapper" style={{ overflowX: 'auto' }}>
             <table className="history-table">
               <thead>
                 <tr>
@@ -1597,7 +1614,7 @@ export const ReceiptForm = ({
 
 /* ------------------------------ receipt detail ------------------------------ */
 
-const ReceiptDetail = ({ receipt, qcRecord, qcLoadError, onBack, onEdit, onDelete, flash, canCreate, onReportUpdated }) => {
+const ReceiptDetail = ({ receipt, qcRecord, qcLoadError, onBack, onEdit, onDelete, flash, canCreate, onReportUpdated, mode = 'view' }) => {
   const navigate = useNavigate();
   const [reportLoading, setReportLoading] = useState(false);
   const progress = getPOProgress(receipt.poNumber);
@@ -1638,7 +1655,7 @@ const ReceiptDetail = ({ receipt, qcRecord, qcLoadError, onBack, onEdit, onDelet
             <span className="status-badge st-replacement">Replacement Receipt</span>
           )}
           <span style={{ marginLeft: 'auto', display: 'inline-flex', gap: '8px', flexWrap: 'wrap' }}>
-            {canCreate && (
+            {mode !== 'view' && canCreate && (
               <button
                 type="button"
                 className="button-secondary button-small"
@@ -1649,7 +1666,7 @@ const ReceiptDetail = ({ receipt, qcRecord, qcLoadError, onBack, onEdit, onDelet
                 <Pencil size={14} aria-hidden="true" /> Edit
               </button>
             )}
-            {canCreate && (
+            {mode !== 'view' && canCreate && (
               <button
                 type="button"
                 className="button-secondary button-small"
@@ -1754,7 +1771,7 @@ const ReceiptDetail = ({ receipt, qcRecord, qcLoadError, onBack, onEdit, onDelet
             <h3 className="block-title">Debit Notes (read-only)</h3>
             <span className="muted-text">Rejected material claimed from the vendor</span>
           </div>
-          <div className="history-table-wrapper">
+          <div className="history-table-wrapper" style={{ overflowX: 'auto' }}>
             <table className="history-table">
               <thead>
                 <tr>
@@ -1811,18 +1828,26 @@ const ReceiptDetail = ({ receipt, qcRecord, qcLoadError, onBack, onEdit, onDelet
         <div className="block-header">
           <h3 className="block-title">Materials</h3>
         </div>
-        <div className="history-table-wrapper">
+        <div className="history-table-wrapper" style={{ overflowX: 'auto' }}>
           <table className="history-table">
             <thead>
               <tr>
-                <th>SL.No</th><th>Material</th><th>Unit</th><th>Ordered</th><th>Received Now</th><th>Batch No</th><th>Lot No</th><th>Expiry</th><th>Remarks</th>
+                <th style={{ minWidth: '40px', width: '40px' }}>SL.No</th>
+                <th style={{ minWidth: '250px', width: '250px' }}>Material</th>
+                <th style={{ minWidth: '50px', width: '50px' }}>Unit</th>
+                <th style={{ minWidth: '60px', width: '60px' }}>Ordered</th>
+                <th style={{ minWidth: '70px', width: '70px' }}>Received Now</th>
+                <th style={{ minWidth: '70px', width: '70px' }}>Batch No</th>
+                <th style={{ minWidth: '50px', width: '50px' }}>Lot No</th>
+                <th style={{ minWidth: '70px', width: '70px' }}>Expiry</th>
+                <th style={{ minWidth: '80px', width: '80px' }}>Remarks</th>
               </tr>
             </thead>
             <tbody>
               {receipt.items.map((it, idx) => (
                 <tr key={idx}>
                   <td>{idx + 1}</td>
-                  <td>{it.materialName}</td>
+                  <td style={{ minWidth: '250px', wordBreak: 'break-word' }}>{cleanMaterialName(it.materialName)}</td>
                   <td>{it.unit}</td>
                   <td>{num(it.orderedQty)}</td>
                   <td><strong>{num(it.receivedQty)}</strong></td>
@@ -1886,7 +1911,7 @@ const ReceiptDetail = ({ receipt, qcRecord, qcLoadError, onBack, onEdit, onDelet
             <h3 className="block-title">Quality Check {qc.qcNumber}</h3>
             <span className={badgeClass(qc.status)}>{qc.status}</span>
           </div>
-          <div className="history-table-wrapper">
+          <div className="history-table-wrapper" style={{ overflowX: 'auto' }}>
             <table className="history-table">
               <thead>
                 <tr><th>SL.No</th><th>Material</th><th>Received</th><th>Accepted</th><th>Rejected</th><th>Reason</th></tr>
@@ -1895,7 +1920,7 @@ const ReceiptDetail = ({ receipt, qcRecord, qcLoadError, onBack, onEdit, onDelet
                 {qc.items.map((it, idx) => (
                   <tr key={idx}>
                     <td>{idx + 1}</td>
-                    <td>{it.materialName}</td>
+                    <td style={{ minWidth: '250px', wordBreak: 'break-word' }}>{cleanMaterialName(it.materialName)}</td>
                     <td>{num(it.receivedQty)}</td>
                     <td style={{ color: '#166534', fontWeight: 700 }}>{num(it.acceptedQty)}</td>
                     <td style={{ color: num(it.rejectedQty) > 0 ? '#b91c1c' : 'inherit', fontWeight: 700 }}>{num(it.rejectedQty)}</td>
@@ -1962,7 +1987,7 @@ const ReceiptDetail = ({ receipt, qcRecord, qcLoadError, onBack, onEdit, onDelet
         <div className="block-header">
           <h3 className="block-title">History</h3>
         </div>
-        <div className="history-table-wrapper">
+        <div className="history-table-wrapper" style={{ overflowX: 'auto' }}>
           <table className="history-table">
             <thead><tr><th>Date / Time</th><th>User</th><th>Department</th><th>Action</th></tr></thead>
             <tbody>
@@ -2097,7 +2122,7 @@ const RejectionsTab = ({ flash, debitNoteLoadError, reports, loading, loadErrors
               {report.items.map((it, idx) => (
                 <tr key={idx}>
                   <td>{idx + 1}</td>
-                  <td><strong>{it.materialName}</strong></td>
+                  <td><strong>{cleanMaterialName(it.materialName)}</strong></td>
                   <td>{it.lotNumber || '—'}</td>
                   <td>{num(it.receivedQty)}</td>
                   <td>{num(it.acceptedQty)}</td>
@@ -2239,7 +2264,7 @@ const RejectionsTab = ({ flash, debitNoteLoadError, reports, loading, loadErrors
           Debit Note data may be out of date: {debitNoteLoadError}
         </p>
       )}
-      <div className="history-table-wrapper">
+      <div className="history-table-wrapper" style={{ overflowX: 'auto' }}>
         <table className="history-table">
             <thead>
               <tr>

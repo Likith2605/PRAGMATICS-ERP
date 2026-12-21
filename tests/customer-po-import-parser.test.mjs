@@ -44,6 +44,14 @@ const blankContinuation = parseCustomerPOExcelRows([makePO('PO-102', '2024-04-03
 assert.equal(blankContinuation.length, 1, 'fully blank rows are ignored');
 assert.equal(blankContinuation[0].items.length, 1);
 
+const blankDescriptionRows = parseCustomerPOExcelRows([
+  makePO('PO-103', '2024-04-04', 'Delta Ltd', 'First item'),
+  row({ 'Sl No': '02', Quantity: 4, 'Delivered Quantity': 1, 'Balance Quantity': 3, Price: 25, Amount: 100 })
+], validateCustomerPOExcelRecord);
+assert.equal(blankDescriptionRows[0].items.length, 2, 'item continuation rows with no description are retained');
+assert.equal(blankDescriptionRows[0].items[1].description, '');
+assert.deepEqual(blankDescriptionRows[0].errors, [], 'blank item descriptions do not bypass other validation or invalidate the PO');
+
 const invalid = parseCustomerPOExcelRows([
   makePO('PO-BAD', '2024-02-30', 'Bad Date', 'Bad date item'),
   makePO('PO-BAD-QTY', '2024-01-01', 'Bad Quantity', 'Zero quantity', 0, 0, 4),

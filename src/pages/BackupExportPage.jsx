@@ -22,6 +22,7 @@ import {
   verifyDatabaseBackup
 } from '../services/databaseBackupApi.js';
 import { isAdmin } from '../utils/auth.js';
+import { normalizeQuotationItem } from '../utils/quotationItems.js';
 
 const exportTable = (baseName, sheetName, headers, rows) => {
   const dateKeys = headers.filter(({ key, label }) => /date|timestamp/i.test(`${key} ${label}`)).map(({ key }) => key);
@@ -239,31 +240,73 @@ const BackupExportPage = () => {
   });
 
   // 2. Export Quotations XLSX
-  const handleExportQuotations = () => exportFromPostgres({
-    label: 'Quotations',
-    loader: listQuotations,
-    emptyMessage: 'No quotations are available in PostgreSQL to export.',
-    baseName: 'VYAVASTA-quotations',
-    sheetName: 'Quotations',
-    mapRows: (items) => items.map((q) => ({
-      date: q.date || q.payload?.quotationDetails?.quotationDate,
-      quotationNumber: q.reference || q.quotationNumber,
-      company: q.company || q.payload?.customerDetails?.companyName || q.payload?.customerDetails?.customerName,
-      totalAmount: q.total || q.payload?.totals?.grandTotal,
-      status: q.balanceStatus || q.status || 'Active',
-      itemsCount: q.payload?.items?.length || 0,
-      projectId: q.payload?.quotationDetails?.projectId || '-'
-    })),
-    headers: [
-      { key: 'date', label: 'Date' },
-      { key: 'quotationNumber', label: 'Quotation Number' },
-      { key: 'company', label: 'Customer / Company' },
-      { key: 'totalAmount', label: 'Total Amount' },
-      { key: 'status', label: 'Status' },
-      { key: 'itemsCount', label: 'Items Count' },
-      { key: 'projectId', label: 'Project ID' }
-    ]
-  });
+  const handleExportQuotations = async () => {
+    setExportDataError('');
+    try {
+      const quotations = await listQuotations();
+      if (!Array.isArray(quotations)) throw new Error('The API returned an invalid records list.');
+      if (!quotations.length) {
+        setExportDataError('No quotations are available in PostgreSQL to export.');
+        return;
+      }
+
+      const summaryColumns = [
+        { key: 'date', label: 'Date' },
+        { key: 'quotationNumber', label: 'Quotation Number' },
+        { key: 'company', label: 'Customer / Company' },
+        { key: 'totalAmount', label: 'Total Amount' },
+        { key: 'status', label: 'Status' },
+        { key: 'itemsCount', label: 'Items Count' },
+        { key: 'projectId', label: 'Project ID' }
+      ];
+      const itemColumns = [
+        { key: 'quotationNumber', label: 'Quotation Number' },
+        { key: 'date', label: 'Date' },
+        { key: 'company', label: 'Customer / Company' },
+        { key: 'lineNumber', label: 'SL.No' },
+        { key: 'partNumber', label: 'Item / Part No.' },
+        { key: 'itemName', label: 'Item Description' },
+        { key: 'hsnSac', label: 'HSN/SAC' },
+        { key: 'quantity', label: 'Qty' },
+        { key: 'unit', label: 'Unit' },
+        { key: 'unitPrice', label: 'Price' },
+        { key: 'gst', label: 'GST%' },
+        { key: 'amount', label: 'Amount' }
+      ];
+      const summaryRows = quotations.map((q) => ({
+        date: q.date || q.payload?.quotationDetails?.quotationDate,
+        quotationNumber: q.reference || q.quotationNumber,
+        company: q.company || q.payload?.customerDetails?.companyName || q.payload?.customerDetails?.customerName,
+        totalAmount: q.total || q.payload?.totals?.grandTotal,
+        status: q.balanceStatus || q.status || 'Active',
+        itemsCount: q.payload?.items?.length || 0,
+        projectId: q.payload?.quotationDetails?.projectId || '-'
+      }));
+      const itemRows = quotations.flatMap((q) => (q.payload?.items || []).map((rawItem, index) => {
+        const item = normalizeQuotationItem(rawItem, q.payload?.quotationDetails?.quotationTemplate);
+        return {
+          quotationNumber: q.reference || q.quotationNumber,
+          date: q.date || q.payload?.quotationDetails?.quotationDate,
+          company: q.company || q.payload?.customerDetails?.companyName || q.payload?.customerDetails?.customerName,
+          lineNumber: index + 1,
+          partNumber: item.partNumber,
+          itemName: item.itemName,
+          hsnSac: item.hsnSac || '',
+          quantity: item.quantity ?? '',
+          unit: item.unit || '',
+          unitPrice: item.unitPrice ?? '',
+          gst: item.gst ?? '',
+          amount: item.amount ?? ''
+        };
+      }));
+      downloadBackupWorkbook(`VYAVASTA-quotations-${new Date().toISOString().slice(0, 10)}.xlsx`, 'VYAVASTA ERP Quotations', [
+        { name: 'Quotations', columns: summaryColumns, rows: summaryRows, numberKeys: ['totalAmount', 'itemsCount'] },
+        { name: 'Quotation Items', columns: itemColumns, rows: itemRows, dateKeys: ['date'], numberKeys: ['lineNumber', 'quantity', 'unitPrice', 'gst', 'amount'] }
+      ]);
+    } catch (error) {
+      setExportDataError(`Quotations could not be loaded from PostgreSQL: ${error.message}`);
+    }
+  };
 
   // 3. Export Sales Orders XLSX
   const handleExportSalesOrders = () => exportFromPostgres({

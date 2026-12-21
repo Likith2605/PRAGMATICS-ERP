@@ -11,7 +11,6 @@ import {
   issueMaterial as issueMaterialApi
 } from '../services/storeApi.js';
 import { listInventoryItems, listInventoryLots } from '../services/inventoryApi.js';
-import { getSalesOrders } from '../utils/workflowService.js';
 import { getAcknowledgement } from '../utils/materialAckService.js';
 import { hasPermission } from '../utils/permissions.js';
 import NotificationsPanel from '../components/NotificationsPanel.jsx';
@@ -95,12 +94,11 @@ const getStoreShortages = (request, inventory) => (request.items || []).map((lin
    a "PO: xxx" Sales Order reference, then the linked Sales Order record.
    The field stays editable so the store person can always correct it. */
 const derivePoNumber = (mr) => {
+  if (mr.salesOrderCustomerPoNumber) return String(mr.salesOrderCustomerPoNumber);
   if (mr.poNumber) return String(mr.poNumber);
   const ref = String(mr.salesOrderRef || '').trim();
   if (/^PO:/i.test(ref)) return ref.replace(/^PO:\s*/i, '').trim();
-  if (!ref) return '';
-  const so = getSalesOrders().find((s) => String(s.reference || '') === ref);
-  return so?.payload?.soDetails?.customerPoNumber || '';
+  return '';
 };
 
 const StoreIssuesPage = () => {

@@ -7,6 +7,7 @@ import { validateContactField, validatePAN, findChangedContactValidationError } 
 import { employeeDirectoryReferences } from './employeeStore.js';
 import { readDepartmentRoleCatalogs } from './departmentRoleCatalogStore.js';
 import { stableDepartmentId } from '../shared/roleIdentity.js';
+import { normalizeCustomerPhone, validateCustomerPhone } from '../shared/customerPhone.js';
 
 /**
  * Business master data API. PostgreSQL is the only authority for these
@@ -45,7 +46,9 @@ const requestHash = (body) => createHash('sha256').update(stableStringify(body))
 const contactError = (payload) => {
   for (const [field, type] of [['phone', 'phone'], ['email', 'email'], ['gstin', 'gstin'], ['pan', 'none']]) {
     if (type === 'none') continue;
-    const error = validateContactField(type, payload[field]);
+    const error = field === 'phone' && (payload.country_iso || String(payload.phone || '').startsWith('+'))
+      ? validateCustomerPhone({ countryIso: payload.country_iso, countryCode: payload.country_code, nationalNumber: payload.national_number, phone: payload.phone })
+      : validateContactField(type, payload[field]);
     if (error) return error;
   }
   return null;
@@ -57,20 +60,29 @@ const mapCustomer = (input, id) => {
   const companyName = first(input.companyName, input.company_name, input.name, input.company);
   const contact = first(input.contactPerson, input.contact_person, input.customerName, input.customer_name);
   const code = first(input.customerCode, input.customer_code, input.vendorCode, input.vendor_code, input.code);
+  const internationalPhone = normalizeCustomerPhone({
+    countryIso: input.countryIso || input.country_iso,
+    countryCode: input.countryCode || input.country_code,
+    nationalNumber: input.nationalNumber || input.national_number,
+    phone: input.phone
+  });
   const mapped = {
     company_name: companyName,
     customer_code: code,
     gstin: upper(first(input.gstin, input.gstNumber, input.gstNo)),
     pan: upper(first(input.pan, input.panNumber)),
     contact_person: contact,
-    phone: text(input.phone),
+    phone: internationalPhone.phone,
+    country_code: internationalPhone.countryCode,
+    national_number: internationalPhone.nationalNumber,
+    country_iso: internationalPhone.countryIso,
     email: text(input.email),
     address: text(input.address ?? input.billingAddress),
     state: text(input.state),
     pincode: text(input.pincode),
     status: text(input.status) || 'Active'
   };
-  return { id, ...mapped, payload: { ...input, ...mapped, id, companyName, customerName: contact, contactPerson: contact, customerCode: code, vendorCode: code } };
+  return { id, ...mapped, payload: { ...input, ...mapped, id, companyName, customerName: contact, contactPerson: contact, customerCode: code, vendorCode: code, phone: mapped.phone, countryCode: mapped.country_code, nationalNumber: mapped.national_number, countryIso: mapped.country_iso } };
 };
 const viewCustomer = (row) => {
   const payload = row.payload || {};
@@ -85,6 +97,12 @@ const viewCustomer = (row) => {
     gstin: row.gstin,
     pan: row.pan,
     phone: row.phone,
+    countryCode: row.country_code || payload.countryCode || '',
+    country_code: row.country_code || payload.country_code || '',
+    nationalNumber: row.national_number || payload.nationalNumber || '',
+    national_number: row.national_number || payload.national_number || '',
+    countryIso: row.country_iso || payload.countryIso || '',
+    country_iso: row.country_iso || payload.country_iso || '',
     email: row.email,
     address: row.address,
     state: row.state,
@@ -272,7 +290,7 @@ const CONFIG = {
     map: mapCustomer, view: viewCustomer,
     read: ['sales.enquiry', 'invoice.view', 'sales.customer_order'],
     write: ['sales.quotation', 'sales.customer_order'], deleteAdmin: true,
-    compare: ['company_name', 'customer_code', 'gstin', 'pan', 'contact_person', 'phone', 'email', 'address', 'state', 'pincode', 'status'],
+    compare: ['company_name', 'customer_code', 'gstin', 'pan', 'contact_person', 'phone', 'country_code', 'national_number', 'country_iso', 'email', 'address', 'state', 'pincode', 'status'],
     validate: (mapped) => (!mapped.company_name ? 'Company / customer name is required.' : !mapped.contact_person ? 'Contact person is required.' : contactError(mapped)),
     strictContactChanges: true, referenceCheck: true,
     idPrefix: 'customer'

@@ -28,7 +28,27 @@ const payloadINR = (payload) => {
   return convertToINR(grandTotal, currency, rate);
 };
 
-const formatINR = (amount) => `₹ ${Number(amount || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+const formatINR = (amount) => `\u20B9 ${Number(amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const formatINRAmount = (amount) => `\u20B9${Number(amount).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const vendorQuotationAmount = (quotation) => {
+  const q = quotation || {};
+  const candidates = [q.totalWithTax, q.grandTotal, q.totals?.grandTotal];
+  for (const value of candidates) {
+    if (value === '' || value == null) continue;
+    const num = Number(value);
+    if (Number.isFinite(num)) return num;
+  }
+  const totalAmount = Number(q.totalAmount);
+  const taxAmount = Number(q.taxAmount);
+  if (Number.isFinite(totalAmount) && Number.isFinite(taxAmount) && q.totalAmount != null && q.taxAmount != null) {
+    return totalAmount + taxAmount;
+  }
+  if (Number.isFinite(totalAmount) && q.totalAmount != null && q.totalWithTax == null && q.taxAmount == null && q.grandTotal == null) {
+    // Older/incomplete records: only show pre-tax total when no tax-inclusive total exists.
+    return totalAmount;
+  }
+  return null;
+};
 const debitNoteApprovalSummary = (note) => {
   const items = Array.isArray(note?.items) ? note.items : [];
   return {
@@ -142,7 +162,7 @@ const DashboardPage = () => {
           setPendingVendorQuotationsError('');
         }
       } catch (error) {
-        if (active) setPendingVendorQuotationsError(error.message || 'Vendor Quotation approvals could not be loaded from PostgreSQL.');
+        if (active) setPendingVendorQuotationsError(error?.message || 'Vendor Quotation approvals could not be loaded from PostgreSQL.');
       } finally {
         if (active) setPendingVendorQuotationsLoading(false);
       }
@@ -168,7 +188,7 @@ const DashboardPage = () => {
           setPendingDebitNotesError('');
         }
       } catch (error) {
-        if (active) setPendingDebitNotesError(error.message || 'Debit Note approvals could not be loaded from PostgreSQL.');
+        if (active) setPendingDebitNotesError(error?.message || 'Debit Note approvals could not be loaded from PostgreSQL.');
       } finally {
         if (active) setPendingDebitNotesLoading(false);
       }
@@ -213,7 +233,7 @@ const DashboardPage = () => {
         setPurchaseIndents(indents);
         setSupplierInvoices(supplierInvoices);
       } catch (error) {
-        if (active) setDashboardError(error.message);
+        if (active) setDashboardError(error?.message || 'Dashboard data could not be loaded from PostgreSQL.');
       } finally {
         if (active) setDashboardLoading(false);
       }
@@ -358,7 +378,7 @@ const DashboardPage = () => {
               await deleteProcurementRecord('purchaseIndent', indent.indentNumber, indent.version, reason);
               setPurchaseIndents((current) => current.filter((record) => String(record.indentNumber) !== String(indent.indentNumber)));
             } catch (error) {
-              window.alert(error.message || 'Unable to delete this Purchase Indent.');
+              window.alert(error?.message || 'Unable to delete this Purchase Indent.');
             }
           }}><Trash2 size={14} aria-hidden="true" /> Delete</button>}</div></td></tr>)}</tbody>
         </table></div>}
@@ -370,17 +390,21 @@ const DashboardPage = () => {
           : pendingVendorQuotationsLoading ? <p className="dashboard-empty" role="status">Loading vendor quotations from PostgreSQL...</p>
             : pendingVendorQuotations.length === 0 ? <p className="dashboard-empty">No vendor quotations are waiting for your approval.</p>
               : <div className="history-table-wrapper"><table className="history-table">
-                <thead><tr><th>Vendor Quotation</th><th>Vendor</th><th>Vendor Enquiry</th><th>Purchase Indent</th><th>Submission Date</th><th>Submitted By</th><th>Approval Status</th><th>Action</th></tr></thead>
-                <tbody>{pendingVendorQuotations.map((quotation) => <tr key={quotation.quotationNumber}>
-                  <td><strong>{quotation.quotationNumber}</strong></td>
-                  <td>{quotation.vendorName || '—'}</td>
-                  <td>{quotation.enquiryNumber || '—'}</td>
-                  <td>{quotation.indentNumber || '—'}</td>
-                  <td>{String(quotation.submittedAt || quotation.createdAt || '').slice(0, 10) || '—'}</td>
-                  <td>{quotation.createdBy || '—'}</td>
-                  <td>Awaiting Admin approval</td>
-                  <td><button className="button-primary button-small" onClick={() => navigate(`/vendor-quotations/review/${encodeURIComponent(quotation.quotationNumber)}`)}>View / Review</button></td>
-                </tr>)}</tbody>
+                <thead><tr><th>Vendor Quotation</th><th>Vendor</th><th style={{ textAlign: 'right' }}>Quotation Amount</th><th>Vendor Enquiry</th><th>Purchase Indent</th><th>Submission Date</th><th>Submitted By</th><th>Approval Status</th><th>Action</th></tr></thead>
+                <tbody>{pendingVendorQuotations.map((quotation) => {
+                  const amount = vendorQuotationAmount(quotation);
+                  return <tr key={quotation.quotationNumber}>
+                    <td><strong>{quotation.quotationNumber}</strong></td>
+                    <td>{quotation.vendorName || '?'}</td>
+                    <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>{amount == null ? '?' : formatINRAmount(amount)}</td>
+                    <td>{quotation.enquiryNumber || '?'}</td>
+                    <td>{quotation.indentNumber || '?'}</td>
+                    <td>{String(quotation.submittedAt || quotation.createdAt || '').slice(0, 10) || '?'}</td>
+                    <td>{quotation.createdBy || '?'}</td>
+                    <td>Awaiting Admin approval</td>
+                    <td><button className="button-primary button-small" onClick={() => navigate(`/vendor-quotations/review/${encodeURIComponent(quotation.quotationNumber)}`)}>View / Review</button></td>
+                  </tr>;
+                })}</tbody>
               </table></div>}
       </section>}
 

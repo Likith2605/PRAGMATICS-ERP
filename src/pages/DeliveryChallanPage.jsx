@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import AddableSelect from '../components/AddableSelect.jsx';
 import { DEFAULT_UNITS } from '../utils/addableMasters.js';
 import { useLocation, useNavigate } from 'react-router-dom';
@@ -13,7 +13,8 @@ import ProjectIdAutocomplete from '../components/ProjectIdAutocomplete.jsx';
 import { hasPermission } from '../utils/permissions.js';
 import { isAdmin } from '../utils/auth.js';
 import { refreshProductionDispatchRequests } from '../utils/productionDispatchService.js';
-import { listDeliveryChallans, createDeliveryChallan, updateDeliveryChallan, confirmDeliveryChallanDispatch, deleteDeliveryChallan } from '../services/deliveryChallanApi.js';
+import { listDeliveryChallans, getInvoiceItems, createDeliveryChallan, updateDeliveryChallan, confirmDeliveryChallanDispatch, deleteDeliveryChallan } from '../services/deliveryChallanApi.js';
+import { listCustomerInvoices } from '../services/customerInvoiceApi.js';
 import { pullRecordsFromServer } from '../services/recordsSync.js';
 import { getProductionDispatchRequests } from '../utils/productionDispatchService.js';
 import {
@@ -21,6 +22,7 @@ import {
   getDeliveryChallanSalesOrderReference,
   getEligibleDeliveryChallanSalesOrders
 } from '../utils/deliveryChallanSalesOrders.js';
+import { findInvoiceByNumber, invoiceCustomerForChallan, invoiceLineToChallanItem } from '../utils/deliveryChallanInvoice.js';
 
 const generateDCNumber = () => {
   const now = new Date();
@@ -34,12 +36,49 @@ const generateDCNumber = () => {
 const emptyItem = {
   itemCode: '',
   itemName: '',
+  itemPartNo: '',
+  itemDescription: '',
   drawingNo: '',
   hsnSac: '',
   quantity: '',
   unit: 'Nos',
   unitPrice: '',
-  gst: '18'
+  gst: '18',
+  invoiceQuantity: 0,
+  prevDeliveredQty: 0
+};
+
+const createEmptyDCDetails = () => ({
+  dcNumber: generateDCNumber(), dcDate: new Date().toISOString().slice(0, 10), dispatchDate: new Date().toISOString().slice(0, 10),
+  salesOrderRef: '', customerPoNumber: '', customerPoRef: '', customerPoDate: '', projectId: '', purposeOfDispatch: 'Direct Sale / Supply',
+  modeOfTransport: 'Road / By Hand', transporterName: '', vehicleNumber: '', lrNumber: '', ewayBillNumber: '', deliveryLocation: '',
+  challanStatus: 'Dispatched', currency: 'INR', exchangeRate: '', rateDate: '', taxMode: 'intra', discount: '', notes: '',
+  termsAndConditions: '', invoiceRef: '', invoiceNumberManual: '', dispatchRequestId: '', jobCardNumber: '', eligibleProductionQty: ''
+});
+const normalizeDCDetails = (value = {}) => {
+  const source = value && typeof value === 'object' ? value : {};
+  const normalized = { ...createEmptyDCDetails(), ...source };
+  // Older saved records used eWayBillNumber; the form uses ewayBillNumber.
+  normalized.ewayBillNumber = source.ewayBillNumber ?? source.eWayBillNumber ?? '';
+  for (const key of ['dcNumber', 'dcDate', 'dispatchDate', 'salesOrderRef', 'customerPoNumber', 'customerPoRef', 'customerPoDate', 'projectId', 'purposeOfDispatch', 'modeOfTransport', 'transporterName', 'vehicleNumber', 'lrNumber', 'ewayBillNumber', 'deliveryLocation', 'challanStatus', 'currency', 'rateDate', 'taxMode', 'discount', 'notes', 'termsAndConditions', 'invoiceRef', 'invoiceNumberManual', 'dispatchRequestId', 'jobCardNumber']) {
+    normalized[key] = normalized[key] == null ? '' : String(normalized[key]);
+  }
+  normalized.exchangeRate = normalized.exchangeRate ?? '';
+  normalized.eligibleProductionQty = normalized.eligibleProductionQty ?? '';
+  return normalized;
+};
+const normalizeCustomerDetails = (value = {}) => {
+  const source = value && typeof value === 'object' ? value : {};
+  const normalized = { customerName: '', companyName: '', address: '', billingAddress: '', city: '', state: '', pinCode: '', contactNumber: '', email: '', gstNumber: '', ...source };
+  for (const key of ['customerName', 'companyName', 'address', 'billingAddress', 'city', 'state', 'pinCode', 'contactNumber', 'email', 'gstNumber']) normalized[key] = normalized[key] == null ? '' : String(normalized[key]);
+  return normalized;
+};
+const normalizeChallanItem = (value = {}) => {
+  const source = value && typeof value === 'object' ? value : {};
+  const item = { ...emptyItem, ...source };
+  for (const key of ['itemCode', 'itemName', 'itemPartNo', 'itemDescription', 'drawingNo', 'lotNumber', 'hsnSac', 'unit']) item[key] = item[key] == null ? (key === 'unit' ? 'Nos' : '') : String(item[key]);
+  for (const key of ['quantity', 'unitPrice', 'gst', 'invoiceQuantity', 'prevDeliveredQty']) item[key] = item[key] ?? (key === 'invoiceQuantity' || key === 'prevDeliveredQty' ? 0 : '');
+  return item;
 };
 
 const DeliveryChallanPage = () => {
@@ -52,7 +91,10 @@ const DeliveryChallanPage = () => {
   const [salesOrderList, setSalesOrderList] = useState([]);
   const [selectedDC, setSelectedDC] = useState(null);
   const [editingChallan, setEditingChallan] = useState(null);
-  const [dispatchRequests, setDispatchRequests] = useState(() => getProductionDispatchRequests());
+  const [dispatchRequests, setDispatchRequests] = useState(() => {
+    const requests = getProductionDispatchRequests();
+    return Array.isArray(requests) ? requests : [];
+  });
   const [selectedDispatchRequest, setSelectedDispatchRequest] = useState(null);
   const [dispatchError, setDispatchError] = useState('');
   const [historyError, setHistoryError] = useState('');
@@ -60,42 +102,94 @@ const DeliveryChallanPage = () => {
   const [salesOrdersLoading, setSalesOrdersLoading] = useState(true);
   const canCreateFromDispatchRequest = hasPermission('delivery.create');
 
-  // Form states
-  const [dcDetails, setDcDetails] = useState({
-    dcNumber: generateDCNumber(),
-    dcDate: new Date().toISOString().slice(0, 10),
-    dispatchDate: new Date().toISOString().slice(0, 10),
-    salesOrderRef: '',
-    customerPoNumber: '',
-    customerPoDate: '',
-    projectId: '',
-    purposeOfDispatch: 'Direct Sale / Supply', // 'Direct Sale / Supply' | 'Job Work' | 'Trial / Sample' | 'Repair / Return'
-    modeOfTransport: 'Road / By Hand',
-    vehicleNumber: '',
-    lrNumber: '',
-    eWayBillNumber: '',
-    currency: 'INR',
-    exchangeRate: '',
-    rateDate: '',
-    taxMode: 'intra',
-    discount: '',
-    notes: '',
-    termsAndConditions: ''
-  });
+  // Store type selection
+  // This is a JavaScript JSX module; TypeScript generic syntax here is parsed
+  // as comparison/bitwise operators and evaluates to a number instead of state.
+  const [storeType, setStoreType] = useState('regular'); // 'regular' | 'project'
+  const [storeTypeError, setStoreTypeError] = useState('');
+  const [savingDC, setSavingDC] = useState(false);
+  const savingDCRef = useRef(false);
+  const createTokenRef = useRef({ token: '', fingerprint: '' });
+  const [saveErrors, setSaveErrors] = useState({});
+  const [saveError, setSaveError] = useState('');
 
-  const [customerDetails, setCustomerDetails] = useState({
-    customerName: '',
-    companyName: '',
-    address: '',
-    contactNumber: '',
-    email: '',
-    gstNumber: '',
-    state: ''
-  });
+  // Form states
+  const [dcDetails, setDcDetails] = useState(createEmptyDCDetails);
+
+  const [customerDetails, setCustomerDetails] = useState(normalizeCustomerDetails);
 
   const [companyDetails, setCompanyDetails] = useState(() => getCompanyProfile());
 
-  const [items, setItems] = useState([{ ...emptyItem }]);
+  const [customerInvoices, setCustomerInvoices] = useState([]);
+  const [invoicesLoading, setInvoicesLoading] = useState(true);
+  const [invoiceError, setInvoiceError] = useState('');
+  const [invoiceValidation, setInvoiceValidation] = useState('');
+  const invoiceLoadRef = useRef(0);
+
+  const applyInvoiceNumber = async (value) => {
+    const invoiceNumber = String(value || '').trim();
+    const token = ++invoiceLoadRef.current;
+    setInvoiceValidation('');
+    if (!invoiceNumber) {
+      setDcDetails((prev) => ({ ...prev, invoiceRef: '', invoiceNumberManual: '', deliveryLocation: '' }));
+      setCustomerDetails((prev) => ({ ...prev, customerName: '', companyName: '', address: '', billingAddress: '', city: '', state: '', pinCode: '', contactNumber: '', email: '', gstNumber: '' }));
+      setItems([{ ...emptyItem }]);
+      return;
+    }
+    const invoice = findInvoiceByNumber(customerInvoices, invoiceNumber);
+    setDcDetails((prev) => ({ ...prev, invoiceNumberManual: invoiceNumber, invoiceRef: invoice?.reference || '' }));
+    if (!invoice) {
+      setCustomerDetails((prev) => ({ ...prev, customerName: '', companyName: '', address: '', billingAddress: '', city: '', state: '', pinCode: '', contactNumber: '', email: '', gstNumber: '' }));
+      setItems([{ ...emptyItem }]);
+      return;
+    }
+    const detail = invoiceCustomerForChallan(invoice);
+    setCustomerDetails(normalizeCustomerDetails(detail.customerDetails));
+    setDcDetails((prev) => ({ ...prev, invoiceRef: invoice.reference, invoiceNumberManual: invoiceNumber, deliveryLocation: detail.deliveryLocation }));
+    try {
+      const fetched = await getInvoiceItems(invoiceNumber);
+      if (token !== invoiceLoadRef.current) return;
+      const sourceLines = Array.isArray(fetched) && fetched.length ? fetched : detail.invoiceItems;
+      if (!sourceLines.length) {
+        setItems([{ ...emptyItem }]);
+        setInvoiceValidation('This invoice has no saved line items.');
+        return;
+      }
+      const previous = history
+        .filter((challan) => {
+          const payload = challan?.payload || challan || {};
+          const status = String(payload.dcDetails?.challanStatus || '').toLowerCase();
+          const ref = String(payload.invoiceRef || payload.dcDetails?.invoiceRef || '');
+          const number = String(payload.invoiceNumberManual || payload.dcDetails?.invoiceNumberManual || '');
+          return (ref === invoice.reference || number.toLowerCase() === invoiceNumber.toLowerCase()) &&
+            challan.reference !== editingChallan?.reference &&
+            !['cancelled', 'canceled', 'rejected', 'deleted'].includes(status);
+        })
+        .flatMap((challan) => (Array.isArray(challan?.payload?.items) ? challan.payload.items : Array.isArray(challan?.items) ? challan.items : []));
+      setItems(sourceLines.map((line, index) => {
+        const lineId = line?.id ?? line?.lineId ?? line?.line_id ?? line?.lineNumber ?? line?.line_number ?? index + 1;
+        const delivered = previous.filter((item, previousIndex) => {
+          const previousId = item?.invoiceLineId ?? item?.lineId ?? item?.lineNumber ?? item?.line_number ?? previousIndex + 1;
+          return String(previousId) === String(lineId);
+        }).reduce((sum, item) => sum + (Number(item.quantity) || 0), 0);
+        return normalizeChallanItem(invoiceLineToChallanItem(line, delivered));
+      }));
+      if (!detail.hasShippingAddress) setInvoiceValidation('The selected invoice has no Ship To address. Enter the delivery destination before saving.');
+    } catch (error) {
+      if (token !== invoiceLoadRef.current) return;
+      console.error('Failed to load selected Customer Invoice details', { invoiceNumber, error });
+      setItems([{ ...emptyItem }]);
+      setInvoiceValidation(`Could not load invoice items: ${error.message}`);
+    }
+  };
+
+  const [items, setItems] = useState(() => [normalizeChallanItem()]);
+  useEffect(() => {
+    const entered = String(dcDetails.invoiceNumberManual || '').trim();
+    if (!invoicesLoading && entered && !dcDetails.invoiceRef && findInvoiceByNumber(customerInvoices, entered)) {
+      applyInvoiceNumber(entered);
+    }
+  }, [invoicesLoading, customerInvoices]);
   const eligibleSalesOrders = useMemo(
     () => getEligibleDeliveryChallanSalesOrders(salesOrderList, dcDetails.projectId),
     [salesOrderList, dcDetails.projectId]
@@ -114,19 +208,25 @@ const DeliveryChallanPage = () => {
   useEffect(() => {
     let active = true;
     listDeliveryChallans()
-      .then((dcs) => { if (active) { setHistory(dcs); setHistoryError(''); } })
+      .then((dcs) => { if (active) { setHistory(Array.isArray(dcs) ? dcs : []); setHistoryError(''); } })
       .catch((error) => { if (active) setHistoryError(`Could not load Delivery Challans from PostgreSQL: ${error.message}`); });
+    listCustomerInvoices()
+      .then((invoices) => { if (active) { setCustomerInvoices(Array.isArray(invoices) ? invoices : []); setInvoiceError(''); } })
+      .catch((error) => { if (active) { setCustomerInvoices([]); setInvoiceError(`Could not load Customer Invoices from PostgreSQL: ${error.message}`); } })
+      .finally(() => { if (active) setInvoicesLoading(false); });
     import('../services/salesOrderApi.js')
       .then((service) => service.listSalesOrders())
-      .then((orders) => { if (active) { setSalesOrderList(orders); setSalesOrderError(''); } })
+      .then((orders) => { if (active) { setSalesOrderList(Array.isArray(orders) ? orders : []); setSalesOrderError(''); } })
       .catch((error) => { if (active) setSalesOrderError(`Could not load Sales Orders from PostgreSQL: ${error.message}`); })
       .finally(() => { if (active) setSalesOrdersLoading(false); });
     refreshProductionDispatchRequests()
-      .then((requests) => { if (active) setDispatchRequests(requests); })
+      .then((requests) => { if (active) setDispatchRequests(Array.isArray(requests) ? requests : []); })
       .catch((error) => { if (active) setDispatchError(`Could not refresh Production dispatch requests: ${error.message}`); });
     const refreshLocalRequests = (event) => {
-      if (!event?.detail?.key || event.detail.key === 'productionDispatchRequests')
-        setDispatchRequests(getProductionDispatchRequests());
+      if (!event?.detail?.key || event.detail.key === 'productionDispatchRequests') {
+        const requests = getProductionDispatchRequests();
+        setDispatchRequests(Array.isArray(requests) ? requests : []);
+      }
     };
     window.addEventListener('erp-state-change', refreshLocalRequests);
     window.addEventListener('erp-records-synced', refreshLocalRequests);
@@ -141,7 +241,8 @@ const DeliveryChallanPage = () => {
   const [projectAutoLinkMsg, setProjectAutoLinkMsg] = useState('');
 
   useEffect(() => {
-    setProjectSummaryList(getAllProjectsSummary());
+    const projects = getAllProjectsSummary();
+    setProjectSummaryList(Array.isArray(projects) ? projects : []);
   }, []);
 
   const updateProjectId = (projectId) => {
@@ -177,10 +278,10 @@ const DeliveryChallanPage = () => {
         }));
       }
 
-      if (data.items && data.items.length > 0) {
+      if (Array.isArray(data.items) && data.items.length > 0) {
         const isBlank = items.length === 1 && !items[0].itemName.trim();
         if (isBlank) {
-          setItems(data.items);
+          setItems(data.items.map(normalizeChallanItem));
         }
       }
 
@@ -194,7 +295,7 @@ const DeliveryChallanPage = () => {
   useEffect(() => {
     if (location.state?.fromSalesOrder && location.state?.salesOrder) {
       const so = location.state.salesOrder;
-      setDcDetails({
+      setDcDetails(normalizeDCDetails({
         dcNumber: generateDCNumber(),
         dcDate: new Date().toISOString().slice(0, 10),
         dispatchDate: new Date().toISOString().slice(0, 10),
@@ -218,11 +319,11 @@ const DeliveryChallanPage = () => {
           '1. Goods received in good order and condition as per specifications.\n' +
           '2. Discrepancies if any must be notified within 24 hours of receipt.\n' +
           '3. This is an official dispatch delivery document.'
-      });
+      }));
 
-      if (so.customerDetails) setCustomerDetails(so.customerDetails);
+      if (so.customerDetails) setCustomerDetails(normalizeCustomerDetails(so.customerDetails));
       if (so.companyDetails) setCompanyDetails(so.companyDetails);
-      if (so.items && so.items.length > 0) setItems(so.items);
+      if (Array.isArray(so.items) && so.items.length > 0) setItems(so.items.map(normalizeChallanItem));
 
       setMode('create');
     } else if (location.state?.viewChallan) {
@@ -239,10 +340,10 @@ const DeliveryChallanPage = () => {
     const match = eligibleSalesOrders.find((order) => getDeliveryChallanSalesOrderReference(order) === soRef);
     if (!match) return;
     const selected = getDeliveryChallanSalesOrderFormData(match);
-    setDcDetails((prev) => ({ ...prev, ...selected.dcDetails }));
-    if (selected.customerDetails) setCustomerDetails(selected.customerDetails);
+    setDcDetails((prev) => normalizeDCDetails({ ...prev, ...selected.dcDetails }));
+    if (selected.customerDetails) setCustomerDetails(normalizeCustomerDetails(selected.customerDetails));
     if (selected.companyDetails) setCompanyDetails(selected.companyDetails);
-    if (selected.items.length > 0) setItems(selected.items);
+    if (selected.items.length > 0) setItems(selected.items.map(normalizeChallanItem));
   };
 
   const beginDispatchRequestChallan = (request) => {
@@ -270,16 +371,16 @@ const DeliveryChallanPage = () => {
       deliveryLocation: linkedPayload.customerDetails?.address || '',
       termsAndConditions: dcDetails.termsAndConditions || '1. Goods received in good order and condition as per specifications.\n2. Discrepancies if any must be notified within 24 hours of receipt.'
     };
-    setDcDetails(nextDC);
-    setCustomerDetails({
+    setDcDetails(normalizeDCDetails(nextDC));
+    setCustomerDetails(normalizeCustomerDetails({
       ...customerDetails,
       ...(linkedPayload.customerDetails || {}),
       customerName: request.customerName,
       companyName: linkedPayload.customerDetails?.companyName || request.customerName,
       address: linkedPayload.customerDetails?.address || ''
-    });
+    }));
     if (linkedPayload.companyDetails) setCompanyDetails(linkedPayload.companyDetails);
-    setItems([{
+    setItems([normalizeChallanItem({
       itemCode: request.jobCardNumber,
       itemName: request.partName,
       drawingNo: request.drawingNumber,
@@ -288,7 +389,7 @@ const DeliveryChallanPage = () => {
       unit: soItem.unit || 'Nos',
       unitPrice: soItem.unitPrice || soItem.rate || 0,
       gst: soItem.gst || '18'
-    }]);
+    })]);
     setSelectedDispatchRequest(request);
     setDispatchError('');
     setMode('create');
@@ -306,7 +407,8 @@ const DeliveryChallanPage = () => {
         ...item,
         unit: item.unit || 'Nos',
         amount,
-        gstAmount
+        gstAmount,
+        remainingQty: (Number(item.invoiceQuantity) || 0) - (Number(item.prevDeliveredQty) || 0)
       };
     });
   }, [items]);
@@ -338,75 +440,143 @@ const DeliveryChallanPage = () => {
     });
   };
 
-  const handleSaveDC = async(e) => {
-    e.preventDefault();
-    if (!customerDetails.customerName.trim() && !customerDetails.companyName.trim()) {
-      alert('Please enter Customer or Company Name.');
+  const traceDeliverySave = (step, details = {}) => {
+    if (import.meta.env.DEV) console.info(`[Delivery Challan] ${step}`, details);
+  };
+
+  const handleSaveDC = async (event) => {
+    traceDeliverySave('handleSaveDC invoked', { formValid: event.currentTarget?.checkValidity?.() ?? 'not available' });
+    event.preventDefault();
+    if (savingDCRef.current) {
+      traceDeliverySave('duplicate submit ignored');
       return;
     }
-
-    const dispatchRequestId = dcDetails.dispatchRequestId || '';
-    const totalQty = computedItems.reduce((acc, curr) => acc + (Number(curr.quantity) || 0), 0);
-    if (dispatchRequestId) {
-      const currentRequest = dispatchRequests.find((request) => request.id === dispatchRequestId);
-      if (!currentRequest || currentRequest.status !== 'Pending') {
-        alert('This dispatch request is no longer pending. Refresh the Delivery Challan page and try again.');
-        return;
-      }
-      if (history.some((challan) => challan.payload?.dispatchRequestId === dispatchRequestId)) {
-        alert('A Delivery Challan already exists for this dispatch request.');
-        return;
-      }
-      if (totalQty <= 0 || totalQty > Number(currentRequest.eligibleQuantity)) {
-        alert(`Dispatch quantity must be greater than zero and cannot exceed ${currentRequest.eligibleQuantity}.`);
-        return;
-      }
-      if (history.some((challan) => challan.reference === dcDetails.dcNumber)) {
-        alert('This Delivery Challan number is already in use.');
-        return;
-      }
-      if (String(dcDetails.salesOrderRef) !== String(currentRequest.salesOrderNo) ||
-        String(dcDetails.projectId) !== String(currentRequest.projectId) ||
-        String(customerDetails.customerName) !== String(currentRequest.customerName) ||
-        computedItems.length !== 1 || String(computedItems[0].itemName) !== String(currentRequest.partName)) {
-        alert('The request-linked Job Card, project, Sales Order, customer and item must remain unchanged.');
-        return;
-      }
-    }
-
-    const payload = {
-      dcDetails,
-      customerDetails,
-      companyDetails,
-      items: computedItems,
-      ...(dispatchRequestId ? {
-        dispatchRequestId,
-        jobCardNumber: dcDetails.jobCardNumber,
-        eligibleProductionQty: Number(dcDetails.eligibleProductionQty)
-      } : {}),
-      totals,
-      amountInWords,
-      currency: currencyCode,
-      amountINR: totalINR
-    };
+    savingDCRef.current = true;
+    setSavingDC(true);
+    setSaveError('');
 
     try {
-      const createToken = globalThis.crypto?.randomUUID?.() || `dc-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const fieldErrors = {};
+      if (!String(dcDetails.dcNumber || '').trim()) fieldErrors.dcNumber = 'Enter a Delivery Challan number.';
+      if (!String(dcDetails.dcDate || '').trim()) fieldErrors.dcDate = 'Select a Delivery Challan date.';
+      if (!storeType) fieldErrors.storeType = 'Select a Store Type.';
+      if (![customerDetails.customerName, customerDetails.companyName].some((value) => String(value || '').trim())) fieldErrors.customer = 'Enter a customer or company name.';
+      const invoiceNumber = String(dcDetails.invoiceNumberManual || '').trim();
+      if (dcDetails.invoiceRef && !invoiceNumber) fieldErrors.invoice = 'Select a valid Customer Invoice.';
+      if (!computedItems.length) fieldErrors.items = 'Add at least one item with a dispatch quantity.';
+      const invalidQuantity = computedItems.find((item) => !Number.isFinite(Number(item.quantity)) || Number(item.quantity) <= 0);
+      if (invalidQuantity) fieldErrors.items = 'Enter a dispatch quantity greater than zero for every item.';
+      const overDispatch = dcDetails.invoiceRef && computedItems.find((item) => Number(item.quantity) > Number(item.remainingQty));
+      if (overDispatch) fieldErrors.items = `Dispatch quantity for ${overDispatch.itemPartNo || overDispatch.itemDescription || 'an invoice line'} exceeds its remaining invoice quantity (${overDispatch.remainingQty}).`;
+      traceDeliverySave('client validation completed', { valid: Object.keys(fieldErrors).length === 0, fields: Object.keys(fieldErrors) });
+      if (Object.keys(fieldErrors).length) {
+        setSaveErrors(fieldErrors);
+        setStoreTypeError(fieldErrors.storeType || '');
+        return;
+      }
+      setSaveErrors({});
+      setStoreTypeError('');
+
+      const dispatchRequestId = dcDetails.dispatchRequestId || '';
+      const totalQty = computedItems.reduce((acc, curr) => acc + (Number(curr.quantity) || 0), 0);
+      if (dispatchRequestId) {
+        const currentRequest = dispatchRequests.find((request) => request.id === dispatchRequestId);
+        let requestError = '';
+        if (!currentRequest || currentRequest.status !== 'Pending') requestError = 'This dispatch request is no longer pending. Refresh the Delivery Challan page and try again.';
+        else if (history.some((challan) => challan.payload?.dispatchRequestId === dispatchRequestId)) requestError = 'A Delivery Challan already exists for this dispatch request.';
+        else if (totalQty <= 0 || totalQty > Number(currentRequest.eligibleQuantity)) requestError = `Dispatch quantity must be greater than zero and cannot exceed ${currentRequest.eligibleQuantity}.`;
+        else if (history.some((challan) => challan.reference === dcDetails.dcNumber)) requestError = 'This Delivery Challan number is already in use.';
+        else if (String(dcDetails.salesOrderRef) !== String(currentRequest.salesOrderNo) ||
+          String(dcDetails.projectId) !== String(currentRequest.projectId) ||
+          String(customerDetails.customerName) !== String(currentRequest.customerName) ||
+          computedItems.length !== 1 || String(computedItems[0].itemName) !== String(currentRequest.partName)) {
+          requestError = 'The request-linked Job Card, project, Sales Order, customer and item must remain unchanged.';
+        }
+        if (requestError) {
+          traceDeliverySave('dispatch request validation blocked save', { message: requestError });
+          setSaveError(requestError);
+          return;
+        }
+      }
+
+      const payload = {
+        dcDetails,
+        customerDetails,
+        companyDetails,
+        items: computedItems,
+        ...(dispatchRequestId ? {
+          dispatchRequestId,
+          jobCardNumber: dcDetails.jobCardNumber,
+          eligibleProductionQty: Number(dcDetails.eligibleProductionQty)
+        } : {}),
+        totals,
+        amountInWords,
+        currency: currencyCode,
+        amountINR: totalINR,
+        invoiceRef: dcDetails.invoiceRef,
+        invoiceNumberManual: dcDetails.invoiceNumberManual,
+        storeType
+      };
+      const fingerprint = JSON.stringify(payload);
+      traceDeliverySave('request payload prepared', {
+        fields: Object.keys(payload),
+        dcNumber: dcDetails.dcNumber,
+        invoiceSelected: Boolean(invoiceNumber),
+        storeType,
+        itemCount: computedItems.length,
+        quantities: computedItems.map((item) => Number(item.quantity) || 0),
+        hasCustomer: Boolean(customerDetails.customerName || customerDetails.companyName),
+        hasShipTo: Boolean(customerDetails.address || dcDetails.deliveryLocation)
+      });
+
+      if (!editingChallan && (!createTokenRef.current.token || createTokenRef.current.fingerprint !== fingerprint)) {
+        createTokenRef.current = {
+          token: globalThis.crypto?.randomUUID?.() || `dc-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          fingerprint
+        };
+      }
+      traceDeliverySave('API request starting', { method: editingChallan ? 'PUT' : 'POST', endpoint: editingChallan ? `/api/delivery-challans/${editingChallan.reference}` : '/api/delivery-challans' });
       const saved = editingChallan
         ? await updateDeliveryChallan(editingChallan.reference, payload, editingChallan.version)
-        : await createDeliveryChallan(payload, createToken);
-      const current = [saved.record, ...history.filter((h) => h.reference !== saved.record.reference)];
-      setEditingChallan(null);
-      setHistory(current);
-      pullRecordsFromServer().catch(() => {});
-      if (dispatchRequestId) setDispatchRequests(await refreshProductionDispatchRequests());
+        : await createDeliveryChallan(payload, createTokenRef.current.token);
+      const savedRecord = saved?.record;
+      if (!savedRecord?.reference || !savedRecord?.payload) throw new Error('The API reported success but did not return the saved Delivery Challan record. Your form data is still here; retry or refresh the register before submitting again.');
+      traceDeliverySave('API response accepted', { status: saved.duplicate ? 200 : 201, reference: savedRecord.reference, duplicate: Boolean(saved.duplicate) });
 
-      setSelectedDC(payload);
+      createTokenRef.current = { token: '', fingerprint: '' };
+      setEditingChallan(null);
+      setHistory((previous) => [savedRecord, ...previous.filter((entry) => entry.reference !== savedRecord.reference)]);
+      setSelectedDC(savedRecord.payload);
       setMode('view');
       setDispatchError('');
-    } catch (err) {
-      console.error('Failed to save Delivery Challan', err);
-      alert(err.message || 'Failed to save Delivery Challan.');
+      setSaveError('');
+      setSaveErrors({});
+      traceDeliverySave('saved challan view opened', { reference: savedRecord.reference });
+
+      traceDeliverySave('register refresh started');
+      listDeliveryChallans()
+        .then((records) => {
+          setHistory(records);
+          traceDeliverySave('register refresh completed', { count: records.length });
+        })
+        .catch((refreshError) => {
+          console.error('[Delivery Challan] Saved, but register refresh failed', refreshError);
+          setHistoryError(`Delivery Challan ${savedRecord.reference} was saved, but the register could not refresh: ${refreshError.message}`);
+        });
+      pullRecordsFromServer().catch((syncError) => console.error('[Delivery Challan] Saved, but background sync failed', syncError));
+      if (dispatchRequestId) {
+        refreshProductionDispatchRequests()
+          .then(setDispatchRequests)
+          .catch((refreshError) => setDispatchError(`Delivery Challan ${savedRecord.reference} was saved, but dispatch requests could not refresh: ${refreshError.message}`));
+      }
+    } catch (error) {
+      traceDeliverySave('save failed', { message: error?.message || String(error), status: error?.status });
+      console.error('[Delivery Challan] Save flow failed', error);
+      setSaveError(error.message || 'Failed to save Delivery Challan.');
+    } finally {
+      savingDCRef.current = false;
+      setSavingDC(false);
+      traceDeliverySave('submit handler finished');
     }
   };
 
@@ -499,7 +669,7 @@ const DeliveryChallanPage = () => {
             <button
               className="button-primary"
               onClick={() => {
-                setDcDetails({
+                setDcDetails(normalizeDCDetails({
                   dcNumber: generateDCNumber(),
                   dcDate: new Date().toISOString().slice(0, 10),
                   dispatchDate: new Date().toISOString().slice(0, 10),
@@ -523,7 +693,7 @@ const DeliveryChallanPage = () => {
                     '1. Goods received in good order and condition as per specifications.\n' +
                     '2. Discrepancies if any must be notified within 24 hours of receipt.\n' +
                     '3. This is an official dispatch delivery document.'
-                });
+                }));
                 setItems([{ ...emptyItem }]);
                 setEditingChallan(null);
                 setMode('create');
@@ -650,10 +820,10 @@ const DeliveryChallanPage = () => {
                               className="button-small"
                               onClick={() => {
                                 const p = dc.payload;
-                                setDcDetails(p.dcDetails);
-                                setCustomerDetails(p.customerDetails);
+                                setDcDetails(normalizeDCDetails(p.dcDetails));
+                                setCustomerDetails(normalizeCustomerDetails(p.customerDetails));
                                 setCompanyDetails(p.companyDetails);
-                                setItems(p.items);
+                                setItems(Array.isArray(p.items) && p.items.length ? p.items.map(normalizeChallanItem) : [normalizeChallanItem()]);
                                 setEditingChallan(dc);
                                 setMode('create');
                               }}
@@ -690,7 +860,16 @@ const DeliveryChallanPage = () => {
         )}
 
         {mode === 'create' && (
-          <form className="quotation-form" onSubmit={handleSaveDC}>
+          <form noValidate className="quotation-form" onSubmit={async (event) => {
+            traceDeliverySave('form submit event', { defaultPrevented: event.defaultPrevented, nativeValid: event.currentTarget.checkValidity() });
+            await handleSaveDC(event);
+          }}>
+            {(saveError || Object.keys(saveErrors).length > 0) && (
+              <div role="alert" className="alert alert-error" style={{ marginBottom: 14 }}>
+                {saveError && <div>{saveError}</div>}
+                {Object.entries(saveErrors).map(([field, message]) => <div key={field}><strong>{({ dcNumber: 'Challan number', dcDate: 'Challan date', storeType: 'Store type', customer: 'Customer', invoice: 'Invoice', items: 'Items' })[field]}:</strong> {message}</div>)}
+              </div>
+            )}
             <div className="form-section">
               <div className="section-heading">
                 <h3>Delivery Challan Details</h3>
@@ -700,7 +879,8 @@ const DeliveryChallanPage = () => {
                   <label>Challan Number</label>
                   <input
                     type="text"
-                    value={dcDetails.dcNumber}
+                    value={dcDetails.dcNumber ?? ''}
+                    aria-invalid={Boolean(saveErrors.dcNumber)}
                     onChange={(e) => setDcDetails({ ...dcDetails, dcNumber: e.target.value })}
                   />
                 </div>
@@ -708,14 +888,28 @@ const DeliveryChallanPage = () => {
                   <label>Challan Date</label>
                   <input
                     type="date"
-                    value={dcDetails.dcDate}
+                    value={dcDetails.dcDate ?? ''}
+                    aria-invalid={Boolean(saveErrors.dcDate)}
                     onChange={(e) => setDcDetails({ ...dcDetails, dcDate: e.target.value })}
                   />
                 </div>
                 <div className="field-group">
+                  <label>Store Type</label>
+                  <select
+                    value={storeType}
+                    aria-invalid={Boolean(saveErrors.storeType)}
+                    onChange={(e) => setStoreType(e.target.value)}
+                  >
+                    <option value="regular">Regular Store</option>
+                    <option value="project">Project PO Store</option>
+                    <option value="consumables">Consumables Store</option>
+                  </select>
+                  {storeTypeError && <div role="alert" className="alert alert-error">{storeTypeError}</div>}
+                </div>
+                <div className="field-group">
                   <label>Link to Sales Order (Optional)</label>
                   <select
-                    value={dcDetails.salesOrderRef}
+                    value={dcDetails.salesOrderRef ?? ''}
                     onChange={(e) => handleSelectSalesOrder(e.target.value)}
                     disabled={Boolean(dcDetails.dispatchRequestId)}
                   >
@@ -746,17 +940,41 @@ const DeliveryChallanPage = () => {
                   />
                 </div>
                 <div className="field-group">
+                  <label>Invoice Number</label>
+                  <input
+                    type="text"
+                    list="delivery-challan-customer-invoices"
+                    value={dcDetails.invoiceNumberManual || (dcDetails.invoiceRef ? (customerInvoices.find((invoice) => invoice.reference === dcDetails.invoiceRef)?.payload?.invoiceDetails?.invoiceNumber || dcDetails.invoiceRef) : '')}
+                    onChange={(event) => { setDcDetails((prev) => ({ ...prev, invoiceNumberManual: event.target.value })); applyInvoiceNumber(event.target.value); }}
+                    onBlur={() => {
+                      const value = String(dcDetails.invoiceNumberManual || '').trim();
+                      if (!invoicesLoading && value && !findInvoiceByNumber(customerInvoices, value)) setInvoiceValidation(`Invoice ${value} is not available in saved Customer Invoices. The number was retained for manual use.`);
+                    }}
+                    placeholder="Search or enter invoice number"
+                    aria-label="Invoice Number"
+                    style={{ width: '100%' }}
+                  />
+                  <datalist id="delivery-challan-customer-invoices">
+                    {customerInvoices.map((invoice) => {
+                      const number = invoice.payload?.invoiceDetails?.invoiceNumber || invoice.invoiceNumber || invoice.reference;
+                      return <option key={invoice.reference} value={number}>{invoice.company || invoice.payload?.customerDetails?.companyName || invoice.payload?.customerDetails?.customerName || ''}</option>;
+                    })}
+                  </datalist>
+                  {invoicesLoading && <div role="status" className="muted-text" style={{ marginTop: 8 }}>Loading invoices...</div>}
+                  {invoiceError && <div role="alert" className="alert alert-error" style={{ marginTop: 8 }}>{invoiceError}</div>}
+                  {invoiceValidation && <div role="status" className="alert alert-warning" style={{ marginTop: 8 }}>{invoiceValidation}</div>}
+                </div>                <div className="field-group">
                   <label>Dispatch Date</label>
                   <input
                     type="date"
-                    value={dcDetails.dispatchDate}
+                    value={dcDetails.dispatchDate ?? ''}
                     onChange={(e) => setDcDetails({ ...dcDetails, dispatchDate: e.target.value })}
                   />
                 </div>
                 <div className="field-group">
                   <label>Purpose of Dispatch</label>
                   <select
-                    value={dcDetails.purposeOfDispatch}
+                    value={dcDetails.purposeOfDispatch ?? ''}
                     onChange={(e) => setDcDetails({ ...dcDetails, purposeOfDispatch: e.target.value })}
                   >
                     <option value="Supply for Sale">Supply for Sale</option>
@@ -768,7 +986,7 @@ const DeliveryChallanPage = () => {
                 <div className="field-group">
                   <label>Challan Status</label>
                   <select
-                    value={dcDetails.challanStatus}
+                    value={dcDetails.challanStatus ?? ''}
                     onChange={(e) => setDcDetails({ ...dcDetails, challanStatus: e.target.value })}
                     disabled={Boolean(dcDetails.dispatchRequestId)}
                   >
@@ -792,7 +1010,7 @@ const DeliveryChallanPage = () => {
                   <input
                     type="text"
                     placeholder="e.g. VRL Logistics / Self / Local Delivery"
-                    value={dcDetails.transporterName}
+                    value={dcDetails.transporterName ?? ''}
                     onChange={(e) => setDcDetails({ ...dcDetails, transporterName: e.target.value })}
                   />
                 </div>
@@ -801,7 +1019,7 @@ const DeliveryChallanPage = () => {
                   <input
                     type="text"
                     placeholder="e.g. KA-04-AB-1234"
-                    value={dcDetails.vehicleNumber}
+                    value={dcDetails.vehicleNumber ?? ''}
                     onChange={(e) => setDcDetails({ ...dcDetails, vehicleNumber: e.target.value })}
                   />
                 </div>
@@ -810,7 +1028,7 @@ const DeliveryChallanPage = () => {
                   <input
                     type="text"
                     placeholder="e.g. LR-89102"
-                    value={dcDetails.lrNumber}
+                    value={dcDetails.lrNumber ?? ''}
                     onChange={(e) => setDcDetails({ ...dcDetails, lrNumber: e.target.value })}
                   />
                 </div>
@@ -819,7 +1037,7 @@ const DeliveryChallanPage = () => {
                   <input
                     type="text"
                     placeholder="e.g. 541098234120"
-                    value={dcDetails.ewayBillNumber}
+                    value={dcDetails.ewayBillNumber ?? ''}
                     onChange={(e) => setDcDetails({ ...dcDetails, ewayBillNumber: e.target.value })}
                   />
                 </div>
@@ -828,7 +1046,7 @@ const DeliveryChallanPage = () => {
                   <input
                     type="text"
                     placeholder="Customer Factory or Site Address"
-                    value={dcDetails.deliveryLocation}
+                    value={dcDetails.deliveryLocation ?? ''}
                     onChange={(e) => setDcDetails({ ...dcDetails, deliveryLocation: e.target.value })}
                   />
                 </div>
@@ -844,8 +1062,8 @@ const DeliveryChallanPage = () => {
                   <label>Customer Name *</label>
                   <input
                     type="text"
-                    required
-                    value={customerDetails.customerName}
+                    value={customerDetails.customerName ?? ''}
+                    aria-invalid={Boolean(saveErrors.customer)}
                     onChange={(e) => setCustomerDetails({ ...customerDetails, customerName: e.target.value })}
                     disabled={Boolean(dcDetails.dispatchRequestId)}
                   />
@@ -854,13 +1072,13 @@ const DeliveryChallanPage = () => {
                   <label>Company Name</label>
                   <input
                     type="text"
-                    value={customerDetails.companyName}
+                    value={customerDetails.companyName ?? ''}
                     onChange={(e) => setCustomerDetails({ ...customerDetails, companyName: e.target.value })}
                     disabled={Boolean(dcDetails.dispatchRequestId)}
                   />
                 </div>
                 <div className="field-group full-width">
-                  <label>Address</label>
+                  <label>Shipping Address (Ship To)</label>
                   <textarea
                     rows="3"
                     style={{
@@ -874,16 +1092,36 @@ const DeliveryChallanPage = () => {
                       borderRadius: '6px',
                       fontFamily: 'inherit'
                     }}
-                    value={customerDetails.address}
+                    value={customerDetails.address ?? ''}
                     onChange={(e) => setCustomerDetails({ ...customerDetails, address: e.target.value })}
-                    placeholder="Complete company / plant delivery address"
+                    placeholder="Invoice Ship To / delivery destination"
                   />
+                </div>
+                <div className="field-group full-width">
+                  <label>Billing Address</label>
+                  <textarea rows="2" value={customerDetails.billingAddress || ''} onChange={(e) => setCustomerDetails({ ...customerDetails, billingAddress: e.target.value })} placeholder="Invoice Bill To address" />
+                </div>
+                <div className="field-group">
+                  <label>Shipping City</label>
+                  <input value={customerDetails.city || ''} onChange={(e) => setCustomerDetails({ ...customerDetails, city: e.target.value })} />
+                </div>
+                <div className="field-group">
+                  <label>Shipping State</label>
+                  <input value={customerDetails.state || ''} onChange={(e) => setCustomerDetails({ ...customerDetails, state: e.target.value })} />
+                </div>
+                <div className="field-group">
+                  <label>Shipping PIN Code</label>
+                  <input value={customerDetails.pinCode || ''} onChange={(e) => setCustomerDetails({ ...customerDetails, pinCode: e.target.value })} />
+                </div>
+                <div className="field-group">
+                  <label>Email</label>
+                  <input type="email" value={customerDetails.email || ''} onChange={(e) => setCustomerDetails({ ...customerDetails, email: e.target.value })} />
                 </div>
                 <div className="field-group">
                   <label>Contact Number</label>
                   <input
                     type="text"
-                    value={customerDetails.contactNumber}
+                    value={customerDetails.contactNumber ?? ''}
                     onChange={(e) => setCustomerDetails({ ...customerDetails, contactNumber: e.target.value })}
                   />
                 </div>
@@ -891,7 +1129,7 @@ const DeliveryChallanPage = () => {
                   <label>GST Number</label>
                   <input
                     type="text"
-                    value={customerDetails.gstNumber}
+                    value={customerDetails.gstNumber ?? ''}
                     onChange={(e) => setCustomerDetails({ ...customerDetails, gstNumber: e.target.value })}
                   />
                 </div>
@@ -902,105 +1140,150 @@ const DeliveryChallanPage = () => {
               <div className="section-heading">
                 <h3>Dispatched Items</h3>
               </div>
-              <div className="item-table-wrapper">
-                <table className="item-table">
+              <div className="item-table-wrapper delivery-challan-items-wrapper">
+                <table className="item-table delivery-challan-items-table">
+                  <colgroup>
+                    <col style={{ width: '55px' }} />
+                    <col style={{ width: '140px' }} />
+                    <col style={{ width: '180px' }} />
+                    <col style={{ width: '120px' }} />
+                    <col style={{ width: '100px' }} />
+                    <col style={{ width: '100px' }} />
+                    <col style={{ width: '100px' }} />
+                    <col style={{ width: '90px' }} />
+                    <col style={{ width: '150px' }} />
+                    <col style={{ width: '110px' }} />
+                    <col style={{ width: '120px' }} />
+                    <col style={{ width: '120px' }} />
+                    <col style={{ width: '90px' }} />
+                  </colgroup>
                   <thead>
                     <tr>
-                      <th style={{ width: '40px' }}>SL.No</th>
-                      <th style={{ width: '260px' }}>Description</th>
-                      <th style={{ width: '140px' }}>Drawing No.</th>
-                      <th style={{ width: '110px' }}>HSN/SAC</th>
-                      <th style={{ width: '90px' }}>Dispatch Qty</th>
-                      <th style={{ width: '110px' }}>Unit</th>
-                      <th style={{ width: '125px' }}>Unit Price</th>
-                      <th style={{ width: '85px' }}>GST%</th>
-                      <th style={{ width: '140px' }}>Amount</th>
+                      <th>SL.No</th>
+                      <th>Item / Part No.</th>
+                      <th>Item Description</th>
+                      <th>Drawing No.</th>
+                      <th>Lot No.</th>
+                      <th>HSN/SAC</th>
+                      <th>Invoice Qty</th>
+                      <th>Unit</th>
+                      <th>Previously Delivered Qty</th>
+                      <th>Remaining Qty</th>
+                      <th>Dispatch Qty</th>
+                      <th>Amount</th>
                       <th className="action-column">Action</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {computedItems.map((item, idx) => (
-                      <tr key={idx} className="item-row">
-                        <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{idx + 1}</td>
-                        <td>
-                          <input
-                            type="text"
-                            value={item.itemName || ''}
-                            onChange={(e) => handleFieldChange(idx, 'itemName', e.target.value)}
-                            readOnly={Boolean(dcDetails.dispatchRequestId)}
-                          />
-                        </td>
-                        <td>
-                          <input
-                            type="text"
-                            value={item.drawingNo || ''}
-                            onChange={(e) => handleFieldChange(idx, 'drawingNo', e.target.value)}
-                            readOnly={Boolean(dcDetails.dispatchRequestId)}
-                          />
-                        </td>
-                        <td>
-                          <input
-                            type="text"
-                            value={item.hsnSac || ''}
-                            onChange={(e) => handleFieldChange(idx, 'hsnSac', e.target.value)}
-                          />
-                        </td>
-                        <td>
-                          <input
-                            type="number"
-                            value={item.quantity || ''}
-                            onChange={(e) => handleFieldChange(idx, 'quantity', e.target.value)}
-                            min="1"
-                            max={dcDetails.eligibleProductionQty || undefined}
-                          />
-                        </td>
-                        <td>
-                          <AddableSelect value={item.unit || 'Nos'} onChange={(event) => handleFieldChange(idx, 'unit', event.target.value)} options={DEFAULT_UNITS} masterType="unit" title="Add Unit of Measurement" addLabel="+ Add New Unit" />
-                        </td>
-                        <td>
-                          <input
-                            type="number"
-                            value={item.unitPrice || ''}
-                            onChange={(e) => handleFieldChange(idx, 'unitPrice', e.target.value)}
-                          />
-                        </td>
-                        <td>
-                          <input
-                            type="number"
-                            value={item.gst || ''}
-                            onChange={(e) => handleFieldChange(idx, 'gst', e.target.value)}
-                          />
-                        </td>
-                        <td>
-                          <input
-                            type="text"
-                            readOnly
-                            value={item.amount ? item.amount.toFixed(2) : '0.00'}
-                            style={{ background: '#e5e7eb', cursor: 'not-allowed' }}
-                          />
-                        </td>
-                        <td className="action-column">
-                          <button
-                            type="button"
-                            className="button-secondary button-small button-delete"
-                            onClick={() => setItems(items.filter((_, i) => i !== idx))}
-                            disabled={items.length === 1}
-                            hidden={Boolean(dcDetails.dispatchRequestId)}
-                          >
-                            Remove
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
+                    {computedItems.map((item, idx) => {
+                      const invoiceQty = item.invoiceQuantity || 0;
+                      const prevDelivered = item.prevDeliveredQty || 0;
+                      const remaining = invoiceQty - prevDelivered;
+                      const dispatchQty = Number(item.quantity) || 0;
+                      const gstPercent = Number(item.gst) || 0;
+                      const unitPrice = Number(item.unitPrice) || 0;
+                      const amount = calculateLineAmount(dispatchQty, unitPrice);
+                      const gstAmount = calculateGSTAmount(amount, gstPercent);
+
+                      return (
+                        <tr key={idx} className="item-row">
+                          <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{idx + 1}</td>
+                          <td>
+                            <input
+                              type="text"
+                              value={item.itemPartNo || item.itemNo || ''}
+                              onChange={(e) => handleFieldChange(idx, 'itemPartNo', e.target.value)}
+                              readOnly={Boolean(dcDetails.dispatchRequestId)}
+                            />
+                          </td>
+                          <td>
+                            <input
+                              type="text"
+                              value={item.itemDescription || item.itemName || ''}
+                              onChange={(e) => handleFieldChange(idx, 'itemDescription', e.target.value)}
+                              readOnly={Boolean(dcDetails.dispatchRequestId)}
+                            />
+                          </td>
+                          <td>
+                            <input
+                              type="text"
+                              value={item.drawingNo || ''}
+                              onChange={(e) => handleFieldChange(idx, 'drawingNo', e.target.value)}
+                              readOnly={Boolean(dcDetails.dispatchRequestId)}
+                            />
+                          </td>
+                          <td>
+                            <input
+                              type="text"
+                              value={item.lotNumber || ''}
+                              onChange={(e) => handleFieldChange(idx, 'lotNumber', e.target.value)}
+                            />
+                          </td>
+                          <td>
+                            <input
+                              type="text"
+                              value={item.hsnSac || ''}
+                              onChange={(e) => handleFieldChange(idx, 'hsnSac', e.target.value)}
+                            />
+                          </td>
+                          <td>
+                            <input
+                              type="number"
+                              value={invoiceQty || ''}
+                              readOnly
+                            />
+                          </td>
+                          <td>
+                            <AddableSelect value={item.unit || 'Nos'} onChange={(event) => handleFieldChange(idx, 'unit', event.target.value)} options={DEFAULT_UNITS} masterType="unit" title="Add Unit of Measurement" addLabel="+ Add New Unit" />
+                          </td>
+                          <td>
+                            <input
+                              type="number"
+                              value={prevDelivered || ''}
+                              readOnly
+                            />
+                          </td>
+                          <td style={{ color: '#6b7280' }}>
+                            {remaining}
+                          </td>
+                          <td>
+                            <input
+                              type="number"
+                              value={dispatchQty || ''}
+                              onChange={(e) => handleFieldChange(idx, 'quantity', e.target.value)}
+                              min="0"
+                              max={remaining || undefined}
+                            />
+                          </td>
+                          <td>
+                            <input
+                              type="text"
+                              readOnly
+                              value={amount ? amount.toFixed(2) : '0.00'}
+                              style={{ background: '#e5e7eb', cursor: 'not-allowed' }}
+                            />
+                          </td>
+                          <td className="action-column">
+                            <button
+                              type="button"
+                              className="button-secondary button-small button-delete"
+                              onClick={() => setItems(items.filter((_, i) => i !== idx))}
+                              disabled={items.length === 1}
+                            >
+                              Remove
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                   <tfoot>
                     <tr>
-                      <td colSpan={10}>
+                      <td colSpan={13}>
                         <button
                           type="button"
                           className="button-secondary button-small"
-                          onClick={() => setItems([...items, { ...emptyItem }])}
-                          hidden={Boolean(dcDetails.dispatchRequestId)}
+                          onClick={() => setItems([...items, { ...emptyItem, invoiceQuantity: 0, prevDeliveredQty: 0 }])}
                         >
                           + Add Item
                         </button>
@@ -1021,7 +1304,7 @@ const DeliveryChallanPage = () => {
                     {getCurrency(currencyCode).symbol}{' '}
                     <input
                       type="number"
-                      value={dcDetails.discount}
+                      value={dcDetails.discount ?? ''}
                       onChange={(e) => setDcDetails({ ...dcDetails, discount: e.target.value })}
                       placeholder="0.00"
                       className="discount-input"
@@ -1061,7 +1344,7 @@ const DeliveryChallanPage = () => {
                 <label>Delivery Terms & Conditions</label>
                 <textarea
                   rows="3"
-                  value={dcDetails.termsAndConditions}
+                  value={dcDetails.termsAndConditions ?? ''}
                   onChange={(e) => setDcDetails({ ...dcDetails, termsAndConditions: e.target.value })}
                 />
               </div>
@@ -1069,7 +1352,7 @@ const DeliveryChallanPage = () => {
                 <label>Dispatch / Packaging Remarks</label>
                 <textarea
                   rows="2"
-                  value={dcDetails.notes}
+                  value={dcDetails.notes ?? ''}
                   onChange={(e) => setDcDetails({ ...dcDetails, notes: e.target.value })}
                 />
               </div>
@@ -1079,8 +1362,13 @@ const DeliveryChallanPage = () => {
               <button type="button" className="button-secondary" onClick={() => setMode('list')}>
                 Cancel
               </button>
-              <button type="submit" className="button-primary">
-                Save & Generate Delivery Challan
+              <button
+                type="submit"
+                className="button-primary"
+                disabled={savingDC}
+                onClick={() => traceDeliverySave('save button click', { disabled: savingDC, type: 'submit' })}
+              >
+                {savingDC ? 'Saving Delivery Challan…' : 'Save & Generate Delivery Challan'}
               </button>
             </div>
           </form>
@@ -1103,10 +1391,10 @@ const DeliveryChallanPage = () => {
               {!selectedDC.dispatchRequestId && <button
                 className="button-secondary"
                 onClick={() => {
-                  setDcDetails(selectedDC.dcDetails);
-                  setCustomerDetails(selectedDC.customerDetails);
+                  setDcDetails(normalizeDCDetails(selectedDC.dcDetails));
+                  setCustomerDetails(normalizeCustomerDetails(selectedDC.customerDetails));
                   setCompanyDetails(selectedDC.companyDetails);
-                  setItems(selectedDC.items);
+                  setItems(Array.isArray(selectedDC.items) && selectedDC.items.length ? selectedDC.items.map(normalizeChallanItem) : [normalizeChallanItem()]);
                   setMode('create');
                 }}
               >

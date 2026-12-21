@@ -44,6 +44,8 @@ import EmployeeSearchSelect from '../components/EmployeeSearchSelect.jsx';
 import MaterialStatusPanel from '../components/MaterialStatusPanel.jsx';
 import MaterialNameSelector from '../components/MaterialNameSelector.jsx';
 import SearchableSelect from '../components/SearchableSelect.jsx';
+import { listProjectStoreBalances, createProjectStoreMaterialRequest, listProjectStoreMaterialRequests, actOnProjectStoreMaterialRequest } from '../services/projectStoreApi.js';
+import { listConsumablesStock, createConsumablesMaterialRequest, listConsumablesMaterialRequests, actOnConsumablesMaterialRequest } from '../services/consumablesApi.js';
 
 const EMPTY_LINE = {
   materialId: '',
@@ -150,12 +152,16 @@ const ProductionMaterialRequestsPage = () => {
   const [createForJobCard, setCreateForJobCard] = useState(location.state?.createForJobCard || '');
   const [statusFilter, setStatusFilter] = useState('All');
   const [projectFilter, setProjectFilter] = useState('All');
+  const [storeTypeFilter, setStoreTypeFilter] = useState('All');
   const [search, setSearch] = useState('');
   const [refreshTick, setRefreshTick] = useState(0);
   const [serverMRS, setServerMRS] = useState([]);
   const [jobCards, setJobCards] = useState([]);
   const [boms, setBoms] = useState([]);
   const [inventory, setInventory] = useState([]);
+  const [issueFromStore, setIssueFromStore] = useState('REGULAR');
+  const [otherStoreItems, setOtherStoreItems] = useState([]);
+  const [otherStoreRequests, setOtherStoreRequests] = useState([]);
   const [storeIssues, setStoreIssues] = useState([]);
   const [requirements, setRequirements] = useState([]);
   const [salesOrders, setSalesOrders] = useState([]);
@@ -197,6 +203,13 @@ const ProductionMaterialRequestsPage = () => {
       setStoreIssues(issues);
       setRequirements(requirementRows);
       setSalesOrders(salesOrderRows);
+      const [projectRequestResult, consumablesRequestResult] = await Promise.allSettled([
+        listProjectStoreMaterialRequests(), listConsumablesMaterialRequests()
+      ]);
+      setOtherStoreRequests([
+        ...(projectRequestResult.status === 'fulfilled' ? projectRequestResult.value : []),
+        ...(consumablesRequestResult.status === 'fulfilled' ? consumablesRequestResult.value : [])
+      ]);
       setIndentLoadError('');
       try {
         setIndents(await listProcurementRecords('purchaseIndent'));
@@ -219,7 +232,59 @@ const ProductionMaterialRequestsPage = () => {
     setRefreshTick((t) => t + 1);
   };
 
+  const [form, setForm] = useState({
+    jobCardNumber: createForJobCard || '',
+    salesOrderRef: '',
+    customer: '',
+    partName: '',
+    drawingNumber: '',
+    projectId: '',
+    projectName: '',
+    priority: 'Normal',
+    requiredDate: '',
+    requestedBy: '',
+    requestedByEmpId: '',
+    remarks: ''
+  });
+  const [lines, setLines] = useState([{ ...EMPTY_LINE }]);
+  const [formError, setFormError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  /* "+ Add Item" modal (spec §6/§7) */
+  const [showAddItem, setShowAddItem] = useState(false);
+  const [addItem, setAddItem] = useState({ material: null, requiredQty: '', reason: '' });
+  const [addItemError, setAddItemError] = useState('');
+  const createInventory = issueFromStore === 'REGULAR' ? inventory : otherStoreItems;
+
   useEffect(() => { void refresh(); }, []);
+
+  useEffect(() => {
+    if (issueFromStore === 'REGULAR') { setOtherStoreItems([]); return; }
+    let active = true;
+    setOtherStoreItems([]);
+    setLines([{ ...EMPTY_LINE }]);
+    setAddItem({ material: null, requiredQty: '', reason: '' });
+    setFormError('');
+    const load = async () => {
+      try {
+        const [rows, requestRows] = issueFromStore === 'PROJECT'
+          ? await Promise.all([form.projectId ? listProjectStoreBalances(form.projectId) : Promise.resolve([]), listProjectStoreMaterialRequests()])
+          : await Promise.all([listConsumablesStock(), listConsumablesMaterialRequests()]);
+        if (active) setOtherStoreRequests(requestRows || []);
+        if (active) setOtherStoreItems(rows.map((row) => ({
+          ...row, itemCode: row.item_code || row.itemCode,
+          itemName: row.material_name || row.itemName,
+          spec: row.specification || row.spec || '',
+          currentQty: Number(row.quantity ?? row.currentQty) || 0,
+          reservedQty: Number(row.reserved_qty ?? row.reservedQty) || 0,
+          availableQty: Number(row.available_qty ?? row.availableQty ?? (Number(row.quantity || row.currentQty || 0) - Number(row.reserved_qty || row.reservedQty || 0))) || 0,
+          unit: row.unit || 'Nos', active: true
+        })));
+      } catch (error) { if (active) setFormError(error.message || 'Could not load selected store inventory.'); }
+    };
+    void load();
+    return () => { active = false; };
+  }, [issueFromStore, form.projectId]);
 
   useEffect(() => {
     if (location.state?.viewMrNumber) {
@@ -275,6 +340,7 @@ const ProductionMaterialRequestsPage = () => {
   const filtered = decorated.filter((mr) => {
     if (statusFilter !== 'All' && mr.status !== statusFilter) return false;
     if (projectFilter !== 'All' && (mr.projectId || '') !== projectFilter) return false;
+    if (storeTypeFilter !== 'All' && (mr.store_type || '') !== storeTypeFilter) return false;
     if (isProdEmployee && mr.jobCardNumber && !visibleJobCardNos.has(mr.jobCardNumber)) return false;
     const q = search.toLowerCase().trim();
     if (!q) return true;
@@ -289,28 +355,6 @@ const ProductionMaterialRequestsPage = () => {
   const selected = viewMrNumber ? decorated.find((m) => m.mrNumber === viewMrNumber) : null;
 
   /* ------------------------------ create form ------------------------------ */
-  const [form, setForm] = useState({
-    jobCardNumber: createForJobCard || '',
-    salesOrderRef: '',
-    customer: '',
-    partName: '',
-    drawingNumber: '',
-    projectId: '',
-    projectName: '',
-    priority: 'Normal',
-    requiredDate: '',
-    requestedBy: '',
-    requestedByEmpId: '',
-    remarks: ''
-  });
-  const [lines, setLines] = useState([{ ...EMPTY_LINE }]);
-  const [formError, setFormError] = useState('');
-  const [busy, setBusy] = useState(false);
-
-  /* "+ Add Item" modal (spec §6/§7) */
-  const [showAddItem, setShowAddItem] = useState(false);
-  const [addItem, setAddItem] = useState({ material: null, requiredQty: '', reason: '' });
-  const [addItemError, setAddItemError] = useState('');
 
   /* Sales Order / Job Card pickers (searchable, spec §16) */
   const salesOrderOptions = useMemo(() => {
@@ -348,7 +392,7 @@ const ProductionMaterialRequestsPage = () => {
 
   /* Terms & Requirement lines + live quantities for the selected scope. */
   const termsLines = useMemo(() => {
-    if (!form.salesOrderRef && !form.jobCardNumber) return [];
+    if (issueFromStore !== 'REGULAR' || (!form.salesOrderRef && !form.jobCardNumber)) return [];
     return getMaterialRequestLines({
       salesOrderId: form.salesOrderRef,
       jobCardNumber: form.jobCardNumber,
@@ -356,7 +400,7 @@ const ProductionMaterialRequestsPage = () => {
       sourceData: termsSourceData
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [form.salesOrderRef, form.jobCardNumber, mode, editMrNumber, refreshTick, requirements, salesOrders, serverMRS, storeIssues, inventory]);
+  }, [issueFromStore, form.salesOrderRef, form.jobCardNumber, mode, editMrNumber, refreshTick, requirements, salesOrders, serverMRS, storeIssues, inventory]);
 
   /* Already-requested / already-issued quantities for every line in scope. */
   const scopeQty = useMemo(() => {
@@ -369,6 +413,23 @@ const ProductionMaterialRequestsPage = () => {
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [form.salesOrderRef, form.jobCardNumber, mode, editMrNumber, refreshTick, requirements, salesOrders, serverMRS, storeIssues, inventory]);
+
+  const storeScopeQty = useMemo(() => {
+    const requested={},issued={};
+    if(issueFromStore==='REGULAR')return {requested,issued};
+    for(const request of otherStoreRequests){
+      if(issueFromStore==='PROJECT'&&String(request.project_id||'').toLowerCase()!==String(form.projectId||'').toLowerCase())continue;
+      if(['REJECTED','CANCELLED'].includes(String(request.status||'').toUpperCase()))continue;
+      for(const item of request.items||[]){
+        const key=String(item.itemCode||item.materialId||'').toLowerCase();
+        if(!key)continue;
+        const quantity=Number(item.quantity??item.requiredQty)||0;
+        requested[key]=(requested[key]||0)+quantity;
+        if(request.status==='ISSUED')issued[key]=(issued[key]||0)+quantity;
+      }
+    }
+    return {requested,issued};
+  },[issueFromStore,otherStoreRequests,form.projectId]);
 
   /* Builds the request rows straight from Terms & Requirement (spec §2/§3). */
   const buildTermsLines = (so, jc) =>
@@ -536,10 +597,10 @@ const ProductionMaterialRequestsPage = () => {
     const qty = Number(addItem.requiredQty);
     if (!(qty > 0)) return setAddItemError('Required quantity must be greater than zero.');
     const reason = String(addItem.reason || '').trim();
-    if (!reason) return setAddItemError('A reason is required for an Additional Item (why it is not in Terms & Requirement).');
-    const alreadyReq = getMaterialRequestMapQuantity(scopeQty.requested, materialId);
-    const alreadyIss = getMaterialRequestMapQuantity(scopeQty.issued, materialId);
-    const balance = calculateRemainingMaterialQty(qty, alreadyReq, alreadyIss);
+    if (issueFromStore === 'REGULAR' && !reason) return setAddItemError('A reason is required for an Additional Item (why it is not in Terms & Requirement).');
+    const alreadyReq = issueFromStore === 'REGULAR' ? getMaterialRequestMapQuantity(scopeQty.requested, materialId) : Number(storeScopeQty.requested[materialId.toLowerCase()]||0);
+    const alreadyIss = issueFromStore === 'REGULAR' ? getMaterialRequestMapQuantity(scopeQty.issued, materialId) : Number(storeScopeQty.issued[materialId.toLowerCase()]||0);
+    const balance = issueFromStore === 'REGULAR' ? calculateRemainingMaterialQty(qty, alreadyReq, alreadyIss) : qty;
     const available = Math.max(0, Number(inv.availableQty ?? (
       (Number(inv.currentQty) || 0) - (Number(inv.reservedQty) || 0)
     )) || 0);
@@ -586,7 +647,13 @@ const ProductionMaterialRequestsPage = () => {
       .map((ln) => ({ ...ln, requiredQty: Number(ln.requiredQty) || 0 }));
 
   const validateForm = () => {
-    if (!String(form.salesOrderRef || '').trim()) {
+    if (issueFromStore === 'CONSUMABLES' && !String(auth?.employeeId || auth?.employee_id || getMyEmployeeId() || '').trim()) {
+      return 'Your account must be linked to an employee to request Consumables.';
+    }
+    if (issueFromStore === 'PROJECT' && (!String(form.salesOrderRef || '').trim() || !String(form.projectId || '').trim() || !String(form.jobCardNumber || '').trim())) {
+      return 'Select the Sales Order, project and Job Card for a Project Store request.';
+    }
+    if (issueFromStore === 'REGULAR' && !String(form.salesOrderRef || '').trim()) {
       return 'Sales Order is required — pick it above. The Job Card is optional.';
     }
     if (isProdEmployee && form.jobCardNumber && !visibleJobCardNos.has(form.jobCardNumber)) {
@@ -620,7 +687,7 @@ const ProductionMaterialRequestsPage = () => {
     }
     for (const ln of ready) {
       const termsRequired = Number(ln.termsRequiredQty) || 0;
-      const invItem = inventory.find((item) =>
+      const invItem = createInventory.find((item) =>
         String(item.itemCode || '').trim().toLowerCase() === String(ln.materialId || '').trim().toLowerCase()
       );
       const eligibleStock = Math.max(0, Number(invItem?.availableQty ?? (
@@ -628,8 +695,8 @@ const ProductionMaterialRequestsPage = () => {
       )) || 0);
       let maxRequestQty = eligibleStock;
       if (termsRequired > 0) {
-        const req = getMaterialRequestMapQuantity(scopeQty.requested, ln.materialId);
-        const iss = getMaterialRequestMapQuantity(scopeQty.issued, ln.materialId);
+        const req = issueFromStore === 'REGULAR' ? getMaterialRequestMapQuantity(scopeQty.requested, ln.materialId) : Number(storeScopeQty.requested[String(ln.materialId).toLowerCase()]||0);
+        const iss = issueFromStore === 'REGULAR' ? getMaterialRequestMapQuantity(scopeQty.issued, ln.materialId) : Number(storeScopeQty.issued[String(ln.materialId).toLowerCase()]||0);
         const balance = calculateRemainingMaterialQty(termsRequired, req, iss);
         maxRequestQty = calculateMaxMaterialRequestQty(balance, eligibleStock);
       }
@@ -639,7 +706,10 @@ const ProductionMaterialRequestsPage = () => {
       if (!isValidMaterialRequestQuantity(ln.requiredQty)) {
         return `"${ln.materialName}": enter a positive quantity with no more than four decimal places.`;
       }
-      if (ln.sourceType === SOURCE_TYPE.ADDITIONAL && !String(ln.reason || '').trim()) {
+      if (issueFromStore === 'CONSUMABLES' && !String(ln.purpose || '').trim() && !String(form.remarks || '').trim()) {
+        return `Purpose is required for Consumables item ${ln.materialName || ln.materialId}.`;
+      }
+      if (issueFromStore === 'REGULAR' && ln.sourceType === SOURCE_TYPE.ADDITIONAL && !String(ln.reason || '').trim()) {
         return `"${ln.materialName}": an Additional Item needs a reason (why it was not in Terms & Requirement).`;
       }
     }
@@ -648,6 +718,7 @@ const ProductionMaterialRequestsPage = () => {
 
   const handleSaveAsDraft = async () => {
     setFormError('');
+    if (issueFromStore !== 'REGULAR') return setFormError('Project Store and Consumables requests are submitted directly to their store approval queue.');
     if (!(mode === 'edit' ? canEdit : canCreate)) {
       return setFormError(`Permission denied: material_request.${mode === 'edit' ? 'edit' : 'create'}`);
     }
@@ -691,6 +762,18 @@ const ProductionMaterialRequestsPage = () => {
     const ready = collectReadyLines();
     try {
       setBusy(true);
+      if (issueFromStore !== 'REGULAR') {
+        const idempotencyKey = `${issueFromStore.toLowerCase()}-mr-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        const items = ready.map((line) => ({ itemCode: line.materialId, quantity: line.requiredQty }));
+        const result = issueFromStore === 'PROJECT'
+          ? await createProjectStoreMaterialRequest({ projectId: form.projectId, jobCardNumber: form.jobCardNumber, salesOrderRef: form.salesOrderRef, employeeId: auth?.employeeId || auth?.employee_id || getMyEmployeeId(), employeeName: auth?.username || auth?.name || auth?.email, department: auth?.activeDepartment || auth?.department, items, remarks: form.remarks, idempotencyKey })
+          : await createConsumablesMaterialRequest({ employeeId: auth?.employeeId || auth?.employee_id || getMyEmployeeId(), purpose: ready.map((line) => line.purpose).filter(Boolean).join('; ') || form.remarks, remarks: form.remarks, items, idempotencyKey });
+        await refresh();
+        setBusy(false); setMode('list'); setLines([{ ...EMPTY_LINE }]); setOtherStoreItems([]);
+        setFormError('');
+        alert(`${issueFromStore === 'PROJECT' ? 'Project Store' : 'Consumables Store'} request ${result.record?.request_number || ''} submitted for approval.`);
+        return;
+      }
       let mr = mode === 'edit' && editMrNumber
         ? await updateServerMaterialRequest(editMrNumber, { ...form, items: ready }, Number(serverMRS.find((row) => row.mrNumber === editMrNumber)?.recordVersion) || 1)
         : await createServerMaterialRequest({ ...form, items: ready, status: 'Draft' });
@@ -707,6 +790,16 @@ const ProductionMaterialRequestsPage = () => {
       setBusy(false);
       setFormError(err.message);
     }
+  };
+
+  const cancelOtherStoreRequest = async (request) => {
+    setBusy(true);
+    try {
+      if(request.store_type==='PROJECT') await actOnProjectStoreMaterialRequest(request.request_number,'cancel',{reason:'Cancelled by requester'});
+      else await actOnConsumablesMaterialRequest(request.request_id,'cancel',{reason:'Cancelled by requester'});
+      await refresh();
+    } catch(error) { setFormError(error.message); }
+    finally { setBusy(false); }
   };
 
   const handleEdit = (mr) => {
@@ -884,8 +977,8 @@ const ProductionMaterialRequestsPage = () => {
               <label>Material Request No.</label>
               <input type="text" className="action-select form-input" value={mode === 'edit' ? (editMrNumber || '') : 'Auto on save (MR-xxxxxx)'} readOnly />
             </div>
-            <div className="form-field">
-              <label>Sales Order *</label>
+            {issueFromStore !== 'CONSUMABLES' && <div className="form-field">
+              <label>Sales Order {issueFromStore === 'PROJECT' ? '*' : '*'}</label>
               <SearchableSelect
                 value={form.salesOrderRef || ''}
                 options={salesOrderOptions}
@@ -893,8 +986,8 @@ const ProductionMaterialRequestsPage = () => {
                 placeholder="Search Sales Order / PO reference..."
                 label="Sales Orders"
               />
-            </div>
-            <div className="form-field">
+            </div>}
+            {issueFromStore !== 'CONSUMABLES' && <div className="form-field">
               <label>Linked Job Card <span className="muted-text" style={{ fontWeight: 400, fontSize: '11px' }}>(optional)</span></label>
               <SearchableSelect
                 value={form.jobCardNumber || ''}
@@ -903,7 +996,7 @@ const ProductionMaterialRequestsPage = () => {
                 placeholder="Search Job Card..."
                 label="Job Cards"
               />
-            </div>
+            </div>}
             <div className="form-field">
               <label>Customer</label>
               <input type="text" className="action-select form-input" value={form.customer || ''} readOnly />
@@ -912,6 +1005,10 @@ const ProductionMaterialRequestsPage = () => {
               <label>Requested By</label>
               <input type="text" className="action-select form-input" value={form.requestedBy} readOnly />
             </div>
+            {issueFromStore === 'CONSUMABLES' && <>
+              <div className="form-field"><label>Requesting Employee ID *</label><input className="action-select form-input" value={auth?.employeeId || auth?.employee_id || getMyEmployeeId() || ''} readOnly /></div>
+              <div className="form-field"><label>Department *</label><input className="action-select form-input" value={auth?.activeDepartment || auth?.department || ''} readOnly /></div>
+            </>}
             <div className="form-field">
               <label>Required Date</label>
               <input type="date" className="action-select form-input" min={todayStr()} value={form.requiredDate} onChange={(e) => setForm({ ...form, requiredDate: e.target.value })} />
@@ -924,29 +1021,38 @@ const ProductionMaterialRequestsPage = () => {
                 <option value="Urgent">Urgent</option>
               </select>
             </div>
-            <div className="form-field">
+            {issueFromStore !== 'CONSUMABLES' && <div className="form-field">
               <label>Project ID</label>
               <input type="text" className="action-select form-input" value={form.projectId || ''} readOnly placeholder="Auto from Job Card" />
-            </div>
-            <div className="form-field">
+            </div>}
+            {issueFromStore !== 'CONSUMABLES' && <div className="form-field">
               <label>Project Name</label>
               <input type="text" className="action-select form-input" value={form.projectName || ''} readOnly placeholder="Auto from Job Card" />
-            </div>
-            <div className="form-field">
+            </div>}
+            {issueFromStore !== 'CONSUMABLES' && <div className="form-field">
               <label>Part Name</label>
               <input type="text" className="action-select form-input" value={form.partName || ''} readOnly />
-            </div>
-            <div className="form-field">
+            </div>}
+            {issueFromStore !== 'CONSUMABLES' && <div className="form-field">
               <label>Drawing Number</label>
               <input type="text" className="action-select form-input" value={form.drawingNumber || ''} readOnly />
-            </div>
+            </div>}
           </div>
 
           <div className="content-block nested-block">
+            <div className="form-field" style={{ maxWidth: '420px', marginBottom: '16px' }}>
+              <label htmlFor="issue-from-store">Issue From Store *</label>
+              <select id="issue-from-store" className="action-select" required value={issueFromStore} disabled={mode === 'edit'} onChange={(event) => { setIssueFromStore(event.target.value); setLines([{ ...EMPTY_LINE }]); setFormError(''); }}>
+                <option value="REGULAR">Regular Store Inventory</option>
+                <option value="PROJECT">Project Store Inventory</option>
+                <option value="CONSUMABLES">Consumables Store Inventory</option>
+              </select>
+            </div>
+            {issueFromStore !== 'REGULAR' && <p className="muted-text">Selected store: <strong>{issueFromStore === 'PROJECT' ? 'Project Store Inventory' : 'Consumables Store Inventory'}</strong>. Available quantity is limited to unreserved stock.</p>}
             <div className="block-header">
               <h3 className="block-title">Materials Required</h3>
               <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                <BOMSelector onSelect={handleBOMSelect} boms={boms} />
+                {issueFromStore === 'REGULAR' && <BOMSelector onSelect={handleBOMSelect} boms={boms} />}
                 <button type="button" className="button-secondary button-small" onClick={openAddItem}>+ Add Item</button>
               </div>
             </div>
@@ -968,21 +1074,21 @@ const ProductionMaterialRequestsPage = () => {
             <div className="history-table-wrapper material-lines-wrapper">
               <table className="history-table material-lines-table mr-terms-table">
                 <colgroup>
-                  <col style={{ width: '4%' }} />
-                  <col style={{ width: '15%' }} />
-                  <col style={{ width: '9%' }} />
-                  <col style={{ width: '6%' }} />
-                  <col style={{ width: '6%' }} />
-                  <col style={{ width: '6%' }} />
-                  <col style={{ width: '6%' }} />
-                  <col style={{ width: '7%' }} />
-                  <col style={{ width: '8%' }} />
-                  <col style={{ width: '5%' }} />
-                  <col style={{ width: '7%' }} />
-                  <col style={{ width: '7%' }} />
-                  <col style={{ width: '7%' }} />
-                  <col style={{ width: '8%' }} />
-                  <col style={{ width: '5%' }} />
+                  <col style={{ width: '40px' }} />
+                  <col style={{ width: '160px' }} />
+                  <col style={{ width: '96px' }} />
+                  <col style={{ width: '60px' }} />
+                  <col style={{ width: '80px' }} />
+                  <col style={{ width: '56px' }} />
+                  <col style={{ width: '60px' }} />
+                  <col style={{ width: '88px' }} />
+                  <col style={{ width: '104px' }} />
+                  <col style={{ width: '72px' }} />
+                  <col style={{ width: '110px' }} />
+                  <col style={{ width: '128px' }} />
+                  <col style={{ width: '128px' }} />
+                  <col style={{ width: '110px' }} />
+                  <col style={{ width: '88px' }} />
                 </colgroup>
                 <thead>
                   <tr>
@@ -1008,10 +1114,10 @@ const ProductionMaterialRequestsPage = () => {
                     const key = String(ln.materialId || '').trim();
                     const termsReq = Number(ln.termsRequiredQty) || 0;
                     const hasTerms = termsReq > 0;
-                    const alreadyReq = getMaterialRequestMapQuantity(scopeQty.requested, key);
-                    const alreadyIss = getMaterialRequestMapQuantity(scopeQty.issued, key);
+                    const alreadyReq = issueFromStore === 'REGULAR' ? getMaterialRequestMapQuantity(scopeQty.requested, key) : Number(storeScopeQty.requested[key.toLowerCase()]||0);
+                    const alreadyIss = issueFromStore === 'REGULAR' ? getMaterialRequestMapQuantity(scopeQty.issued, key) : Number(storeScopeQty.issued[key.toLowerCase()]||0);
                     const balance = hasTerms ? calculateRemainingMaterialQty(termsReq, alreadyReq, alreadyIss) : null;
-                    const invItem = key ? inventory.find((i) =>
+                    const invItem = key ? createInventory.find((i) =>
                       String(i.itemCode || '').trim().toLowerCase() === key.toLowerCase()
                     ) : null;
                     const available = invItem
@@ -1034,7 +1140,7 @@ const ProductionMaterialRequestsPage = () => {
                             <>
                               <div style={{ fontWeight: '600' }}>{ln.materialName || '—'}</div>
                               <div className="muted-text" style={{ fontSize: '11px' }}>{key}</div>
-                              {!invItem && (
+                              {!invItem && issueFromStore === 'REGULAR' && (
                                 <div className="line-error">Not in Item Master — add it there first</div>
                               )}
                             </>
@@ -1062,6 +1168,7 @@ const ProductionMaterialRequestsPage = () => {
                         <td>{balance != null ? balance : '—'}</td>
                         <td>
                           {key ? available : '—'}
+                          {key && issueFromStore !== 'REGULAR' && invItem ? <div className="muted-text" style={{ fontSize: '10px' }}>Reserved: {Number(invItem.reservedQty || 0).toLocaleString()}</div> : null}
                           {shortage > 0 && <div className="line-error">Short {shortage}</div>}
                         </td>
                         <td>
@@ -1101,7 +1208,7 @@ const ProductionMaterialRequestsPage = () => {
                             </div>
                           )}
                         </td>
-                        <td style={{ textAlign: 'center' }}>
+                        <td>
                           <button type="button" className="button-secondary button-small" onClick={() => removeLine(idx)}>Remove</button>
                         </td>
                       </tr>
@@ -1131,7 +1238,7 @@ const ProductionMaterialRequestsPage = () => {
           {formError && <div className="form-error">{formError}</div>}
 
           <div className="template-modal-actions start-actions">
-            {canSaveDraft && <button type="button" className="button-secondary" onClick={handleSaveAsDraft} disabled={busy}>
+            {canSaveDraft && issueFromStore === 'REGULAR' && <button type="button" className="button-secondary" onClick={handleSaveAsDraft} disabled={busy}>
               {busy ? 'Saving...' : (mode === 'edit' ? 'Save Changes' : 'Save as Draft')}
             </button>}
             {canSubmitForm && <button type="button" className="button-primary" onClick={handleSubmitDirect} disabled={busy}>
@@ -1155,9 +1262,9 @@ const ProductionMaterialRequestsPage = () => {
                 <div className="form-grid">
                   <div className="form-field full-width">
                     <label>Item *</label>
-                    <MaterialNameSelector
+                <MaterialNameSelector
                       value={addItem.material?.itemName || ''}
-                      items={inventory}
+                  items={createInventory}
                       placeholder="Search Item... (code, name, description)"
                       onSelect={(rec) => {
                         if (rec.active === false) {
@@ -1267,6 +1374,12 @@ const ProductionMaterialRequestsPage = () => {
                   <option key={p} value={p}>{(p === 'All' ? 'All Projects' : `Project: ${p}`)}</option>
                 ))}
               </select>
+              <select className="action-select" value={storeTypeFilter} onChange={(e) => setStoreTypeFilter(e.target.value)}>
+                <option value="All">All Store Types</option>
+                <option value="REGULAR_STORE">Regular Store</option>
+                <option value="PROJECT_STORE">Project Store</option>
+                <option value="CONSUMABLES_STORE">Consumables Store</option>
+              </select>
               <select className="action-select" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
                 <option value="All">All Statuses</option>
                 {(Object.values(STATUS)).map((s) => (
@@ -1337,6 +1450,12 @@ const ProductionMaterialRequestsPage = () => {
                 </tbody>
               </table>
             </div>
+            <section className="content-block nested-block">
+              <div className="block-header"><h3 className="block-title">Project Store &amp; Consumables Requests</h3><span className="muted-text">Store routing and issue references</span></div>
+              {otherStoreRequests.length === 0 ? <p className="muted-text">No requests from Project Store or Consumables Store.</p> : <div className="history-table-wrapper"><table className="history-table"><thead><tr><th>Request</th><th>Issue From Store</th><th>Project / Job Card or Employee</th><th>Items</th><th>Submitted</th><th>Status</th><th>Issue Ref</th><th>Actions</th></tr></thead><tbody>
+                {otherStoreRequests.map((request)=><tr key={request.request_id}><td>{request.request_number}</td><td>{request.store_type==='PROJECT'?'Project Store Inventory':'Consumables Store Inventory'}</td><td>{request.store_type==='PROJECT'?`${request.project_id||'—'} / ${request.job_card_number||'—'}`:`${request.employee_name||'—'} (${request.employee_id||'—'}) · ${request.department||'—'}`}</td><td>{(request.items||[]).map((item)=>`${item.itemCode}: requested ${item.requestedQty??item.quantity}, approved ${item.approvedQty||0}, issued ${item.issuedQty||0}`).join('; ')}</td><td>{request.created_at?new Date(request.created_at).toLocaleDateString():'—'}</td><td><StatusChip status={request.status}/></td><td>{request.issue_ref||'—'}</td><td>{request.status==='SUBMITTED'&&<button className="button-secondary button-small" type="button" disabled={busy} onClick={()=>void cancelOtherStoreRequest(request)}>Cancel</button>}</td></tr>)}
+              </tbody></table></div>}
+            </section>
           </div>
 
           <div className="tab-nav">

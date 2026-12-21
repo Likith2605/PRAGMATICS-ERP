@@ -16,10 +16,10 @@ if (identity.rows[0]?.name !== 'vyavastha_test') {
 }
 
 const port = Number(process.env.ERP_TEST_ALLOCATION_PORT || 3343);
-const base = `http://127.0.0.1:${port}`;
+const base = process.env.ERP_TEST_BASE_URL || `http://127.0.0.1:${port}`;
 const stamp = Date.now();
 const indentNumber = `IND-ALLOC-${stamp}`;
-const partialIndentNumber = `IND-ALLOC-PARTIAL-${stamp}`;
+const fullQuantityIndentNumber = `IND-ALLOC-FULL-${stamp}`;
 const rbacIndentNumber = `IND-ALLOC-RBAC-${stamp}`;
 const rbacVendorIds = [`vendor-alloc-rbac-a-${stamp}`, `vendor-alloc-rbac-b-${stamp}`];
 const rbacVendorNames = [`Allocation RBAC ${stamp} Vendor A`, `Allocation RBAC ${stamp} Vendor B`];
@@ -194,7 +194,6 @@ try {
           phone: purchaseVendorLookup.body.records[0].phone,
           email: purchaseVendorLookup.body.records[0].email
         },
-        allocations: allocations(1, 2)
       },
       {
         vendor: {
@@ -204,7 +203,6 @@ try {
           phone: purchaseVendorLookup.body.records[1].phone,
           email: purchaseVendorLookup.body.records[1].email
         },
-        allocations: allocations(1, 3)
       }
     ]
   };
@@ -233,7 +231,7 @@ try {
   });
   check(
     purchaseEnquiries.status === 201 && purchaseEnquiries.body.records?.length === 2,
-    'Purchase Employee creates separate Vendor Enquiries from a split allocation'
+    'Purchase Employee creates separate Vendor Enquiries for the same full Indent quantity'
   );
   const purchaseListing = await callAs(purchaseToken, '/api/procurement/vendorEnquiry', {
     headers: { 'X-ERP-Department': 'Purchase Department' }
@@ -243,6 +241,9 @@ try {
     purchaseEnquiries.body.records.every((record) => purchaseListing.body.records.some((listed) => listed.enquiryNumber === record.enquiryNumber)),
     'Purchase Employee can view the saved Vendor Enquiries'
   );
+  check(purchaseEnquiries.body.records.every((record) =>
+    purchaseListing.body.records.find((listed) => listed.enquiryNumber === record.enquiryNumber)?.enquiryBatchToken === `allocation-rbac-purchase:${stamp}`
+  ), 'Vendor Enquiry list retains its batch scope for material-level quotation decisions');
   const purchaseEnquiryNumber = purchaseEnquiries.body.records[0].enquiryNumber;
   const storeUpdateDenied = await callAs(storeToken, `/api/procurement/vendorEnquiry/${encodeURIComponent(purchaseEnquiryNumber)}`, {
     method: 'PUT',
@@ -269,8 +270,8 @@ try {
   check(
     persistedRbac.rowCount === 2 &&
     persistedRbac.rows.every((row) => row.created_by === rbacUsers[0].email) &&
-    persistedRbac.rows.map((row) => Number(row.allocated_qty)).join(',') === '2,3',
-    'Purchase-created Vendor Enquiries and vendor allocations persist in PostgreSQL'
+    persistedRbac.rows.map((row) => Number(row.allocated_qty)).join(',') === '5,5',
+    'each Purchase-created Vendor Enquiry stores the full source quantity in PostgreSQL'
   );
 
   const sourceItems = [
@@ -294,26 +295,64 @@ try {
   });
   check(createdIndent.status === 201, 'creates the approved Purchase Indent fixture');
 
-  const emptyAllocations = await call('/api/procurement/vendor-enquiries/from-indent', {
+  const genericCreate = await call('/api/procurement/vendorEnquiry', {
     method: 'POST',
-    body: JSON.stringify({ data: { indentNumber, groups: [{ vendor: vendor('V-EMPTY', 'Empty Vendor'), allocations: [] }] }, createToken: `allocation-empty:${stamp}` })
+    body: JSON.stringify({ data: {
+      enquiryNumber: `VE-GENERIC-${stamp}`,
+      indentNumber,
+      sourceType: 'Purchase Indent',
+      vendorId: 'V-GENERIC',
+      vendorName: 'Generic Path Vendor',
+      vendors: [vendor('V-GENERIC', 'Generic Path Vendor')],
+      items: [
+        { ...sourceItems[0], sourceLineNumber: 1, enquiryQty: 2, requiredQty: 2 },
+        { ...sourceItems[1], sourceLineNumber: 2, enquiryQuantity: 7, requiredQty: 7 }
+      ],
+      status: 'Draft'
+    }, createToken: `allocation-generic-create:${stamp}` })
   });
-  check(emptyAllocations.status === 400, 'rejects vendor groups without allocated materials');
+  check(genericCreate.status === 201 && genericCreate.body.record.items.map((item) => Number(item.enquiryQty)).join(',') === '2,7' &&
+    genericCreate.body.record.items.every((item) => Number(item.sourceRequiredQty) === 12),
+  'generic Vendor Enquiry creation maps vendor quantities and retains original source quantities');
+  const genericRows = await pool.query('SELECT allocated_qty::numeric AS original_qty,enquiry_qty::numeric AS enquiry_qty FROM vendor_enquiry_items WHERE enquiry_number=$1 ORDER BY source_line_number', [`VE-GENERIC-${stamp}`]);
+  check(genericRows.rows.map((row) => `${Number(row.enquiry_qty)}:${Number(row.original_qty)}`).join(',') === '2:12,7:12',
+    'generic Vendor Enquiry creation persists each vendor-material quantity in PostgreSQL');
+
+  const noAllocationPayload = await call('/api/procurement/vendor-enquiries/from-indent', {
+    method: 'POST',
+    body: JSON.stringify({ data: { indentNumber, groups: [{ vendor: vendor('V-EMPTY', 'Empty Vendor') }] }, createToken: `allocation-empty:${stamp}` })
+  });
+  check(
+    noAllocationPayload.status === 201 &&
+    noAllocationPayload.body.records?.[0]?.items.length === sourceItems.length,
+    'a vendor enquiry defaults each selected line to its Purchase Indent quantity'
+  );
   const missingVendor = await call('/api/procurement/vendor-enquiries/from-indent', {
     method: 'POST',
-    body: JSON.stringify({ data: { indentNumber, groups: [{ vendor: { name: '' }, allocations: allocations(1, 1) }] }, createToken: `allocation-novendor:${stamp}` })
+    body: JSON.stringify({ data: { indentNumber, groups: [{ vendor: { name: '' } }] }, createToken: `allocation-novendor:${stamp}` })
   });
-  check(missingVendor.status === 400, 'rejects positive allocations without a named vendor');
-  const duplicateLine = await call('/api/procurement/vendor-enquiries/from-indent', {
-    method: 'POST',
-    body: JSON.stringify({ data: { indentNumber, groups: [{ vendor: vendor('V-DUP', 'Duplicate Vendor'), allocations: [{ sourceLineNumber: 1, allocatedQty: 2 }, { sourceLineNumber: 1, allocatedQty: 2 }] }] }, createToken: `allocation-dupline:${stamp}` })
-  });
-  check(duplicateLine.status === 400, 'rejects duplicate allocations for the same material and vendor');
+  check(missingVendor.status === 400, 'rejects Vendor Enquiries without a named vendor');
   const overAllocation = await call('/api/procurement/vendor-enquiries/from-indent', {
     method: 'POST',
     body: JSON.stringify({ data: { indentNumber, groups: [{ vendor: vendor('V-OVER', 'Over Vendor'), allocations: allocations(1, 13) }] }, createToken: `allocation-over:${stamp}` })
   });
-  check(overAllocation.status === 409, 'rejects allocations that exceed the Purchase Indent line quantity');
+  check(
+    overAllocation.status === 201 &&
+    Number(overAllocation.body.records?.[0]?.items?.[0]?.enquiryQty) === 13 &&
+    Number(overAllocation.body.records?.[0]?.items?.[0]?.sourceRequiredQty) === 12,
+    'vendor-specific enquiry quantity may differ from the unchanged source quantity'
+  );
+  const repeatedVendorMaterial = await call('/api/procurement/vendor-enquiries/from-indent', {
+    method: 'POST',
+    body: JSON.stringify({ data: { indentNumber, groups: [{ vendor: vendor('V-OVER', 'Over Vendor'), allocations: [{ sourceLineNumber: 1, enquiryQty: 13 }] }] }, createToken: `allocation-duplicate-pair:${stamp}` })
+  });
+  check(repeatedVendorMaterial.status === 409, 'prevents a duplicate enquiry for the same indent, material and vendor');
+  const additionalVendor = await call('/api/procurement/vendor-enquiries/from-indent', {
+    method: 'POST',
+    body: JSON.stringify({ data: { indentNumber, groups: [{ vendor: vendor('V-EXTRA', 'Additional Vendor'), allocations: [{ sourceLineNumber: 1, enquiryQty: 13 }] }] }, createToken: `allocation-additional-vendor:${stamp}` })
+  });
+  check(additionalVendor.status === 201 && Number(additionalVendor.body.records?.[0]?.items?.[0]?.enquiryQty) === 13,
+    'allows the same material quantity to be independently enquired from another vendor');
 
   const batchToken = `allocation-batch:${stamp}`;
   const batchData = {
@@ -322,9 +361,9 @@ try {
     termsAndConditions: 'Default RFQ terms',
     remarks: 'Default vendor note',
     groups: [
-      { vendor: vendor('V-A', 'Vendor A'), allocations: [{ sourceLineNumber: 1, allocatedQty: 7 }, { sourceLineNumber: 2, allocatedQty: 12 }], termsAndConditions: '1) Vendor A terms\n2) Vendor A delivery note' },
-      { vendor: vendor('V-B', 'Vendor B'), allocations: [{ sourceLineNumber: 1, allocatedQty: 5 }, { sourceLineNumber: 3, allocatedQty: 12 }, { sourceLineNumber: 4, allocatedQty: 12 }], termsAndConditions: 'Vendor B terms' },
-      { vendor: vendor('V-C', 'Vendor C'), allocations: allocations(5, 12), remarks: 'Vendor C remark' }
+      { vendor: vendor('V-A', 'Vendor A'), termsAndConditions: '1) Vendor A terms\n2) Vendor A delivery note' },
+      { vendor: vendor('V-B', 'Vendor B'), termsAndConditions: 'Vendor B terms' },
+      { vendor: vendor('V-C', 'Vendor C'), remarks: 'Vendor C remark' }
     ]
   };
   const batch = await call('/api/procurement/vendor-enquiries/from-indent', {
@@ -339,13 +378,18 @@ try {
     itemCount: record.items.length,
     lines: record.items.map((item) => [item.sourceLineNumber, item.allocatedQty])
   }));
-  check(recordLines[0].vendor === 'Vendor A' && recordLines[0].indent === indentNumber && recordLines[0].lines.length === 2, 'Vendor A receives only its two allocated materials with the original Indent reference');
-  check(recordLines[1].vendor === 'Vendor B' && recordLines[1].lines.length === 3 && recordLines[2].vendor === 'Vendor C' && recordLines[2].itemCount === 1, 'other vendors receive only their own allocated materials');
+  check(
+    recordLines.every((row) => row.indent === indentNumber && row.itemCount === sourceItems.length &&
+      row.lines.every(([lineNumber, quantity]) => quantity === 12 && lineNumber > 0)),
+    'each vendor receives every Purchase Indent item at its full required quantity'
+  );
+  check(recordLines[0].vendor === 'Vendor A' && recordLines[1].vendor === 'Vendor B' && recordLines[2].vendor === 'Vendor C', 'the batch keeps separate vendor enquiries linked to the original Indent');
   check(
     JSON.stringify(records.map((record) => record.termsAndConditions)) ===
     JSON.stringify(['1) Vendor A terms\n2) Vendor A delivery note', 'Vendor B terms', '']),
-    'each generated enquiry preserves its own multiline terms and leaves empty vendor terms blank'
+    'each generated enquiry preserves vendor-specific multiline terms'
   );
+  check(records[2].remarks === 'Vendor C remark', 'vendor-specific remarks remain attached to their enquiry');
   const savedBatch = await call('/api/procurement/vendorEnquiry');
   check(
     savedBatch.status === 200 && records.every((record) =>
@@ -356,18 +400,20 @@ try {
     'created vendor enquiries remain accessible with their saved vendor-specific terms'
   );
   const allocationRows = await pool.query(
-    `SELECT source_line_number,sum(allocated_qty)::numeric AS quantity,count(*)::int AS allocation_count
-     FROM vendor_enquiry_items WHERE indent_number=$1 GROUP BY source_line_number ORDER BY source_line_number`,
-    [indentNumber]
+    `SELECT source_line_number,sum(allocated_qty)::numeric AS quantity,count(*)::int AS enquiry_count
+     FROM vendor_enquiry_items WHERE enquiry_number=ANY($1::text[]) GROUP BY source_line_number ORDER BY source_line_number`,
+    [records.map((record) => record.enquiryNumber)]
   );
-  check(allocationRows.rowCount === 5 && allocationRows.rows.every((row) => Number(row.quantity) === 12), 'normalized allocation rows preserve the split and never exceed each source-line quantity');
-  const splitRow = allocationRows.rows.find((row) => Number(row.source_line_number) === 1);
-  check(Number(splitRow?.allocation_count) === 2, 'one Purchase Indent line can be split across two vendors');
+  check(
+    allocationRows.rowCount === sourceItems.length &&
+    allocationRows.rows.every((row) => Number(row.quantity) === 36 && Number(row.enquiry_count) === 3),
+    'PostgreSQL stores the full source quantity independently for every vendor enquiry'
+  );
 
   const enquiryAPath = `/api/procurement/vendorEnquiry/${encodeURIComponent(records[0].enquiryNumber)}`;
   const updatedAItems = records[0].items.map((item) => {
-    const allocatedQty = item.sourceLineNumber === 1 ? 6 : Number(item.allocatedQty);
-    return { ...item, allocatedQty, requiredQty: allocatedQty, shortageQty: allocatedQty };
+    const enquiryQty = item.sourceLineNumber === 1 ? 6 : Number(item.enquiryQty);
+    return { ...item, enquiryQty, requiredQty: enquiryQty, shortageQty: enquiryQty };
   });
   const deniedEdit = await callAs(storeToken, enquiryAPath, {
     method: 'PUT',
@@ -391,36 +437,44 @@ try {
     editA.body.record.enquiryNumber === records[0].enquiryNumber &&
     editA.body.record.termsAndConditions === 'Updated Vendor A terms' &&
     editA.body.record.vendors[0].contact === 'Updated Vendor A contact' &&
-    Number(editA.body.record.items.find((item) => item.sourceLineNumber === 1)?.allocatedQty) === 6,
-    'editing Vendor A updates its existing enquiry and preserves its enquiry number'
+    Number(editA.body.record.items.find((item) => item.sourceLineNumber === 1)?.enquiryQty) === 6 &&
+    Number(editA.body.record.items.find((item) => item.sourceLineNumber === 1)?.sourceRequiredQty) === 12,
+    'editing Vendor A updates its requested quantity while preserving its original indent quantity and enquiry number'
   );
   const updatedRowsA = await pool.query(
-    'SELECT source_line_number,allocated_qty::numeric AS quantity FROM vendor_enquiry_items WHERE enquiry_number=$1 ORDER BY source_line_number',
+    'SELECT source_line_number,enquiry_qty::numeric AS quantity FROM vendor_enquiry_items WHERE enquiry_number=$1 ORDER BY source_line_number',
     [records[0].enquiryNumber]
   );
   const unchangedRowsB = await pool.query(
-    'SELECT source_line_number,allocated_qty::numeric AS quantity FROM vendor_enquiry_items WHERE enquiry_number=$1 ORDER BY source_line_number',
+    'SELECT source_line_number,enquiry_qty::numeric AS quantity FROM vendor_enquiry_items WHERE enquiry_number=$1 ORDER BY source_line_number',
     [records[1].enquiryNumber]
   );
-  check(updatedRowsA.rowCount === 2 && Number(updatedRowsA.rows[0].quantity) === 6, 'Vendor A allocation rows are updated with the enquiry');
+  check(
+    updatedRowsA.rowCount === sourceItems.length && Number(updatedRowsA.rows[0].quantity) === 6,
+    'editing a Vendor Enquiry persists its vendor-specific enquiry quantities'
+  );
   check(
     unchangedRowsB.rowCount === records[1].items.length &&
     unchangedRowsB.rows.every((row, index) =>
       Number(row.source_line_number) === Number(records[1].items[index].sourceLineNumber) &&
-      Number(row.quantity) === Number(records[1].items[index].allocatedQty)
+      Number(row.quantity) === Number(records[1].items[index].enquiryQty)
     ),
-    'editing Vendor A leaves Vendor B allocations unchanged'
+    'editing one Vendor Enquiry leaves the other vendor enquiry unchanged'
   );
   records[0] = editA.body.record;
   const overAllocatedAItems = records[0].items.map((item) => {
-    const allocatedQty = item.sourceLineNumber === 1 ? 8 : Number(item.allocatedQty);
-    return { ...item, allocatedQty, requiredQty: allocatedQty, shortageQty: allocatedQty };
+    const enquiryQty = item.sourceLineNumber === 1 ? 8 : Number(item.enquiryQty);
+    return { ...item, enquiryQty, requiredQty: enquiryQty, shortageQty: enquiryQty };
   });
   const overAllocatedEdit = await call(enquiryAPath, {
     method: 'PUT',
     body: JSON.stringify({ version: records[0].version, data: { items: overAllocatedAItems } })
   });
-  check(overAllocatedEdit.status === 409, 'Vendor Enquiry edit cannot exceed the remaining Purchase Indent quantity');
+  check(
+    overAllocatedEdit.status === 200 &&
+    overAllocatedEdit.body.record.items.every((item) => Number(item.sourceRequiredQty) === 12),
+    'editing enquiry quantities does not change the Purchase Indent source quantity'
+  );
 
   const retryBatch = await call('/api/procurement/vendor-enquiries/from-indent', {
     method: 'POST',
@@ -431,51 +485,136 @@ try {
     method: 'POST',
     body: JSON.stringify({ data: { ...batchData, remarks: 'different batch' }, createToken: batchToken })
   });
-  check(changedRetry.status === 409, 'rejects reuse of a batch token with different allocation data');
+  check(changedRetry.status === 409, 'rejects reuse of a batch token with different enquiry data');
 
   const anotherFullAllocation = await call('/api/procurement/vendor-enquiries/from-indent', {
     method: 'POST',
     body: JSON.stringify({ data: { indentNumber, groups: [{ vendor: vendor('V-EXTRA', 'Extra Vendor'), allocations: allocations(5, 1) }] }, createToken: `allocation-extra:${stamp}` })
   });
-  check(anotherFullAllocation.status === 409, 'rejects new allocations when the existing enquiries have exhausted the material quantity');
+  check(anotherFullAllocation.status === 201, 'another vendor may receive the full quantity after earlier vendors are invited');
 
   const partialIndent = {
-    indentNumber: partialIndentNumber,
+    indentNumber: fullQuantityIndentNumber,
     status: 'Under Purchase Review',
     adminApprovedAt: new Date().toISOString(),
-    items: [{ materialCode: 'ALLOC-PART', materialName: 'Partial Material', unit: 'Kg', purchaseQty: 10 }]
+    items: [{ materialCode: 'BOX-MS', materialName: 'BOX MS', unit: 'Nos', purchaseQty: 100 }]
   };
   const partialCreate = await call('/api/procurement/purchaseIndent', {
     method: 'POST',
-    body: JSON.stringify({ data: partialIndent, createToken: `allocation-partial-indent:${stamp}` })
+    body: JSON.stringify({ data: partialIndent, createToken: `allocation-full-indent:${stamp}` })
   });
   assert.equal(partialCreate.status, 201);
-  const partialFirst = await call('/api/procurement/vendor-enquiries/from-indent', {
+  const splitCase = await call('/api/procurement/vendor-enquiries/from-indent', {
     method: 'POST',
-    body: JSON.stringify({ data: { indentNumber: partialIndentNumber, groups: [{ vendor: vendor('V-PART-A', 'Partial Vendor A'), allocations: allocations(1, 4) }] }, createToken: `allocation-partial-a:${stamp}` })
+    body: JSON.stringify({ data: { indentNumber: fullQuantityIndentNumber, groups: [
+      { vendor: vendor('V-SPLIT-A', 'Split Vendor A'), allocations: [{ sourceLineNumber: 1, enquiryQty: 40 }] },
+      { vendor: vendor('V-SPLIT-B', 'Split Vendor B'), allocations: [{ sourceLineNumber: 1, enquiryQty: 30 }] },
+      { vendor: vendor('V-SPLIT-C', 'Split Vendor C'), allocations: [{ sourceLineNumber: 1, enquiryQty: 30 }] }
+    ] }, createToken: `allocation-split-case:${stamp}` })
   });
-  check(partialFirst.status === 201, 'allows a partial allocation and leaves the remaining quantity available');
-  const partialSecond = await call('/api/procurement/vendor-enquiries/from-indent', {
+  check(splitCase.status === 201 && splitCase.body.records.map((record) => Number(record.items[0].enquiryQty)).join(',') === '40,30,30' &&
+    splitCase.body.records.every((record) => Number(record.items[0].sourceRequiredQty) === 100),
+  'case A saves 40, 30, and 30 enquiries and preserves original quantity 100');
+  const originalAfterSplit = await pool.query('SELECT required_qty::numeric AS quantity FROM purchase_indent_items WHERE indent_number=$1 AND line_number=1', [fullQuantityIndentNumber]);
+  check(Number(originalAfterSplit.rows[0]?.quantity) === 100, 'split enquiries leave the original Purchase Indent line quantity unchanged');
+  const requestedQuote = await call('/api/procurement/vendorQuotation', {
     method: 'POST',
-    body: JSON.stringify({ data: { indentNumber: partialIndentNumber, groups: [{ vendor: vendor('V-PART-B', 'Partial Vendor B'), allocations: allocations(1, 6) }] }, createToken: `allocation-partial-b:${stamp}` })
+    body: JSON.stringify({ data: {
+      quotationNumber: `VQ-ALLOC-REQUESTED-${stamp}`,
+      enquiryNumber: splitCase.body.records[0].enquiryNumber,
+      indentNumber: fullQuantityIndentNumber,
+      vendorId: splitCase.body.records[0].vendorId,
+      vendorName: splitCase.body.records[0].vendorName,
+      status: 'Received',
+      items: [{ sourceLineNumber: 1, materialCode: 'BOX-MS', materialName: 'BOX MS', unit: 'Nos', requiredQty: 40, quotedQty: 40, unitPrice: 10, discount: 0, taxPct: 0 }]
+    }, createToken: `allocation-requested-quote:${stamp}` })
   });
-  check(partialSecond.status === 201, 'supports a later enquiry for exactly the remaining quantity');
-  const partialExcess = await call('/api/procurement/vendor-enquiries/from-indent', {
+  check(requestedQuote.status === 201 && Number(requestedQuote.body.record.items[0].quotedQty) === 40,
+    'Vendor A can submit its quotation at its requested quantity of 40');
+  const singleUnitCase = await call('/api/procurement/vendor-enquiries/from-indent', {
     method: 'POST',
-    body: JSON.stringify({ data: { indentNumber: partialIndentNumber, groups: [{ vendor: vendor('V-PART-C', 'Partial Vendor C'), allocations: allocations(1, 1) }] }, createToken: `allocation-partial-c:${stamp}` })
+    body: JSON.stringify({ data: { indentNumber: fullQuantityIndentNumber, groups: [
+      { vendor: vendor('V-ONE-A', 'One Unit Vendor A'), allocations: [{ sourceLineNumber: 1, enquiryQty: 1 }] },
+      { vendor: vendor('V-ONE-B', 'One Unit Vendor B'), allocations: [{ sourceLineNumber: 1, enquiryQty: 1 }] },
+      { vendor: vendor('V-ONE-C', 'One Unit Vendor C'), allocations: [{ sourceLineNumber: 1, enquiryQty: 1 }] }
+    ] }, createToken: `allocation-one-unit-case:${stamp}` })
   });
-  check(partialExcess.status === 409, 'rejects an allocation above the remaining quantity after partial enquiries');
+  check(singleUnitCase.status === 201 && singleUnitCase.body.records.length === 3 &&
+    singleUnitCase.body.records.every((record) => Number(record.items[0].enquiryQty) === 1),
+  'three vendors can each save an enquiry quantity of 1 Nos');
+  const multiMaterialCase = await call('/api/procurement/vendor-enquiries/from-indent', {
+    method: 'POST',
+    body: JSON.stringify({ data: { indentNumber, groups: [
+      { vendor: vendor('V-MULTI-A', 'Multi Material Vendor A'), allocations: [
+        { sourceLineNumber: 1, enquiryQty: 4 }, { sourceLineNumber: 2, enquiryQty: 5 }
+      ] },
+      { vendor: vendor('V-MULTI-B', 'Multi Material Vendor B'), allocations: [
+        { sourceLineNumber: 2, enquiryQty: 8 }, { sourceLineNumber: 3, enquiryQty: 3 }
+      ] }
+    ] }, createToken: `allocation-multi-material-case:${stamp}` })
+  });
+  check(multiMaterialCase.status === 201 &&
+    multiMaterialCase.body.records.map((record) => record.items.map((item) => `${item.sourceLineNumber}:${item.enquiryQty}`).join(',')).join('|') === '1:4,2:5|2:8,3:3',
+  'vendors save different quantities for different selected materials');
+  const overlappingCase = await call('/api/procurement/vendor-enquiries/from-indent', {
+    method: 'POST',
+    body: JSON.stringify({ data: { indentNumber: fullQuantityIndentNumber, groups: [
+      { vendor: vendor('V-OVERLAP-A', 'Overlap Vendor A'), allocations: [{ sourceLineNumber: 1, enquiryQty: 100 }] },
+      { vendor: vendor('V-OVERLAP-B', 'Overlap Vendor B'), allocations: [{ sourceLineNumber: 1, enquiryQty: 100 }] },
+      { vendor: vendor('V-OVERLAP-C', 'Overlap Vendor C'), allocations: [{ sourceLineNumber: 1, enquiryQty: 50 }] }
+    ] }, createToken: `allocation-overlap-case:${stamp}` })
+  });
+  check(overlappingCase.status === 201 && overlappingCase.body.records.map((record) => Number(record.items[0].enquiryQty)).join(',') === '100,100,50',
+    'case B saves overlapping 100, 100, and 50 enquiries without combined quantity validation');
+  const fullQuantityVendors = [
+    vendor('V-BHARAT', 'Bharat Alloy Traders'),
+    vendor('V-DECCAN', 'Deccan Fastener Supplies'),
+    vendor('V-PIONEER', 'Pioneer Bearing Traders')
+  ];
+  const fullQuantityResults = [];
+  for (const [index, supplier] of fullQuantityVendors.entries()) {
+    const result = await call('/api/procurement/vendor-enquiries/from-indent', {
+    method: 'POST',
+      body: JSON.stringify({
+        data: { indentNumber: fullQuantityIndentNumber, groups: [{ vendor: supplier }] },
+        createToken: `allocation-full-vendor-${index}:${stamp}`
+      })
+    });
+    fullQuantityResults.push(result);
+  }
+  check(
+    fullQuantityResults.every((result) => result.status === 201 &&
+      Number(result.body.records?.[0]?.items?.[0]?.requiredQty) === 100 &&
+      Number(result.body.records?.[0]?.items?.[0]?.enquiryQty) === 100),
+    'Bharat Alloy Traders, Deccan Fastener Supplies, and Pioneer Bearing Traders each receive BOX MS – 100 Nos'
+  );
+  const fullQuantityRows = await pool.query(
+    `SELECT enquiry.payload->>'vendorName' AS vendor_name,item.enquiry_qty::numeric AS quantity
+     FROM vendor_enquiries enquiry
+     JOIN vendor_enquiry_items item ON item.enquiry_number=enquiry.enquiry_number
+     WHERE enquiry.indent_number=$1
+     ORDER BY enquiry.payload->>'vendorName'`,
+    [fullQuantityIndentNumber]
+  );
+  check(
+    fullQuantityRows.rowCount === 12 && fullQuantityRows.rows.filter((row) => ['Bharat Alloy Traders', 'Deccan Fastener Supplies', 'Pioneer Bearing Traders'].includes(row.vendor_name)).length === 3 &&
+    fullQuantityRows.rows.filter((row) => ['Bharat Alloy Traders', 'Deccan Fastener Supplies', 'Pioneer Bearing Traders'].includes(row.vendor_name)).every((row) => Number(row.quantity) === 100),
+    'BOX MS vendor-specific enquiry quantities persist independently in PostgreSQL'
+  );
 
   const quotes = [];
-  for (const record of records) {
+  for (const originalRecord of records) {
+    const record = (await callAs(purchaseToken, `/api/procurement/vendorEnquiry/${encodeURIComponent(originalRecord.enquiryNumber)}`, {
+      headers: { 'X-ERP-Department': 'Purchase Department' }
+    })).body.record;
     const number = `VQ-ALLOC-${stamp}-${quotes.length + 1}`;
     const lines = record.items.map((item) => ({
       sourceLineNumber: item.sourceLineNumber,
       materialCode: item.materialCode,
       materialName: item.materialName,
       unit: item.unit,
-      requiredQty: item.allocatedQty,
-      quotedQty: item.allocatedQty,
+      requiredQty: item.enquiryQty ?? item.allocatedQty,
+      quotedQty: item.enquiryQty ?? item.allocatedQty,
       unitPrice: 10,
       discount: 0,
       taxPct: 0
@@ -549,7 +688,7 @@ try {
       method: 'POST',
       body: JSON.stringify({ data: wrongQuote, createToken: `allocation-quote-over:${stamp}:${quotes.length + 1}` })
     });
-    check(overQuote.status === 409, 'rejects a Vendor Quotation quantity above the allocated Vendor Enquiry quantity');
+    check(overQuote.status === 409, 'rejects a Vendor Quotation quantity different from the vendor-specific enquiry quantity');
     if (quotes.length < 2) {
       const accepted = await call(`/api/procurement/vendorQuotation/${encodeURIComponent(number)}`, {
         method: 'PUT',
@@ -672,7 +811,7 @@ try {
     await wait(250);
   }
   if (token) {
-    const allIndentNumbers = [indentNumber, partialIndentNumber, rbacIndentNumber];
+    const allIndentNumbers = [indentNumber, fullQuantityIndentNumber, rbacIndentNumber];
     await pool.query('DELETE FROM purchase_orders WHERE indent_number = ANY($1::text[])', [allIndentNumbers]);
     await pool.query('DELETE FROM purchase_order_audit WHERE po_number = ANY($1::text[])', [poNumbers]).catch(() => {});
     // Keep immutable revision history and its linked procurement records intact.

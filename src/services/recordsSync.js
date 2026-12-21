@@ -62,6 +62,7 @@ const CONTROLLED_WORKFLOW_KEYS = new Set([
     'materialArrivals', 'qualityChecks', 'rejectionReports',
     'soMaterialAvailabilityChecks'
 ]);
+const WORKFLOW_API_OWNED_KEYS = new Set(['productionDispatchRequests']);
 const VERSIONS_STORAGE_KEY = 'erp_record_versions';
 const RETRY_INTERVAL_MS = 2000;
 const SAVE_DEBOUNCE_MS = 250;
@@ -167,17 +168,19 @@ const canStoreWriteQualityChecks = (records) => records.every(({ id, data }) => 
     try { before = JSON.parse(baseline); } catch { return false; }
     return !hasQualityCheckApprovalChanges(before, data);
 });
-const canWriteModule = (key) => isAdmin() || (key === 'productionDispatchRequests'
-    ? hasPermission('job_card.dispatch_request') || hasPermission('delivery.create')
-    : key === 'stockTransactions'
+const canWriteModule = (key) => {
+    if (key === 'productionDispatchRequests') return false;
+    if (isAdmin()) return true;
+    return key === 'stockTransactions'
         ? ['inventory.adjust','material_issue.create','material_return.create','receipt.create','production.entry.create'].some(hasPermission)
         : key === 'materialArrivals'
             ? ['arrival.create','receipt.create','material_issue.confirm'].some(hasPermission)
             : key === 'qualityChecks'
-            ? hasPermission('production.qc.manage') || hasPermission('receipt.create')
+                ? hasPermission('production.qc.manage') || hasPermission('receipt.create')
                 : key === 'rejectionReports'
                     ? hasPermission('rejection.forward') || hasPermission('receipt.create')
-                    : hasPermission('inventory.adjust'));
+                    : hasPermission('inventory.adjust');
+};
 const isPermissionError = (error) => error?.status === 401 || error?.status === 403;
 const markPermissionDenied = (key, error) => {
     permissionDeniedKeys.add(key);
@@ -250,6 +253,7 @@ const mergeServerRecords = (key, serverRecords) => {
 
     // Records deleted on another device (we knew a version, server dropped it)
     for (const [id, record] of localById) {
+        if (WORKFLOW_API_OWNED_KEYS.has(key)) continue;
         if (id && !serverIds.has(id) && versionMap[id] !== undefined) continue; // dropped
         if (id && !serverIds.has(id)) merged.push(record); // never synced — keep
     }
@@ -287,6 +291,10 @@ export const pullRecordsFromServer = async(keys = MODULE_KEYS) => {
                 const payload = await request(`/records/${encodeURIComponent(key)}`);
                 mergeServerRecords(key, Array.isArray(payload.records) ? payload.records : []);
                 failedPulls.delete(key);
+                if (WORKFLOW_API_OWNED_KEYS.has(key)) {
+                    pendingSaves.delete(key);
+                    permissionDeniedKeys.delete(key);
+                }
                 setStatus(key, {
                     connected: true,
                     accessSkipped: false,
@@ -302,7 +310,7 @@ export const pullRecordsFromServer = async(keys = MODULE_KEYS) => {
                     const id = String(record?.id ?? '');
                     return id && versionMap[id] === undefined;
                 });
-                if (hasUnsynced) scheduleSave(key);
+                if (hasUnsynced && !WORKFLOW_API_OWNED_KEYS.has(key)) scheduleSave(key);
             } catch (error) {
                 const denied = isPermissionError(error);
                 if (denied) failedPulls.delete(key); else failedPulls.add(key);
@@ -419,6 +427,12 @@ const applySaveResult = (key, local, payload, sentRecords, sentDeletes) => {
 
 export const saveRecordsToServer = async(key) => {
     if (!MODULE_KEYS.includes(key) || inFlight.has(key)) return false;
+    if (WORKFLOW_API_OWNED_KEYS.has(key)) {
+        pendingSaves.delete(key);
+        permissionDeniedKeys.delete(key);
+        await pullRecordsFromServer([key]);
+        return true;
+    }
     if (permissionDeniedKeys.has(key)) return false;
     if (!canWriteModule(key)) {
         markPermissionDenied(key, permissionError(key));
@@ -614,6 +628,11 @@ export const acknowledgeRejectedOperation = (key) => {
 const debounceTimers = {};
 
 const scheduleSave = (key) => {
+    if (WORKFLOW_API_OWNED_KEYS.has(key)) {
+        pendingSaves.delete(key);
+        pullRecordsFromServer([key]);
+        return;
+    }
     if (debounceTimers[key]) window.clearTimeout(debounceTimers[key]);
     debounceTimers[key] = window.setTimeout(() => {
         delete debounceTimers[key];

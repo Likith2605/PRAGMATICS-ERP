@@ -218,6 +218,17 @@ try {
   check(created.status === 201 && created.body.record.version === 1, 'Create returns a PostgreSQL-confirmed master record');
   check(created.body.record.customerCode === mainPayload.customerCode, 'Customer codes are preserved through the API');
 
+  const countryCustomers = [
+    { id: `${prefix}-IN-PHONE`, companyName: `${prefix} India Phone Co`, customerName: 'India Contact', countryIso: 'IN', countryCode: '+91', nationalNumber: '9000000001', phone: '+919000000001' },
+    { id: `${prefix}-AE-PHONE`, companyName: `${prefix} UAE Phone Co`, customerName: 'UAE Contact', countryIso: 'AE', countryCode: '+971', nationalNumber: '501234567', phone: '+971501234567' }
+  ];
+  const internationalCreates = await Promise.all(countryCustomers.map((data) => api('/api/masters/customers', {
+    method: 'POST', body: JSON.stringify({ data, createToken: `${prefix}-${data.id}-CREATE` })
+  })));
+  check(internationalCreates.every((result, index) => result.status === 201 && result.body.record.phone === countryCustomers[index].phone && result.body.record.countryCode === countryCustomers[index].countryCode && result.body.record.nationalNumber === countryCustomers[index].nationalNumber), 'India and international phones are saved as E.164 with separate country and national number fields');
+  const persistedPhoneFields = await pool.query('SELECT country_code,national_number,country_iso,phone FROM customers WHERE id=ANY($1::text[]) ORDER BY id', [countryCustomers.map((customer) => customer.id)]);
+  check(persistedPhoneFields.rowCount === 2 && persistedPhoneFields.rows.some((row) => row.country_iso === 'IN' && row.phone === '+919000000001') && persistedPhoneFields.rows.some((row) => row.country_iso === 'AE' && row.phone === '+971501234567'), 'PostgreSQL retains both international calling codes without duplicating them in the national number');
+
   const replay = await api('/api/masters/customers', { method: 'POST', body: JSON.stringify({ data: mainPayload, createToken }) });
   check(replay.status === 200 && replay.body.idempotentReplay === true, 'Replaying a create token is idempotent');
 

@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ClipboardList, FileText, ReceiptText, ClipboardCheck, Settings2, Truck, CircleDollarSign } from 'lucide-react';
 import { getFullProjectData } from '../utils/projectTracker.js';
+import { hasPermission } from '../utils/permissions.js';
 
 const STAGES = [
   { key: 'enquiry', label: 'Enquiry', icon: ClipboardList, route: '/project-request' },
@@ -94,6 +95,7 @@ const WorkflowNavigator = ({ projectId, currentStage, sourceDocument = null }) =
       exists: Boolean(deliveryChallan || dcNumber),
       ref: dcNumber || deliveryChallan?.dcDetails?.dcNumber || '',
       onClick: () => {
+        if (!hasPermission('delivery.view')) return;
         if (deliveryChallan) {
           navigate('/delivery-challan', { state: { viewChallan: deliveryChallan } });
         } else {

@@ -10,10 +10,14 @@ export const getEligibleDeliveryChallanSalesOrders = (orders, projectId = '') =>
     const status = String(order?.status || payload.soDetails?.orderStatus || '').trim().toLowerCase();
     const deleted = Boolean(order?.deleted_at || order?.deletedAt || order?.isDeleted || order?.deleted);
     const orderProjectId = String(payload.soDetails?.projectId || order?.projectId || '').trim().toUpperCase();
+    const eligibleItems = Array.isArray(payload.items)
+      ? payload.items.some((item) => Number(item.eligibleQuantity ?? item.quantity) > 0)
+      : false;
     return getDeliveryChallanSalesOrderReference(order) &&
       !deleted &&
       status !== 'cancelled' &&
       status !== 'canceled' &&
+      status !== 'closed' && eligibleItems &&
       (!selectedProjectId || orderProjectId === selectedProjectId);
   });
 };
@@ -38,6 +42,20 @@ export const getDeliveryChallanSalesOrderFormData = (order) => {
     },
     customerDetails: Object.keys(customer).length ? normalizeCustomerDetails(customer) : null,
     companyDetails: payload.companyDetails || null,
-    items: Array.isArray(payload.items) ? payload.items : []
+    items: (Array.isArray(payload.items) ? payload.items : []).map((item, index) => {
+      const eligibleQuantity = Number(item.eligibleQuantity ?? item.quantity) || 0;
+      return {
+        ...item,
+        lineNumber: Number(item.lineNumber ?? item.salesOrderLineNumber) || index + 1,
+        salesOrderLineNumber: Number(item.salesOrderLineNumber ?? item.lineNumber) || index + 1,
+        itemPartNo: String(item.itemPartNo || item.item_part_no || item.partNumber || item.partNo || item.itemCode || item.materialCode || '').trim(),
+        description: String(item.description || item.itemDescription || item.itemName || '').trim(),
+        drawingNo: String(item.drawingNo || item.drawingNumber || '').trim(),
+        hsnSac: String(item.hsnSac || item.hsnCode || item.hsn || '').trim(),
+        orderQuantity: Number(item.orderQuantity ?? item.quantity) || 0,
+        eligibleQuantity,
+        quantity: eligibleQuantity
+      };
+    })
   };
 };

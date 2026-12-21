@@ -8,6 +8,7 @@ import { listQuotations } from '../services/quotationApi.js';
 import { getCustomerPurchaseOrders } from '../services/customerPurchaseOrderApi.js';
 import { listDeliveryChallans } from '../services/deliveryChallanApi.js';
 import { getStateFromGstin } from '../constants/gstStateCodes.js';
+import { formatCustomerPhone } from '../../shared/customerPhone.js';
 
 /*
  * Project lifecycle reads are PostgreSQL-authoritative. The arrays below are
@@ -22,6 +23,7 @@ let authorityEnquiries = [];
 let authorityQuotations = [];
 let authorityCustomerPOs = [];
 let authorityDeliveryChallans = [];
+const asArray = (value) => Array.isArray(value) ? value : [];
 
 export const setProjectAuthorityData = (data = {}) => {
   authoritySalesOrders = Array.isArray(data.salesOrders) ? data.salesOrders : [];
@@ -134,7 +136,12 @@ const resolveLinkedJobCard = ({ jobCards, invoice, deliveryChallan, projectId, s
     return Boolean(projectMatches || orderMatches);
   });
 
-  const invoiceItems = [...(invoice?.payload?.items || []), ...(deliveryChallan?.payload?.items || [])];
+  // Database/business fields such as a line quantity can be numeric. Only the
+  // payload `items` fields are iterable when they are actual arrays.
+  const invoiceItems = [
+    ...asArray(invoice?.payload?.items),
+    ...asArray(deliveryChallan?.payload?.items)
+  ];
   const itemMatches = candidates.filter((jc) => invoiceItems.some((item) =>
     (normalizeReference(item.drawingNo || item.drawingNumber) && normalizeReference(item.drawingNo || item.drawingNumber) === normalizeReference(jc.drawingNumber)) ||
     (normalizeReference(item.itemName || item.materialName) && normalizeReference(item.itemName || item.materialName) === normalizeReference(jc.partName)) ||
@@ -214,7 +221,7 @@ export const getAllProjectsSummary = () => {
       email: enriched.email,
       gstin: enriched.gstin,
       vendorCode: enriched.vendorCode,
-      items: pr.items || [],
+      items: asArray(pr.items),
       quotationRef: '',
       customerPoNumber: '',
       customerPoDate: '',
@@ -317,7 +324,7 @@ export const getAllProjectsSummary = () => {
           email: enriched.email,
           gstin: enriched.gstin,
           vendorCode: enriched.vendorCode,
-          items: lpo.items?.map((it, idx) => ({
+          items: asArray(lpo.items).map((it) => ({
             itemCode: 'N/A (Pre-ERP)',
             itemName: it.itemDescription || '',
             drawingNo: it.drawingNo || '-',
@@ -378,11 +385,7 @@ export const getFullProjectData = (projectId, sourceDocument = null) => {
   const leg = Array.isArray(legacyPOData) ? legacyPOData.find((l) => l.projectId?.trim().toUpperCase() === cleanId) : null;
 
   // Line items extraction priority: SO -> Customer PO -> Quotation -> Project Request -> Legacy PO
-  const items =
-    so?.payload?.items ||
-    cpo?.payload?.items ||
-    q?.payload?.items ||
-    pr?.items?.map((it) => ({
+  const projectRequestItems = Array.isArray(pr?.items) ? pr.items.map((it) => ({
       itemCode: it.drawingNo ? `PRAG-${it.drawingNo.replace(/[^a-zA-Z0-9]/g, '')}` : 'PRAG-001',
       itemName: it.itemName || '',
       drawingNo: it.drawingNo || '',
@@ -394,8 +397,8 @@ export const getFullProjectData = (projectId, sourceDocument = null) => {
       unit: it.unit || 'Nos',
       unitPrice: 0,
       gst: '18'
-    })) ||
-    leg?.items?.map((it, idx) => ({
+    })) : null;
+  const legacyItems = Array.isArray(leg?.items) ? leg.items.map((it) => ({
       itemCode: 'N/A (Pre-ERP)',
       itemName: it.itemDescription || '',
       drawingNo: it.drawingNo || '-',
@@ -405,8 +408,9 @@ export const getFullProjectData = (projectId, sourceDocument = null) => {
       unit: 'Nos',
       hsnSac: '8483',
       gst: '0'
-    })) ||
-    [];
+    })) : null;
+  const items = [so?.payload?.items, cpo?.payload?.items, q?.payload?.items, projectRequestItems, legacyItems]
+    .find(Array.isArray) || [];
 
   const rawCustName = pr?.customerName || q?.payload?.customerDetails?.customerName || so?.payload?.customerDetails?.customerName || leg?.customerName || '';
   const rawCompName = pr?.companyName || q?.payload?.customerDetails?.companyName || so?.payload?.customerDetails?.companyName || leg?.customerName || '';
@@ -426,11 +430,16 @@ export const getFullProjectData = (projectId, sourceDocument = null) => {
   const projectState = pr?.state || q?.payload?.customerDetails?.state ||
     cpo?.payload?.customerDetails?.state || so?.payload?.customerDetails?.state ||
     dc?.payload?.customerDetails?.state || inv?.payload?.customerDetails?.state || '';
+  const sourcePhone = [pr, q?.payload?.customerDetails, so?.payload?.customerDetails]
+    .find((details) => details && (details.contactNumber || details.phone)) || {};
   const customerDetails = {
     customerName: enriched.customerName || rawCustName,
     companyName: enriched.companyName || rawCompName,
     address: enriched.address || 'Verified Customer (Archives)',
-    contactNumber: enriched.contactNumber || '',
+    contactNumber: formatCustomerPhone({ ...sourcePhone, contactNumber: enriched.contactNumber || sourcePhone.contactNumber || sourcePhone.phone }),
+    countryCode: sourcePhone.countryCode || sourcePhone.country_code || '',
+    nationalNumber: sourcePhone.nationalNumber || sourcePhone.national_number || '',
+    countryIso: sourcePhone.countryIso || sourcePhone.country_iso || '',
     email: enriched.email || '',
     gstNumber: enriched.gstNumber || '',
     vendorCode: enriched.vendorCode || '',

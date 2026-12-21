@@ -11,7 +11,12 @@ const ProjectIdAutocomplete = ({
   autoLinkMsg = '',
   disabled = false,
   excludeLegacy = true,
-  source = 'projectLifecycle'
+  source = 'projectLifecycle',
+  projectOptions = null,
+  projectOptionsLoading = false,
+  projectOptionsError = '',
+  projectDirectoryTitle = 'Master Projects Directory',
+  resolveProjectData = null
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [allProjects, setAllProjects] = useState([]);
@@ -21,12 +26,17 @@ const ProjectIdAutocomplete = ({
   const containerRef = useRef(null);
   const inputRef = useRef(null);
   const enquirySource = source === 'customerEnquiries';
+  const suppliedProjects = Array.isArray(projectOptions);
 
   // The quotation form uses PostgreSQL Customer Enquiries directly; other
   // workflows retain the existing cross-module project directory.
   useEffect(() => {
     let active = true;
-    if (enquirySource) {
+    if (suppliedProjects) {
+      setAllProjects(projectOptions);
+      setProjectLoading(projectOptionsLoading);
+      setProjectLoadError(projectOptionsError);
+    } else if (enquirySource) {
       setProjectLoading(true);
       setProjectLoadError('');
       listEnquiries()
@@ -52,7 +62,7 @@ const ProjectIdAutocomplete = ({
       }
     }
     return () => { active = false; };
-  }, [enquirySource]);
+  }, [enquirySource, suppliedProjects, projectOptions, projectOptionsLoading, projectOptionsError]);
 
   // Filter projects based on input query
   const filteredProjects = useMemo(() => {
@@ -71,11 +81,13 @@ const ProjectIdAutocomplete = ({
         const matchId = String(p.projectId || '').toLowerCase().includes(q);
         const matchCustomer = String(p.customerName || '').toLowerCase().includes(q);
         const matchCompany = String(p.companyName || '').toLowerCase().includes(q);
+        const matchProjectName = String(p.projectName || '').toLowerCase().includes(q);
+        const matchSalesOrder = String(p.salesOrderNumber || '').toLowerCase().includes(q);
         const matchPo = String(p.customerPoNumber || '').toLowerCase().includes(q);
         const matchQuote = String(p.quotationRef || '').toLowerCase().includes(q);
         const matchStatus = String(p.status || '').toLowerCase().includes(q);
         const matchFy = String(p.fyLabel || '').toLowerCase().includes(q);
-        return matchId || matchCustomer || matchCompany || matchPo || matchQuote || matchStatus || matchFy;
+        return matchId || matchProjectName || matchCustomer || matchCompany || matchSalesOrder || matchPo || matchQuote || matchStatus || matchFy;
       })
       .slice(0, 50);
   }, [allProjects, value, excludeLegacy, enquirySource]);
@@ -96,7 +108,9 @@ const ProjectIdAutocomplete = ({
     const pid = project.projectId;
     if (onChange) onChange(pid);
 
-    const fullData = enquirySource
+    const fullData = resolveProjectData
+      ? resolveProjectData(pid, project)
+      : enquirySource
       ? { customerDetails: project.customerDetails, items: project.items }
       : getFullProjectData(pid);
     if (onSelectProject) {
@@ -119,7 +133,9 @@ const ProjectIdAutocomplete = ({
         return String(p.projectId || '').toLowerCase() === val.trim().toLowerCase();
       });
       if (match) {
-        const fullData = enquirySource
+        const fullData = resolveProjectData
+          ? resolveProjectData(match.projectId, match)
+          : enquirySource
           ? { customerDetails: match.customerDetails, items: match.items }
           : getFullProjectData(match.projectId);
         if (onSelectProject) {
@@ -282,19 +298,19 @@ const ProjectIdAutocomplete = ({
               alignItems: 'center'
             }}
           >
-            <span>{enquirySource ? 'Customer Enquiry Project IDs' : 'Master Projects Directory'} ({filteredProjects.length} matches)</span>
+            <span>{enquirySource ? 'Customer Enquiry Project IDs' : projectDirectoryTitle} ({filteredProjects.length} matches)</span>
             <span style={{ fontSize: '10px', color: '#94a3b8' }}>
               Click or Press Enter to {enquirySource ? 'select' : 'link'}
             </span>
           </div>
 
-          {enquirySource && projectLoading ? (
+          {projectLoading ? (
             <div role="status" style={{ padding: '16px 12px', textAlign: 'center', fontSize: '12px', color: '#64748b' }}>
-              Loading Customer Enquiry Project IDs...
+              Loading Project IDs...
             </div>
-          ) : enquirySource && projectLoadError ? (
+          ) : projectLoadError ? (
             <div role="alert" style={{ padding: '16px 12px', textAlign: 'center', fontSize: '12px', color: '#b91c1c' }}>
-              Could not load Customer Enquiry Project IDs: {projectLoadError}
+              Could not load Project IDs: {projectLoadError}
             </div>
           ) : filteredProjects.length > 0 ? (
             filteredProjects.map((proj, idx) => {
@@ -348,7 +364,7 @@ const ProjectIdAutocomplete = ({
 
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px' }}>
                     <span style={{ fontWeight: '600', color: '#1e293b' }}>
-                      {proj.companyName || proj.customerName || 'Direct Customer'}
+                      {proj.projectName ? `${proj.projectName} · ` : ''}{proj.companyName || proj.customerName || 'Direct Customer'}
                       {proj.customerName && proj.companyName && proj.customerName !== proj.companyName
                         ? ` (${proj.customerName})`
                         : ''}

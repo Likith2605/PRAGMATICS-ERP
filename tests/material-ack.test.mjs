@@ -22,6 +22,7 @@ import assert from 'node:assert/strict';
 
 /* ------------------------------- localStorage shim ------------------------------- */
 const mem = new Map();
+const auditRequests = [];
 globalThis.localStorage = {
   getItem: (k) => (mem.has(String(k)) ? mem.get(String(k)) : null),
   setItem: (k, v) => mem.set(String(k), String(v)),
@@ -31,6 +32,11 @@ globalThis.localStorage = {
   get length() {
     return mem.size;
   }
+};
+globalThis.fetch = async (url, options = {}) => {
+  if (!String(url).endsWith('/store/audit')) throw new Error(`Unexpected API request: ${url}`);
+  auditRequests.push(JSON.parse(options.body));
+  return { ok: true, json: async () => ({ record: {} }) };
 };
 
 const S = await import('../src/utils/storeService.js');
@@ -98,9 +104,8 @@ const loginAs = (department, roleKey, name) => {
 const ls = (key, fallback) => JSON.parse(localStorage.getItem(key) ?? JSON.stringify(fallback));
 const materialRequests = () => ls('materialRequests', []);
 const notifications = () => ls('notifications', []);
-const auditLog = () => ls('storeAuditLog', []);
 const indents = () => ls('purchaseIndents', []);
-const setInventory = (list) => localStorage.setItem('inventoryItems', JSON.stringify(list));
+const setInventory = (list) => S.saveInventoryItems(list);
 
 const setQty = (code, currentQty, reservedQty = 0) => {
   const inv = ls('inventoryItems', []);
@@ -478,11 +483,10 @@ check(prodRow.lastAcknowledgedAt !== '', 'production summary exposes last acknow
 /* ==================== audit trail ==================== */
 section('Rule 11 — audit history maintained');
 
-const audit = auditLog();
 check(
-  audit.some((e) => e.action === 'MATERIAL ACKNOWLEDGED'),
+  auditRequests.some((e) => e.action === 'MATERIAL ACKNOWLEDGED'),
   'acknowledgement recorded in the audit log',
-  audit.map((e) => e.action).join(',')
+  auditRequests.map((e) => e.action).join(',')
 );
 
 /* --------------------------------- summary --------------------------------- */

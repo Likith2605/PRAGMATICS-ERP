@@ -1,11 +1,14 @@
 ﻿import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { FileText } from 'lucide-react';
+import * as XLSX from 'xlsx';
 import { calculateGSTAmount, calculateLineAmount, calculateTotals } from '../utils/calculations.js';
 import { CURRENCIES, amountInWords as wordsFor, convertToINR, getCurrency, isForeignCurrency, money } from '../utils/currency.js';
 import { generateQuotationPDF } from '../services/pdfGenerator.js';
 import QuotationPreview from './QuotationPreview.jsx';
-import { getQuotationTemplates, getTemplateColumns } from '../utils/quotationTemplates.js';
+import { getTemplateColumns, getTemplateConfig } from '../utils/quotationTemplates.js';
+import QuantityPricingEntryTable from './QuantityPricingEntryTable.jsx';
+import QuotationTemplateManager from './QuotationTemplateManager.jsx';
 import { getCompanyLegalName, getCompanyProfile } from '../utils/companyBranding.js';
 import { getNextSequentialNumber } from '../utils/sequenceGenerator.js';
 import ProjectIdAutocomplete from './ProjectIdAutocomplete.jsx';
@@ -15,17 +18,27 @@ import { getBOMs } from '../utils/storeService.js';
 import AddableSelect from './AddableSelect.jsx';
 import { DEFAULT_UNITS } from '../utils/addableMasters.js';
 import { listInventoryItemLookup } from '../services/inventoryApi.js';
-import { createQuotation, reserveNextQuotationNumber, updateQuotation } from '../services/quotationApi.js';
+import { createQuotation, listQuotationTemplates, reserveNextQuotationNumber, updateQuotation, updateQuotationTemplate } from '../services/quotationApi.js';
 import { EMPTY_CUSTOMER_DETAILS, normalizeCustomerDetails } from '../utils/customerDetails.js';
+import { normalizeQuotationItems } from '../utils/quotationItems.js';
+import { mapQuotationExcelRows, QUOTATION_EXCEL_COLUMNS } from '../utils/quotationExcelImport.js';
+import { validateQuantityTiers } from '../utils/quotationPricing.js';
+import { toSerializableQuotationPayload } from '../utils/quotationSerialization.js';
+import CountryCodePhoneInput from './CountryCodePhoneInput.jsx';
+import { formatCustomerPhone } from '../../shared/customerPhone.js';
 
 const emptyItem = {
+  partNumber: '',
   itemName: '',
   hsnSac: '',
   quantity: '',
   unit: 'Nos',
   unitPrice: '',
-  gst: '18'
+  gst: '18',
+  tierPrices: {}
 };
+
+const OPTIONAL_QUOTATION_ITEM_FIELDS = new Set(['itemName', 'quantity', 'unitPrice']);
 
 const growTextarea = (el) => {
   if (!el || typeof el.scrollHeight !== 'number') return;
@@ -88,6 +101,9 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
   const [isAddTemplateOpen, setIsAddTemplateOpen] = useState(false);
   const [newTemplateName, setNewTemplateName] = useState('');
   const [newTemplateContent, setNewTemplateContent] = useState('');
+  const [templateLoading, setTemplateLoading] = useState(true);
+  const [templateLoadError, setTemplateLoadError] = useState('');
+  const [templateManagerOpen, setTemplateManagerOpen] = useState(false);
   const [companyDetails, setCompanyDetails] = useState(() => {
     const profile = getCompanyProfile();
     return initialData?.companyDetails || {
@@ -110,8 +126,11 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
 
   const [quotationDetails, setQuotationDetails] = useState(() => ({
     quotationTemplate: initialData?.quotationDetails?.quotationTemplate || '',
+    templateVersion: initialData?.quotationDetails?.templateVersion || 0,
+    templateSnapshot: initialData?.quotationDetails?.templateSnapshot || null,
     quotationNumber: initialData?.quotationDetails?.quotationNumber || '',
     quotationDate: initialData?.quotationDetails?.quotationDate || initialData?.quotationDetails?.date || new Date().toISOString().slice(0, 10),
+    validUntil: initialData?.quotationDetails?.validUntil || '',
     projectId: initialData?.quotationDetails?.projectId || '',
     bomId: initialData?.quotationDetails?.bomId || '',
     placeOfSupply: initialData?.quotationDetails?.placeOfSupply || '',
@@ -136,18 +155,56 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
   const handleConfirmTemplate = (template) => {
     setQuotationDetails((prev) => ({
       ...prev,
-      quotationTemplate: template.id
+      quotationTemplate: template.id,
+      templateVersion: template.version,
+      templateSnapshot: template.config,
+      termsAndConditions: prev.termsAndConditions || template.config?.termsAndConditions || ''
     }));
     setIsTemplateConfirmed(true);
     setTemplateConfirmModal(null);
   };
 
-  const [quotationTemplates, setQuotationTemplates] = useState(getQuotationTemplates());
-  const [showAddQuotationTemplate, setShowAddQuotationTemplate] = useState(false);
-  const [newQuotationTemplateName, setNewQuotationTemplateName] = useState('');
-  const [newQuotationTemplateFields, setNewQuotationTemplateFields] = useState([{ label: '', type: 'text' }]);
+  const [quotationTemplates, setQuotationTemplates] = useState([]);
+  const selectableQuotationTemplates = quotationTemplates.filter((template) => template.active);
+  const selectedTemplateRecord = quotationTemplates.find((template) => template.id === quotationDetails.quotationTemplate);
+  const templateConfig = getTemplateConfig(
+    quotationDetails.templateSnapshot || selectedTemplateRecord,
+    quotationTemplates
+  );
+  const isQuantityBasedTemplate = templateConfig?.templateType === 'quantity_based';
 
-  const [items, setItems] = useState(() => (initialData?.items && initialData.items.length > 0 ? initialData.items : [{ ...emptyItem }]));
+  useEffect(() => {
+    let active = true;
+    setTemplateLoading(true);
+    listQuotationTemplates()
+      .then((templates) => {
+        if (!active) return;
+        setQuotationTemplates(templates);
+        setTemplateLoadError('');
+      })
+      .catch((error) => {
+        if (active) setTemplateLoadError(`Could not load quotation templates from PostgreSQL: ${error.message}`);
+      })
+      .finally(() => {
+        if (active) setTemplateLoading(false);
+      });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+      if (quotationDetails.templateSnapshot || !selectedTemplateRecord?.config) return;
+      setQuotationDetails((current) => current.templateSnapshot ? current : {
+        ...current,
+        templateVersion: selectedTemplateRecord.version,
+        templateSnapshot: selectedTemplateRecord.config
+      });
+  }, [quotationDetails.templateSnapshot, selectedTemplateRecord]);
+
+  const [items, setItems] = useState(() => (initialData?.items && initialData.items.length > 0
+    ? normalizeQuotationItems(initialData.items, initialData.quotationDetails?.quotationTemplate)
+    : [{ ...emptyItem }]));
+  const [quotationExcelPreview, setQuotationExcelPreview] = useState(null);
+  const [quotationExcelMessage, setQuotationExcelMessage] = useState('');
   const [quotationMachineEquipmentItems, setQuotationMachineEquipmentItems] = useState([]);
   const [quotationMachineItemsLoading, setQuotationMachineItemsLoading] = useState(false);
   const [quotationMachineItemsError, setQuotationMachineItemsError] = useState('');
@@ -164,6 +221,7 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
           ...initialData.quotationDetails,
           quotationNumber: initialData.quotationDetails.quotationNumber || '',
           quotationDate: initialData.quotationDetails.quotationDate || initialData.quotationDetails.date || new Date().toISOString().slice(0, 10),
+          validUntil: initialData.quotationDetails.validUntil || '',
           currency: initialData.quotationDetails.currency || 'INR',
           exchangeRate: initialData.quotationDetails.exchangeRate ?? '',
           rateDate: initialData.quotationDetails.rateDate || '',
@@ -179,7 +237,9 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
           }
         }
       }
-      if (initialData.items && initialData.items.length > 0) setItems(initialData.items);
+      if (initialData.items && initialData.items.length > 0) {
+        setItems(normalizeQuotationItems(initialData.items, initialData.quotationDetails?.quotationTemplate));
+      }
       if (initialData.fromProjectRequest && initialData.quotationDetails?.projectId) {
         handleProjectLookup(initialData.quotationDetails.projectId, {
           customerDetails: initialData.customerDetails || {},
@@ -194,24 +254,66 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
   const [availableBOMs, setAvailableBOMs] = useState([]);
 
   useEffect(() => {
-    if (quotationDetails.quotationTemplate !== 'machine_equipment') return undefined;
+    if (quotationDetails.quotationTemplate !== 'machine_equipment' && !isQuantityBasedTemplate) return undefined;
     let active = true;
     setQuotationMachineItemsLoading(true);
     setQuotationMachineItemsError('');
     listInventoryItemLookup()
       .then((records) => { if (active) setQuotationMachineEquipmentItems(records); })
       .catch((error) => {
-        if (active) setQuotationMachineItemsError(error.message || 'Inventory Item Master could not be loaded for quotation sub-parts.');
+        if (active) setQuotationMachineItemsError(error.message || 'Inventory Item Master could not be loaded.');
       })
       .finally(() => { if (active) setQuotationMachineItemsLoading(false); });
     return () => { active = false; };
-  }, [quotationDetails.quotationTemplate, quotationMachineItemsReload]);
+  }, [quotationDetails.quotationTemplate, isQuantityBasedTemplate, quotationMachineItemsReload]);
 
   const quotationMachineItemOptions = useMemo(() => quotationMachineEquipmentItems.map((item) => ({
     value: String(item.itemCode),
     label: `${item.itemCode} — ${item.itemName}`,
     hint: [item.description, item.category, item.specification].filter(Boolean).join(' · ')
   })), [quotationMachineEquipmentItems]);
+
+  const handleTemplateSaved = (savedTemplate) => {
+    setQuotationTemplates((current) => [
+      savedTemplate,
+      ...current.filter((template) => template.id !== savedTemplate.id)
+    ]);
+  };
+
+  const persistQuantityTiers = async (quantityTiers) => {
+    const currentTemplate = quotationTemplates.find((template) => template.id === quotationDetails.quotationTemplate);
+    const baseSnapshot = quotationDetails.templateSnapshot || selectedTemplateRecord?.config || currentTemplate?.config;
+    if (!baseSnapshot) throw new Error('The active quotation template was not loaded.');
+    const snapshot = { ...baseSnapshot, quantityTiers };
+    setQuotationDetails((current) => ({
+      ...current,
+      templateSnapshot: snapshot
+    }));
+    return snapshot;
+  };
+
+  const handleAddQuantityTier = async (updatedTiers) => {
+    const validation = validateQuantityTiers(updatedTiers);
+    if (validation) throw new Error(validation);
+    await persistQuantityTiers(updatedTiers);
+  };
+
+  const handleRemoveQuantityTier = async (tier, updatedTiers) => {
+    const validation = validateQuantityTiers(updatedTiers);
+    if (validation) throw new Error(validation);
+    await persistQuantityTiers(updatedTiers);
+    setItems((current) => current.map((item) => {
+      const tierPrices = { ...(item.tierPrices || {}) };
+      delete tierPrices[tier.id];
+      return { ...item, tierPrices };
+    }));
+  };
+
+  const handleUpdateQuantityTier = async (_tier, updatedTiers) => {
+    const validation = validateQuantityTiers(updatedTiers);
+    if (validation) throw new Error(validation);
+    await persistQuantityTiers(updatedTiers);
+  };
 
   const handleProjectLookup = (pid, directData) => {
     setQuotationDetails((prev) => ({ ...prev, projectId: pid }));
@@ -237,6 +339,9 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
           companyName: sourceCustomerDetails.companyName || prev.companyName,
           address: sourceCustomerDetails.address || prev.address,
           contactNumber: sourceCustomerDetails.contactNumber || prev.contactNumber,
+          countryCode: sourceCustomerDetails.countryCode || prev.countryCode,
+          nationalNumber: sourceCustomerDetails.nationalNumber || prev.nationalNumber,
+          countryIso: sourceCustomerDetails.countryIso || prev.countryIso,
           email: sourceCustomerDetails.email || prev.email,
           gstNumber: sourceCustomerDetails.gstNumber || prev.gstNumber,
           state: sourceCustomerDetails.state || prev.state
@@ -267,7 +372,7 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
               gst: '18',
               notes: projItem.notes || ''
             };
-            if (projItem.drawingNo) qItem.drawingNo = projItem.drawingNo;
+            qItem.partNumber = projItem.partNumber || projItem.drawingNo || '';
             if (projItem.drawingFileId) qItem.drawingFileId = projItem.drawingFileId;
             if (projItem.drawingFileName) qItem.drawingFileName = projItem.drawingFileName;
             return qItem;
@@ -324,7 +429,7 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
         unit: bomItem.unit || 'Nos',
         unitPrice: bomItem.unitPrice || '',
         gst: '18',
-        drawingNo: bom.drawingNumber || '',
+        partNumber: bomItem.partNumber || bom.drawingNumber || '',
         bomMaterialId: bomItem.materialId || '',
         bomGrade: bomItem.grade || '',
         bomSpec: bomItem.spec || '',
@@ -453,50 +558,6 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
     setTermsMessage(`${newTemplate.name} saved.`);
   };
 
-  const handleAddQuotationTemplateField = () => {
-    setNewQuotationTemplateFields([...newQuotationTemplateFields, { label: '', type: 'text' }]);
-  };
-
-  const handleQuotationTemplateFieldChange = (index, key, value) => {
-    const newFields = [...newQuotationTemplateFields];
-    newFields[index][key] = value;
-    setNewQuotationTemplateFields(newFields);
-  };
-
-  const handleRemoveQuotationTemplateField = (index) => {
-    setNewQuotationTemplateFields(newQuotationTemplateFields.filter((_, i) => i !== index));
-  };
-
-  const handleSaveQuotationTemplate = () => {
-    if (!newQuotationTemplateName.trim()) return alert("Template name is required");
-    
-    const validFields = newQuotationTemplateFields.filter(f => f.label.trim());
-    const id = newQuotationTemplateName.toLowerCase().replace(/[^a-z0-9]+/g, '_');
-    
-    const columns = [
-      { id: 'itemName', label: 'Item Name', type: 'text', main: true },
-      ...validFields.map(f => ({
-        id: f.label.toLowerCase().replace(/[^a-z0-9]+/g, '_'),
-        label: f.label.trim(),
-        type: f.type,
-        secondary: true
-      }))
-    ];
-
-    const newTemplate = { id, label: newQuotationTemplateName.trim(), columns };
-    
-    const existingCustom = JSON.parse(localStorage.getItem('customQuotationTemplates')) || [];
-    existingCustom.push(newTemplate);
-    localStorage.setItem('customQuotationTemplates', JSON.stringify(existingCustom));
-    
-    const updated = getQuotationTemplates();
-    setQuotationTemplates(updated);
-    setQuotationDetails(prev => ({ ...prev, quotationTemplate: id }));
-    setShowAddQuotationTemplate(false);
-    setNewQuotationTemplateName('');
-    setNewQuotationTemplateFields([{ label: '', type: 'text' }]);
-  };
-
   const handleAddTemplate = (event) => {
     if (event) {
       event.preventDefault();
@@ -579,8 +640,88 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
     });
   };
 
-  const addItem = () => {
-    setItems((prev) => [...prev, { ...emptyItem }]);
+  const addItem = (item = { ...emptyItem }) => {
+    setItems((prev) => [...prev, item]);
+  };
+
+  const selectQuantityInventoryItem = (index, itemCode) => {
+    const selected = quotationMachineEquipmentItems.find((item) => String(item.itemCode) === String(itemCode));
+    if (!selected) {
+      setItems((previous) => {
+        const next = [...previous];
+        next[index] = {
+          ...next[index],
+          inventoryItemCode: '',
+          partNumber: String(itemCode || '').trim(),
+          inventoryItemId: null,
+          inventoryItemSnapshot: null
+        };
+        return next;
+      });
+      return;
+    }
+    setItems((previous) => {
+      const next = [...previous];
+      next[index] = {
+        ...next[index],
+        inventoryItemCode: selected.itemCode,
+        partNumber: selected.itemCode,
+        itemName: selected.itemName || selected.description || next[index]?.itemName || '',
+        unit: selected.unit || next[index]?.unit || 'Nos',
+        hsnSac: selected.hsnSac || next[index]?.hsnSac || ''
+      };
+      return next;
+    });
+  };
+
+  const handleQuotationExcelFileChange = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setQuotationExcelMessage('');
+    setQuotationExcelPreview(null);
+    try {
+      const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: true, raw: false });
+      const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
+      if (!firstSheet) throw new Error('The workbook has no worksheet.');
+      const rows = XLSX.utils.sheet_to_json(firstSheet, { header: 1, defval: '', raw: false });
+      const result = mapQuotationExcelRows(rows);
+      if (result.message) {
+        setQuotationExcelMessage(result.message);
+        return;
+      }
+      setQuotationExcelPreview({ fileName: file.name, ...result });
+    } catch (error) {
+      setQuotationExcelMessage(`Could not read the quotation workbook: ${error.message}`);
+    }
+  };
+
+  const handleDownloadQuotationExcelTemplate = () => {
+    const workbook = XLSX.utils.book_new();
+    const sheet = XLSX.utils.aoa_to_sheet([QUOTATION_EXCEL_COLUMNS]);
+    sheet['!cols'] = [22, 38, 14, 12, 12, 16, 12, 16].map((wch) => ({ wch }));
+    XLSX.utils.book_append_sheet(workbook, sheet, 'Quotation Items');
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([
+      ['Quotation item import'],
+      ['Item Description, Qty, and Price values may be left blank.'],
+      ['Legacy Drawing No. and Drawing Number columns are imported as Item / Part No.'],
+      ['Imported amounts are recalculated using the quotation quantity, price, discount, and tax rules.']
+    ]), 'Instructions');
+    XLSX.writeFile(workbook, 'quotation-items-import-template.xlsx');
+  };
+
+  const handleImportQuotationExcelItems = () => {
+    if (!quotationExcelPreview || quotationExcelPreview.errors.length) return;
+    setItems((current) => {
+      const isBlank = current.length === 1 && !Object.entries(current[0] || {}).some(([field, value]) => {
+        if ((field === 'unit' && value === 'Nos') || (field === 'gst' && String(value) === '18')) return false;
+        if (Array.isArray(value)) return value.length > 0;
+        return String(value ?? '').trim() !== '';
+      });
+      return [...(isBlank ? [] : current), ...quotationExcelPreview.items];
+    });
+    setQuotationExcelMessage(`${quotationExcelPreview.items.length} quotation item(s) added from ${quotationExcelPreview.fileName}.`);
+    setQuotationExcelPreview(null);
   };
 
   const deleteItem = (index) => setItems((prev) => prev.filter((_, rowIndex) => rowIndex !== index));
@@ -593,8 +734,33 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
       const subParts = Array.isArray(current.subParts) ? current.subParts : [];
       next[itemIndex] = {
         ...current,
-        subParts: [...subParts, { quantity: 1 }]
+        subParts: [...subParts, { entryMode: 'inventory', inventoryItemCode: '', inventoryItemName: '', quantity: 1, unit: '' }]
       };
+      return next;
+    });
+  };
+
+  const setSubPartMode = (itemIndex, subIndex, entryMode) => {
+    setItems((prev) => {
+      const next = [...prev];
+      const current = next[itemIndex] || {};
+      const subParts = Array.isArray(current.subParts) ? [...current.subParts] : [];
+      const existing = subParts[subIndex] || {};
+      if (entryMode === 'manual') {
+        subParts[subIndex] = {
+          ...existing,
+          entryMode,
+          subPartName: existing.subPartName || existing.inventoryItemName || existing.description || '',
+          partNumber: existing.partNumber || existing.inventoryItemCode || '',
+          inventoryItemCode: '',
+          inventoryItemName: '',
+          inventoryItemId: null,
+          inventoryItemSnapshot: null
+        };
+      } else {
+        subParts[subIndex] = { ...existing, entryMode, inventoryItemCode: '', inventoryItemName: '', inventoryItemId: null, inventoryItemSnapshot: null };
+      }
+      next[itemIndex] = { ...current, subParts };
       return next;
     });
   };
@@ -620,17 +786,21 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
       subParts[subIndex] = selected
         ? {
             ...existing,
+            entryMode: 'inventory',
+            inventoryItemId: selected.id || selected.inventoryItemId || null,
             inventoryItemCode: selected.itemCode,
             inventoryItemName: selected.itemName,
-            description: selected.description || selected.itemName,
+            description: selected.description || '',
             unit: selected.unit,
             hsnSac: selected.hsnSac,
             category: selected.category,
             specification: selected.specification,
+            subPartName: selected.itemName,
+            partNumber: selected.itemCode,
             inventoryItemSnapshot: {
               itemCode: selected.itemCode,
               itemName: selected.itemName,
-              description: selected.description || selected.itemName,
+              description: selected.description || '',
               unit: selected.unit,
               hsnSac: selected.hsnSac,
               category: selected.category,
@@ -639,6 +809,7 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
           }
         : {
             ...existing,
+            inventoryItemId: null,
             inventoryItemCode: '',
             inventoryItemName: '',
             unit: '',
@@ -663,8 +834,15 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
   };
 
   const computedItems = useMemo(
-    () =>
-      items.map((item) => {
+    () => items.map((item) => {
+        if (isQuantityBasedTemplate) {
+          return {
+            ...item,
+            gst: templateConfig?.display?.tax === false ? '0' : (item.gst ?? String(templateConfig?.tax?.defaultGst ?? 18)),
+            unit: item.unit || templateConfig?.units?.[0] || 'Nos',
+            tierPrices: item.tierPrices || {}
+          };
+        }
         const quantity = Number(item.quantity) || 0;
         const unitPrice = Number(item.unitPrice) || 0;
         const gstPercent = Number(item.gst) || 0;
@@ -678,7 +856,7 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
           gstAmount
         };
       }),
-    [items]
+    [items, isQuantityBasedTemplate, templateConfig]
   );
 
   const currencyCode = quotationDetails.currency || 'INR';
@@ -686,8 +864,10 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
   const taxMode = quotationDetails.taxMode || 'intra';
 
   const totals = useMemo(
-    () => calculateTotals(computedItems, quotationDetails.discount, taxMode),
-    [computedItems, quotationDetails.discount, taxMode]
+    () => isQuantityBasedTemplate
+      ? { subtotal: 0, discount: 0, taxableAmount: 0, totalGST: 0, cgst: 0, sgst: 0, igst: 0, taxMode, grandTotal: 0 }
+      : calculateTotals(computedItems, quotationDetails.discount, taxMode),
+    [computedItems, isQuantityBasedTemplate, quotationDetails.discount, taxMode]
   );
   const amountInWords = useMemo(() => wordsFor(totals.grandTotal, currencyCode), [totals.grandTotal, currencyCode]);
   const grandTotalINR = useMemo(
@@ -701,6 +881,7 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
       projectId: '',
       itemsError: '',
       exchangeRate: '',
+      validUntil: '',
       items: []
     };
 
@@ -716,27 +897,47 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
       nextErrors.projectId = 'Project ID is required.';
     }
 
-    if (!quotationDetails.quotationTemplate || !isTemplateConfirmed) {
-      nextErrors.quotationTemplate = 'Please select and confirm a Quotation Template.';
+    if (!quotationDetails.quotationTemplate || !isTemplateConfirmed || !templateConfig) {
+      nextErrors.quotationTemplate = templateLoadError || 'Please select and confirm a Quotation Template.';
+    }
+
+    if (quotationDetails.validUntil && quotationDetails.validUntil < quotationDetails.quotationDate) {
+      nextErrors.validUntil = 'Valid Until cannot be earlier than the Quotation Date.';
     }
 
     if (!items.length) {
       nextErrors.itemsError = 'At least one item is required.';
     }
 
-    const itemNameLabel =
-      getTemplateColumns(quotationDetails.quotationTemplate).find((col) => col.id === 'itemName')?.label || 'Item Name';
-
-    const rowErrors = items.map((item) => {
+    const rowErrors = items.map((item, index) => {
       const row = {};
-      if (!item.itemName.trim()) {
-        row.itemName = `${itemNameLabel} is required.`;
+      if (isQuantityBasedTemplate) {
+        for (const column of (templateConfig?.columns || []).filter((field) => field.required && !OPTIONAL_QUOTATION_ITEM_FIELDS.has(field.id) && !['amount', 'selectedTier'].includes(field.id))) {
+          if (!String(item?.[column.id] ?? '').trim()) row[column.id] = `${column.label} is required.`;
+        }
+        for (const tier of (templateConfig?.quantityTiers || [])) {
+          const price = item.tierPrices?.[tier.id];
+          if (price === '' || price == null || !Number.isFinite(Number(price)) || Number(price) < 0) {
+            row.tierPrices = `Enter a valid unit price for the ${tier.label} tier.`;
+            break;
+          }
+        }
+        if (templateConfig?.display?.tax !== false &&
+            (!Number.isFinite(Number(item.gst)) || Number(item.gst) < 0 || Number(item.gst) > 100)) {
+          row.gst = 'GST must be between 0 and 100.';
+        }
+      } else {
+        for (const column of (templateConfig?.columns || []).filter((field) => field.required && !OPTIONAL_QUOTATION_ITEM_FIELDS.has(field.id) && field.id !== 'amount')) {
+          if (!String(item?.[column.id] ?? '').trim()) row[column.id] = `${column.label} is required.`;
+        }
       }
-      if (!(Number(item.quantity) > 0)) {
-        row.quantity = 'Quantity must be greater than zero.';
-      }
-      if (!(Number(item.unitPrice) > 0)) {
-        row.unitPrice = 'Unit Price must be greater than zero.';
+      if (quotationDetails.quotationTemplate === 'machine_equipment') {
+        (Array.isArray(item.subParts) ? item.subParts : []).forEach((subPart, subIndex) => {
+          const isManual = subPart.entryMode === 'manual' || subPart.isManual === true;
+          if (isManual && !String(subPart.subPartName || '').trim()) row[`subPart-${subIndex}`] = `Sub Part ${subIndex + 1}: name is required.`;
+          if (!isManual && !String(subPart.inventoryItemCode || '').trim()) row[`subPart-${subIndex}`] = `Sub Part ${subIndex + 1}: select an Inventory Item Master item.`;
+          if (!(Number(subPart.quantity) > 0)) row[`subPart-${subIndex}-quantity`] = `Sub Part ${subIndex + 1}: quantity must be greater than zero.`;
+        });
       }
       return row;
     });
@@ -748,13 +949,14 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
 
     setErrors(nextErrors);
 
-    return !nextErrors.customerName && !nextErrors.projectId && !nextErrors.quotationTemplate && !nextErrors.itemsError && !nextErrors.exchangeRate;
+    return !nextErrors.customerName && !nextErrors.projectId && !nextErrors.quotationTemplate && !nextErrors.itemsError && !nextErrors.exchangeRate && !nextErrors.validUntil;
   };
 
   const navigate = useNavigate();
   const [statusMessage, setStatusMessage] = useState('');
   const [pdfMessage, setPdfMessage] = useState('');
   const [isSaving, setIsSaving] = useState(false);
+  const isSavingRef = useRef(false);
   const createToken = useRef(globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`);
 
   useEffect(() => {
@@ -766,14 +968,16 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
     return () => { active = false; };
   }, [initialData?.quotationDetails?.quotationNumber]);
 
-  const getQuotationPayload = () => ({
+  const getQuotationPayload = () => toSerializableQuotationPayload({
     companyDetails: {
       ...companyDetails
     },
     customerDetails,
     quotationDetails: {
       ...quotationDetails,
-      bomId: selectedBomId
+      bomId: selectedBomId,
+      templateVersion: quotationDetails.templateVersion || selectedTemplateRecord?.version || 0,
+      templateSnapshot: quotationDetails.templateSnapshot || selectedTemplateRecord?.config || null
     },
     termsAndConditions: quotationDetails.termsAndConditions,
     items: computedItems,
@@ -808,6 +1012,7 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
     setQuotationDetails({
       quotationNumber: '',
       quotationDate: new Date().toISOString().slice(0, 10),
+      validUntil: '',
       projectId: '',
       placeOfSupply: '',
       currency: 'INR',
@@ -822,6 +1027,7 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
       projectId: '',
       itemsError: '',
       exchangeRate: '',
+      validUntil: '',
       items: []
     });
     setStatusMessage('Form reset completed.');
@@ -864,26 +1070,31 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
   };
   const handleSubmit = async (event) => {
     event.preventDefault();
-    if (!validate() || isSaving) return;
+    if (isSavingRef.current || !validate()) return;
 
     const payload = getQuotationPayload();
     if (!payload.quotationDetails.quotationNumber) {
       setStatusMessage('Wait for PostgreSQL to reserve a quotation number before saving.');
       return;
     }
+    isSavingRef.current = true;
     setIsSaving(true);
     setStatusMessage('Saving quotation to PostgreSQL…');
     try {
       const saved = initialData?.recordVersion
         ? await updateQuotation(payload.quotationDetails.quotationNumber, payload, initialData.recordVersion)
         : await createQuotation(payload, createToken.current);
-      setStatusMessage('Quotation saved in PostgreSQL.');
-      navigate(`/quotation/preview?quotationNumber=${encodeURIComponent(saved.record.reference)}`, { state: { quotation: saved.record.payload } });
+      const successMessage = 'Quotation saved in PostgreSQL.';
+      setStatusMessage(successMessage);
+      navigate(`/quotation/preview?quotationNumber=${encodeURIComponent(saved.record.reference)}`, {
+        state: { quotation: saved.record.payload, successMessage }
+      });
     } catch (error) {
       setStatusMessage(error.status === 409
         ? `Quotation was not saved because the server reports a conflict: ${error.message}`
         : `Quotation was not saved: ${error.message}`);
     } finally {
+      isSavingRef.current = false;
       setIsSaving(false);
     }
   };
@@ -978,17 +1189,11 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
             </div>
             <div className="field-group">
               <label htmlFor="contactNumber">Contact Number</label>
-              <input
-                id="contactNumber"
-                name="contactNumber"
-                type="text"
-                value={customerDetails.contactNumber}
-                onChange={handleCustomerChange}
-                readOnly={!isAdmin() && lockedCustomerFields.contactNumber}
-                style={{
-                  background: !isAdmin() && lockedCustomerFields.contactNumber ? '#f1f5f9' : '#ffffff',
-                  cursor: !isAdmin() && lockedCustomerFields.contactNumber ? 'not-allowed' : 'text'
-                }}
+              <CountryCodePhoneInput
+                value={customerDetails}
+                onChange={(phone) => setCustomerDetails((current) => ({ ...current, ...phone, contactNumber: formatCustomerPhone(phone) }))}
+                disabled={!isAdmin() && lockedCustomerFields.contactNumber}
+                idPrefix="quotation-customer-phone"
               />
             </div>
             <div className="field-group">
@@ -1058,26 +1263,28 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
               <label style={{ fontSize: '13.5px', fontWeight: 'bold', color: '#0f172a', margin: 0 }}>
                 Quotation Template <span style={{ color: '#dc2626' }}>*</span>
               </label>
-              <button
-                type="button"
-                onClick={() => setShowAddQuotationTemplate(true)}
-                style={{
-                  fontSize: '12px',
-                  color: '#2563eb',
-                  background: '#eff6ff',
-                  border: '1px solid #bfdbfe',
-                  borderRadius: '6px',
-                  padding: '4px 10px',
-                  cursor: 'pointer',
-                  fontWeight: '600'
-                }}
-              >
-                + Add New Template
-              </button>
+              {isAdmin() && (
+                <button
+                  type="button"
+                  onClick={() => setTemplateManagerOpen(true)}
+                  style={{
+                    fontSize: '12px',
+                    color: '#2563eb',
+                    background: '#eff6ff',
+                    border: '1px solid #bfdbfe',
+                    borderRadius: '6px',
+                    padding: '4px 10px',
+                    cursor: 'pointer',
+                    fontWeight: '600'
+                  }}
+                >
+                  Manage / Add New Template
+                </button>
+              )}
             </div>
 
             <div style={{ display: 'flex', gap: '14px', flexWrap: 'wrap', alignItems: 'center' }}>
-              {quotationTemplates.map((t) => {
+              {selectableQuotationTemplates.map((t) => {
                 const isSelected = quotationDetails.quotationTemplate === t.id && isTemplateConfirmed;
                 return (
                   <label
@@ -1102,6 +1309,7 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
                       name="quotationTemplateOption"
                       value={t.id}
                       checked={quotationDetails.quotationTemplate === t.id && isTemplateConfirmed}
+                      disabled={Boolean(initialData?.recordVersion)}
                       onChange={() => handleSelectTemplate(t)}
                       style={{ cursor: 'pointer', width: '16px', height: '16px', accentColor: '#2563eb' }}
                     />
@@ -1114,8 +1322,13 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
             {isTemplateConfirmed && (
               <div style={{ marginTop: '8px', fontSize: '12.5px', color: '#16a34a', fontWeight: '600', display: 'flex', alignItems: 'center', gap: '4px' }}>
                 <span>✓ Active Template:</span>
-                <span>{quotationTemplates.find(t => t.id === quotationDetails.quotationTemplate)?.label || 'Standard Part'}</span>
+                <span>{selectedTemplateRecord?.name || selectedTemplateRecord?.label || quotationDetails.templateSnapshot?.name || 'Saved Quotation Template'}</span>
               </div>
+            )}
+            {templateLoadError && <div role="alert" className="field-hint error">{templateLoadError}</div>}
+            {templateLoading && <div role="status" className="field-hint">Loading quotation templates from PostgreSQL…</div>}
+            {!templateLoading && !templateLoadError && selectableQuotationTemplates.length === 0 && (
+              <div role="alert" className="field-hint error">No active quotation templates are configured in PostgreSQL. Ask an administrator to activate or configure a template.</div>
             )}
             {errors.quotationTemplate && (
               <div style={{ color: '#dc2626', fontSize: '12px', marginTop: '6px', fontWeight: 'bold' }}>
@@ -1144,6 +1357,18 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
                 value={quotationDetails.quotationDate}
                 onChange={handleQuotationChange}
               />
+            </div>
+            <div className="field-group">
+              <label htmlFor="validUntil">Valid Until</label>
+              <input
+                id="validUntil"
+                name="validUntil"
+                type="date"
+                min={quotationDetails.quotationDate || undefined}
+                value={quotationDetails.validUntil || ''}
+                onChange={handleQuotationChange}
+              />
+              {errors.validUntil && <div className="field-hint error">{errors.validUntil}</div>}
             </div>
             <div className="field-group">
               <label htmlFor="placeOfSupply">Place of Supply</label>
@@ -1224,7 +1449,73 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
         <div className="form-section">
           <div className="section-heading">
             <h3>Item Details</h3>
+            {!isQuantityBasedTemplate && <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+              <button type="button" className="button-secondary button-small" onClick={handleDownloadQuotationExcelTemplate}>
+                Download Excel Template
+              </button>
+              <label className="button-secondary button-small" style={{ cursor: isTemplateConfirmed ? 'pointer' : 'not-allowed', opacity: isTemplateConfirmed ? 1 : 0.5 }}>
+                Import Excel Items
+                <input
+                  type="file"
+                  accept=".xlsx,.xls,.csv"
+                  onChange={handleQuotationExcelFileChange}
+                  disabled={!isTemplateConfirmed}
+                  style={{ display: 'none' }}
+                />
+              </label>
+            </div>}
           </div>
+
+          {quotationExcelMessage && <div role="status" className="field-hint">{quotationExcelMessage}</div>}
+          {quotationExcelPreview && (
+            <div className="template-modal-backdrop" role="presentation">
+              <div className="template-modal" role="dialog" aria-modal="true" aria-labelledby="quotation-excel-preview-title" style={{ maxWidth: '1000px', width: '94vw' }}>
+                <div className="template-modal-header">
+                  <h3 id="quotation-excel-preview-title">Preview Quotation Items</h3>
+                  <button type="button" className="template-modal-close" onClick={() => setQuotationExcelPreview(null)} aria-label="Close">×</button>
+                </div>
+                <p>{quotationExcelPreview.fileName} · {quotationExcelPreview.items.length} item row(s)</p>
+                {quotationExcelPreview.errors.length > 0 && (
+                  <div role="alert" className="form-error">
+                    {quotationExcelPreview.errors.map((row) => (
+                      <div key={row.rowNumber}>Excel row {row.rowNumber}: {row.messages.join(' ')}</div>
+                    ))}
+                  </div>
+                )}
+                <div className="item-table-wrapper" style={{ maxHeight: '55vh', overflow: 'auto' }}>
+                  <table className="item-table">
+                    <thead>
+                      <tr>{QUOTATION_EXCEL_COLUMNS.map((column) => <th key={column}>{column}</th>)}<th>Validation</th></tr>
+                    </thead>
+                    <tbody>
+                      {quotationExcelPreview.items.map((item, index) => {
+                        const rowError = quotationExcelPreview.errors.find((row) => row.rowNumber === index + 2);
+                        return (
+                          <tr key={index}>
+                            <td>{item.partNumber}</td>
+                            <td>{item.itemName}</td>
+                            <td>{item.hsnSac}</td>
+                            <td>{item.quantity}</td>
+                            <td>{item.unit}</td>
+                            <td>{item.unitPrice}</td>
+                            <td>{item.gst}</td>
+                            <td>{calculateLineAmount(Number(item.quantity), Number(item.unitPrice)).toFixed(2)}</td>
+                            <td>{rowError ? rowError.messages.join(' ') : 'Ready to import'}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="template-modal-actions">
+                  <button type="button" className="button-secondary" onClick={() => setQuotationExcelPreview(null)}>Cancel</button>
+                  <button type="button" className="button-primary" onClick={handleImportQuotationExcelItems} disabled={quotationExcelPreview.errors.length > 0}>
+                    Add Items to Quotation
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
           {!isTemplateConfirmed && (
             <div style={{ background: '#fffbeb', border: '1px solid #fef08a', color: '#92400e', padding: '12px 16px', borderRadius: '8px', marginBottom: '14px', fontWeight: '500' }}>
@@ -1234,6 +1525,30 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
 
           {errors.itemsError && <div className="form-error">{errors.itemsError}</div>}
 
+          {isQuantityBasedTemplate ? (
+            <div style={{
+              opacity: isTemplateConfirmed ? 1 : 0.4,
+              pointerEvents: isTemplateConfirmed ? 'auto' : 'none',
+              filter: isTemplateConfirmed ? 'none' : 'grayscale(30%)'
+            }}>
+              <QuantityPricingEntryTable
+                items={computedItems}
+                config={templateConfig}
+                currencyCode={currencyCode}
+                errors={errors.items}
+                inventoryOptions={quotationMachineItemOptions}
+                inventoryLoading={quotationMachineItemsLoading}
+                canManageTiers={true}
+                onItemChange={handleItemFieldChange}
+                onAddItem={addItem}
+                onRemoveItem={removeItem}
+                onSelectInventoryItem={selectQuantityInventoryItem}
+                onAddTier={handleAddQuantityTier}
+                onRemoveTier={handleRemoveQuantityTier}
+                onUpdateTier={handleUpdateQuantityTier}
+              />
+            </div>
+          ) : (
           <div
             className="item-table-wrapper"
             style={{
@@ -1247,9 +1562,9 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
               <thead>
                 <tr>
                   <th style={{ width: '40px' }}>SL.No</th>
-                  {getTemplateColumns(quotationDetails.quotationTemplate).map(col => (
+                  {getTemplateColumns(templateConfig, quotationTemplates).map(col => (
                     <th key={col.id} style={{ width: col.width || 'auto' }}>
-                      {col.label} {col.id === 'itemName' && <b>*</b>}
+                      {col.label} {col.required && !OPTIONAL_QUOTATION_ITEM_FIELDS.has(col.id) && <b>*</b>}
                     </th>
                   ))}
                   <th className="action-column">Action</th>
@@ -1262,7 +1577,7 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
                     <React.Fragment key={index}>
                     <tr className="item-row">
                       <td style={{ textAlign: 'center', fontWeight: 'bold' }}>{index + 1}</td>
-                      {getTemplateColumns(quotationDetails.quotationTemplate).map((col) => {
+                      {getTemplateColumns(templateConfig, quotationTemplates).map((col) => {
                         if (col.id === 'amount') {
                           return (
                             <td key={col.id}>
@@ -1281,13 +1596,32 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
                               <AddableSelect
                                 value={item.unit || 'Nos'}
                                 onChange={(event) => handleUnitChange(index, event.target.value)}
-                                options={DEFAULT_UNITS}
+                                options={templateConfig?.units?.length ? templateConfig.units : DEFAULT_UNITS}
                                 masterType="unit"
                                 title="Add Unit of Measurement"
                                 addLabel="+ Add New Unit"
                                 addNewInOptions
                                 selectStyle={{ width: '100%', padding: '12px 8px', borderRadius: '10px', background: '#f9fafb' }}
                               />
+                            </td>
+                          );
+                        }
+                        if (col.type === 'readonly') {
+                          return <td key={col.id}><input type="text" readOnly value={item[col.id] || ''} /></td>;
+                        }
+                        if (col.id === 'partNumber') {
+                          return (
+                            <td key={col.id}>
+                              <SearchableSelect
+                                value={item.partNumber || ''}
+                                options={quotationMachineItemOptions}
+                                onChange={(code) => selectQuantityInventoryItem(index, code)}
+                                placeholder="Type or select Item / Part No."
+                                label="Inventory Item Master"
+                                disabled={quotationMachineItemsLoading}
+                                allowFreeText={true}
+                              />
+                              {itemErrors[col.id] && <div className="field-hint error">{itemErrors[col.id]}</div>}
                             </td>
                           );
                         }
@@ -1326,10 +1660,12 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
                           <td key={col.id}>
                             <input
                               type={col.type || 'text'}
-                              value={item[col.id] || ''}
+                              value={item[col.id] ?? ''}
                               onChange={(event) => handleItemFieldChange(index, col.id, event.target.value)}
                               placeholder={col.label}
+                              required={Boolean(col.required && !OPTIONAL_QUOTATION_ITEM_FIELDS.has(col.id))}
                             />
+                            {itemErrors[col.id] && !['itemName', 'quantity', 'unitPrice'].includes(col.id) && <div className="field-hint error">{itemErrors[col.id]}</div>}
                             {col.id === 'itemName' && itemErrors.itemName && (
                               <div className="field-hint error">{itemErrors.itemName}</div>
                             )}
@@ -1360,7 +1696,7 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
                     </tr>
                     {quotationDetails.quotationTemplate === 'machine_equipment' && (
                       <tr className="sub-parts-row">
-                        <td className="sub-parts-cell" colSpan={getTemplateColumns(quotationDetails.quotationTemplate).length + 2}>
+                        <td className="sub-parts-cell" colSpan={getTemplateColumns(templateConfig, quotationTemplates).length + 2}>
                           <div className="sub-parts-section">
                             <div className="sub-parts-header">
                               <span className="sub-parts-title">Sub Parts</span>
@@ -1386,7 +1722,7 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
                                 <thead>
                                   <tr>
                                     <th className="sp-sl">SL.No</th>
-                                    <th className="sp-desc">Inventory Item</th>
+                                    <th className="sp-desc">Sub Part</th>
                                     <th className="sp-qty">Quantity</th>
                                     <th className="sp-act">Action</th>
                                   </tr>
@@ -1396,24 +1732,23 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
                                     <tr key={subIndex}>
                                       <td className="sp-sl">{subIndex + 1}</td>
                                       <td className="sp-desc">
-                                        <span style={{ display: 'block', fontSize: '11px', fontWeight: 600, marginBottom: 4 }}>
-                                          Inventory Item Master
-                                        </span>
-                                        <SearchableSelect
-                                          value={subPart.inventoryItemCode || ''}
-                                          options={quotationMachineItemOptions}
-                                          onChange={(itemCode) => selectSubPartInventoryItem(index, subIndex, itemCode)}
-                                          placeholder="Search by item name, code or description..."
-                                          label="PostgreSQL Inventory Item Master"
-                                          disabled={quotationMachineItemsLoading}
-                                        />
-                                        {subPart.inventoryItemCode && (
-                                          <small style={{ display: 'block', color: '#475569', marginTop: 3 }}>
-                                            {subPart.inventoryItemCode}
-                                            {subPart.inventoryItemSnapshot?.specification ? ` · ${subPart.inventoryItemSnapshot.specification}` : ''}
-                                            {subPart.inventoryItemSnapshot?.unit ? ` · ${subPart.inventoryItemSnapshot.unit}` : ''}
-                                          </small>
-                                        )}
+                                        <select aria-label={`Sub Part ${subIndex + 1} entry mode`} value={subPart.entryMode || (subPart.isManual ? 'manual' : 'inventory')} onChange={(event) => setSubPartMode(index, subIndex, event.target.value)}>
+                                          <option value="inventory">Select from Inventory</option>
+                                          <option value="manual">Enter Manually</option>
+                                        </select>
+                                        {(subPart.entryMode || (subPart.isManual ? 'manual' : 'inventory')) === 'manual' ? (
+                                          <div className="sub-part-manual-fields">
+                                            <input aria-label="Sub Part Name" placeholder="Sub Part Name *" value={subPart.subPartName || ''} onChange={(event) => updateSubPart(index, subIndex, 'subPartName', event.target.value)} />
+                                            <input aria-label="Description" placeholder="Description" value={subPart.description || ''} onChange={(event) => updateSubPart(index, subIndex, 'description', event.target.value)} />
+                                            <input aria-label="Part Number / Code" placeholder="Part Number / Code (optional)" value={subPart.partNumber || ''} onChange={(event) => updateSubPart(index, subIndex, 'partNumber', event.target.value)} />
+                                            <input aria-label="Unit" placeholder="Unit" value={subPart.unit || ''} onChange={(event) => updateSubPart(index, subIndex, 'unit', event.target.value)} />
+                                          </div>
+                                        ) : <>
+                                          <span style={{ display: 'block', fontSize: '11px', fontWeight: 600, marginBottom: 4 }}>Inventory Item Master</span>
+                                          <SearchableSelect value={subPart.inventoryItemCode || ''} options={quotationMachineItemOptions} onChange={(itemCode) => selectSubPartInventoryItem(index, subIndex, itemCode)} placeholder="Search by item name, code or description..." label="PostgreSQL Inventory Item Master" disabled={quotationMachineItemsLoading} />
+                                          {subPart.inventoryItemCode && <small style={{ display: 'block', color: '#475569', marginTop: 3 }}>{subPart.inventoryItemCode}{subPart.inventoryItemSnapshot?.specification ? ` · ${subPart.inventoryItemSnapshot.specification}` : ''}{subPart.inventoryItemSnapshot?.unit ? ` · ${subPart.inventoryItemSnapshot.unit}` : ''}</small>}
+                                        </>}
+                                        {itemErrors[`subPart-${subIndex}`] && <small className="form-error">{itemErrors[`subPart-${subIndex}`]}</small>}
                                       </td>
                                       <td className="sp-qty">
                                         <input
@@ -1423,6 +1758,7 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
                                           onChange={(event) => updateSubPart(index, subIndex, 'quantity', event.target.value)}
                                           placeholder="Quantity"
                                         />
+                                        {itemErrors[`subPart-${subIndex}-quantity`] && <small className="form-error">{itemErrors[`subPart-${subIndex}-quantity`]}</small>}
                                       </td>
                                       <td className="sp-act">
                                         <button
@@ -1450,7 +1786,7 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
               </tbody>
               <tfoot>
                 <tr>
-                  <td colSpan={getTemplateColumns(quotationDetails.quotationTemplate).length + 2}>
+                  <td colSpan={getTemplateColumns(templateConfig, quotationTemplates).length + 2}>
                     <button type="button" className="button-secondary button-small" onClick={addItem}>
                       + Add Item
                     </button>
@@ -1459,8 +1795,9 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
               </tfoot>
             </table>
           </div>
+          )}
 
-          <div className="tax-summary">
+          {!isQuantityBasedTemplate && <div className="tax-summary">
             <div className="tax-summary-row">
               <span>Subtotal ({currencyCode})</span>
               <strong>{money(totals.subtotal, currencyCode)}</strong>
@@ -1520,7 +1857,7 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
               <span>Total Amount in Words</span>
               <p>{amountInWords}</p>
             </div>
-          </div>
+          </div>}
         </div>
 
         <div className="form-section">
@@ -1788,40 +2125,12 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
       </form>
 
 
-      {showAddQuotationTemplate && (
-        <div className="template-modal-backdrop no-print" onMouseDown={() => setShowAddQuotationTemplate(false)}>
-          <div className="template-modal" style={{ maxWidth: '600px' }} onMouseDown={(event) => event.stopPropagation()}>
-            <div className="template-modal-header">
-              <div>
-                <h3>Add New Template</h3>
-                <p>Define a custom quotation template and its fields.</p>
-              </div>
-              <button type="button" className="template-modal-close" onClick={() => setShowAddQuotationTemplate(false)} aria-label="Close">×</button>
-            </div>
-            <div className="field-group full-width">
-              <label>Template Name <b>*</b></label>
-              <input type="text" value={newQuotationTemplateName} onChange={e => setNewQuotationTemplateName(e.target.value)} placeholder="e.g. Custom Services" />
-            </div>
-            <div className="field-group full-width" style={{ marginTop: '15px' }}>
-              <label>Additional Fields (Item Name, Qty, Unit, Price, GST, Amount are included by default)</label>
-              {newQuotationTemplateFields.map((field, idx) => (
-                <div key={idx} style={{ display: 'flex', gap: '10px', marginBottom: '10px' }}>
-                  <input type="text" style={{ flex: 1 }} value={field.label} onChange={e => handleQuotationTemplateFieldChange(idx, 'label', e.target.value)} placeholder="Field Label (e.g. Material)" />
-                  <select style={{ width: '120px' }} value={field.type} onChange={e => handleQuotationTemplateFieldChange(idx, 'type', e.target.value)}>
-                    <option value="text">Short Text</option>
-                    <option value="textarea">Long Text</option>
-                  </select>
-                  <button type="button" className="button-secondary button-small" onClick={() => handleRemoveQuotationTemplateField(idx)}>Remove</button>
-                </div>
-              ))}
-              <button type="button" className="button-secondary button-small" onClick={handleAddQuotationTemplateField}>+ Add Field</button>
-            </div>
-            <div className="template-modal-actions" style={{ marginTop: '20px' }}>
-              <button type="button" className="button-secondary" onClick={() => setShowAddQuotationTemplate(false)}>Cancel</button>
-              <button type="button" className="button-primary" onClick={handleSaveQuotationTemplate}>Save Template</button>
-            </div>
-          </div>
-        </div>
+      {templateManagerOpen && (
+        <QuotationTemplateManager
+          templates={quotationTemplates}
+          onSaved={handleTemplateSaved}
+          onClose={() => setTemplateManagerOpen(false)}
+        />
       )}
 
       {/* Template Confirmation Popup Modal */}

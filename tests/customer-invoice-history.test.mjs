@@ -15,7 +15,7 @@ assert.notEqual(tableStart, -1, 'Invoice History table exists');
 assert.notEqual(tableEnd, -1, 'Invoice History table closes');
 const table = source.slice(tableStart, tableEnd);
 const headers = [...table.matchAll(/<th(?:\s+className="[^"]+")?>([^<]+)<\/th>/g)].map((match) => match[1]);
-assert.deepEqual(headers, ['Project ID', 'Date', 'Quotation Ref', 'Customer / Company', 'Total Value', 'Action']);
+assert.deepEqual(headers, ['Project ID', 'Date', 'Customer Purchase Order Number (PO No.)', 'Customer / Company', 'Total Value', 'Action']);
 assert.equal((table.match(/<th(?:\s|>)/g) || []).length, 6, 'table has exactly six columns');
 assert.ok(!table.includes('<th>Received</th>'), 'Received header is removed');
 assert.ok(!table.includes('<th>Balance Due</th>'), 'Balance Due header is removed');
@@ -24,6 +24,8 @@ assert.ok(!headers.includes('Job Card (QC)'), 'Job Card (QC) is removed');
 assert.ok(table.includes('colSpan="6"'), 'loading and empty-state rows span six columns');
 assert.ok(table.includes("projectId || '—'"), 'missing project IDs display an em dash');
 assert.ok(source.includes("import { listSalesOrders } from '../services/salesOrderApi.js'"), 'Project IDs can be resolved from PostgreSQL Sales Orders');
+assert.match(source, /buildCustomerInvoiceProjectOptions\(salesOrders, customerPurchaseOrders, customerEnquiries\)/, 'Project dropdown options rebuild after PostgreSQL data loads');
+assert.ok(source.includes('projectDirectoryTitle="PostgreSQL Project Directory"'), 'Project dropdown identifies its PostgreSQL data source');
 assert.ok(source.includes('getCustomerInvoiceProjectId(inv, salesOrders)'), 'table uses invoice/Sales Order project relationship');
 for (const removedFeature of ['Sales Report', 'Accounts Receivable', 'Advances Received']) {
   assert.ok(!source.includes(removedFeature), `${removedFeature} is removed from Customer Invoice`);
@@ -52,7 +54,7 @@ const screenDetailsEnd = source.indexOf('className="doc-full-box invoice-documen
 assert.notEqual(screenDetailsStart, -1, 'regular invoice details section remains available');
 assert.notEqual(screenDetailsEnd, -1, 'regular invoice details section closes before the print layout');
 const screenDetails = source.slice(screenDetailsStart, screenDetailsEnd);
-assert.ok(screenDetails.includes('<strong>Quotation Ref:</strong>'), 'regular invoice view retains Quotation Ref');
+assert.ok(screenDetails.includes('<strong>Customer Purchase Order Number (PO No.):</strong>'), 'regular invoice view displays Customer PO Number');
 assert.ok(screenDetails.includes('<strong>Project ID:</strong>'), 'regular invoice view retains Project ID');
 const printDetailsStart = source.indexOf('className="doc-full-box invoice-document-details invoice-print-details"');
 const printDetailsEnd = source.indexOf('</div>\n\n                {/* Items Table */}', printDetailsStart);

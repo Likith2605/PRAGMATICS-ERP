@@ -109,6 +109,32 @@ export const runMigrations = async (targetPool = getPool()) => {
     }
 };
 
+export const ensureQuotationTemplates = async (targetPool = getPool()) => {
+    const version = '105_quotation_template_restart_repair';
+    const sql = await readFile(join(migrationsDir, `${version}.sql`), 'utf8');
+    const client = await targetPool.connect();
+    try {
+        await client.query('BEGIN');
+        await client.query(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version text PRIMARY KEY,
+        applied_at timestamptz NOT NULL DEFAULT now()
+      )
+    `);
+        await client.query(sql);
+        await client.query(
+            'INSERT INTO schema_migrations (version) VALUES ($1) ON CONFLICT (version) DO NOTHING',
+            [version]
+        );
+        await client.query('COMMIT');
+    } catch (error) {
+        await client.query('ROLLBACK');
+        throw new Error(`Quotation template initialization failed: ${error.message}`);
+    } finally {
+        client.release();
+    }
+};
+
 /**
  * Returns a list of applied migration versions and their timestamps.
  * Useful for diagnostics and the health endpoint.

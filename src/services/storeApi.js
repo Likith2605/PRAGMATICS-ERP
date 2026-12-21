@@ -38,6 +38,12 @@ export const closeMaterialRequest = async (mrNumber, version, closedAt) => (awai
 
 export const getStoreIssues = async () => (await request('/store/issues')).records || [];
 export const getStoreIssue = async (issueNumber) => (await request(`/store/issues/${encodeURIComponent(issueNumber)}`)).record;
+export const getStoreSalesOrderLookup = async ({ projectId = '', salesOrderNo = '' } = {}) => {
+  const query = new URLSearchParams();
+  if (projectId) query.set('projectId', projectId);
+  if (salesOrderNo) query.set('salesOrderNo', salesOrderNo);
+  return (await request(`/store/sales-orders/lookup${query.size ? `?${query}` : ''}`)).records || [];
+};
 export const issueMaterial = async (payload) => {
   const key = issueSubmissionKey(payload);
   const createToken = payload.createToken || pendingIssueTokens.get(key) || newIssueToken();

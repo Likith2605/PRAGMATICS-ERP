@@ -60,7 +60,7 @@ export const requestProductionDispatch = async(jobCardNumber) => {
     message: `${jc.jobCardNumber} is QC approved and ready for a Delivery Challan (${eligibleQuantity} unit(s)).`,
     type: 'success',
     reference: jc.jobCardNumber,
-    targetDept: 'Sales Department',
+    targetDept: 'Store Department',
     link: '/delivery-challan'
   });
   return request;
@@ -68,7 +68,7 @@ export const requestProductionDispatch = async(jobCardNumber) => {
 
 export const linkDispatchRequestToChallan = async({ requestId, challanNumber, quantity }) => {
   if (!hasPermission('delivery.create'))
-    throw new Error('Permission denied: only Sales users can create a Delivery Challan from a dispatch request.');
+    throw new Error('Permission denied: only Store users can create a Delivery Challan from a dispatch request.');
   const current = readRequests().find((row) => String(row.id) === String(requestId));
   if (!current) throw new Error('Dispatch request not found in the latest PostgreSQL data.');
   const updated = (await linkDispatchRequestApi(requestId, Number(current.version) || 1, cleanText(challanNumber), Number(quantity))).record;
@@ -79,7 +79,7 @@ export const linkDispatchRequestToChallan = async({ requestId, challanNumber, qu
 
 export const markDispatchRequestDispatched = async({ requestId, challanNumber }) => {
   if (!hasPermission('delivery.create'))
-    throw new Error('Permission denied: only Sales users can confirm dispatch.');
+    throw new Error('Permission denied: only Store users can confirm dispatch.');
   const current = readRequests().find((row) => String(row.id) === String(requestId));
   if (!current) throw new Error('Dispatch request not found in the latest PostgreSQL data.');
   const updated = (await markDispatchRequestApi(requestId, Number(current.version) || 1, cleanText(challanNumber))).record;
@@ -90,7 +90,7 @@ export const markDispatchRequestDispatched = async({ requestId, challanNumber })
 
 export const releaseDispatchRequestChallan = async({ requestId, challanNumber }) => {
   if (!hasPermission('delivery.create'))
-    throw new Error('Permission denied: only Sales users can manage a Delivery Challan from a dispatch request.');
+    throw new Error('Permission denied: only Store users can manage a Delivery Challan from a dispatch request.');
   const current = readRequests().find((row) => String(row.id) === String(requestId));
   if (!current) throw new Error('Dispatch request not found in the latest PostgreSQL data.');
   const updated = (await releaseDispatchRequestApi(requestId, Number(current.version) || 1, cleanText(challanNumber))).record;

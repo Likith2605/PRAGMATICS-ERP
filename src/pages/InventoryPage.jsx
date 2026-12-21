@@ -67,7 +67,9 @@ const InventoryPage = ({ view: viewProp }) => {
   }, [customCategories]);
 
   // Filter & Search
-  const [searchTerm, setSearchTerm] = useState('');
+  const [searchTerm, setSearchTerm] = useState(() =>
+    new URLSearchParams(window.location.search).get('itemCode') || ''
+  );
   const [selectedCategory, setSelectedCategory] = useState('ALL');
   const [statusFilter, setStatusFilter] = useState(viewMeta.status); // 'ALL' | 'LOW_STOCK' | 'OUT_OF_STOCK'
 

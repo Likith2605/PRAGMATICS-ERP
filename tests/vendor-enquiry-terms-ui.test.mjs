@@ -15,8 +15,9 @@ assert.ok(!page.includes('termsAndConditions, validUntil'), 'general terms are n
 assert.ok(page.includes('Vendor-specific terms and remarks'), 'per-vendor terms and remarks remain available');
 assert.ok(page.includes('value={v.termsOverride}'), 'vendor-specific terms remain editable');
 assert.ok(page.includes('termsAndConditions: vendor.termsOverride.trim()'), 'each vendor submits its own terms');
-assert.ok(page.includes('<h4>Allocation Summary</h4>'), 'allocation summary remains');
-assert.ok(page.includes('<h3>Remarks</h3>'), 'remarks remain after the allocation summary');
+assert.ok(!page.includes('Allocation Summary'), 'vendor-wise allocation summary is removed');
+assert.ok(page.includes('Materials and Enquiry Quantities') && page.includes('Enquiry Quantity'), 'Purchase Indent materials have editable vendor-specific enquiry quantities');
+assert.ok(page.includes('<h3>Remarks</h3>'), 'remarks remain');
 assert.ok(page.includes('vendor-enquiry-sticky-actions'), 'sticky create/cancel action bar remains');
 assert.ok(!styles.includes('vendor-enquiry-terms-details'), 'removed section styles are cleaned up');
 assert.ok(!preview.includes('defaultRfqTerms'), 'Vendor Enquiry preview has no hardcoded standard terms');

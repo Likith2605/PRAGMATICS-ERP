@@ -86,19 +86,18 @@ const restoreStateKey = async (key, original, changed) => {
     await pool.query('DELETE FROM erp_state WHERE storage_key=$1', [key]);
   }
 };
-const insertCustomerInvoice = async (invoiceNumber, currency, total, received) => {
+const insertCustomerInvoice = async (invoiceNumber, currency, total) => {
   const payload = {
     customerDetails: { companyName: customerName },
-    invoiceDetails: { currency, amountReceived: received, paymentStatus: 'Pending' },
+    invoiceDetails: { currency, paymentStatus: 'Pending' },
     totals: { grandTotal: total },
-    amountINR: total,
-    receivedINR: received
+    amountINR: total
   };
   await pool.query(
     `INSERT INTO customer_invoices(invoice_number,invoice_date,customer_name,payment_status,currency,grand_total,
-       amount_received,balance_due,amount_inr,received_inr,balance_inr,payload,version,created_by,updated_by)
-     VALUES($1,CURRENT_DATE,$2,'Pending',$3,$4,$5,$6,$7,$5,$8,$9::jsonb,1,'advance-test','advance-test')`,
-    [invoiceNumber, customerName, currency, total, received, Math.max(0, total - received), total, Math.max(0, total - received), JSON.stringify(payload)]
+       balance_due,amount_inr,balance_inr,payload,version,created_by,updated_by)
+     VALUES($1,CURRENT_DATE,$2,'Pending',$3,$4,$4,$4,$4,$5::jsonb,1,'advance-test','advance-test')`,
+    [invoiceNumber, customerName, currency, total, JSON.stringify(payload)]
   );
 };
 const createAdvance = async (kind, data, createToken) => {
@@ -133,9 +132,9 @@ try {
 
   await pool.query('INSERT INTO customers(id,company_name) VALUES($1,$2)', [customerId, customerName]);
   await pool.query('INSERT INTO vendors(id,name) VALUES($1,$2)', [supplierId, supplierName]);
-  await insertCustomerInvoice(customerInvoices[0], 'INR', 100, 20);
-  await insertCustomerInvoice(customerInvoices[1], 'INR', 100, 0);
-  await insertCustomerInvoice(customerInvoices[2], 'USD', 100, 0);
+  await insertCustomerInvoice(customerInvoices[0], 'INR', 100);
+  await insertCustomerInvoice(customerInvoices[1], 'INR', 100);
+  await insertCustomerInvoice(customerInvoices[2], 'USD', 100);
 
   const customerData = {
     party: customerName, date: new Date().toISOString().slice(0, 10), amount: 80, currency: 'INR',
@@ -155,7 +154,7 @@ try {
       invoiceNumber: customerInvoices[0], amount: 30, version: customerRecord.version, invoiceVersion: 1,
       idempotencyToken: `advance-adjust:${randomUUID()}`
     }));
-  assert(firstAdjustment.status === 201 && firstAdjustment.body.invoice?.due === 50, 'Customer invoice balance includes partial advance allocation');
+  assert(firstAdjustment.status === 201 && firstAdjustment.body.invoice?.due === 70, 'Customer invoice balance includes partial advance allocation');
   const secondAdjustment = await api(`/api/advances/customer/${encodeURIComponent(customerRecord.advanceNumber)}/adjustments`,
     json('POST', {
       invoiceNumber: customerInvoices[1], amount: 50, version: firstAdjustment.body.advance.version, invoiceVersion: 1,
@@ -174,13 +173,13 @@ try {
 
   const reversal = await api(`/api/advances/customer/${encodeURIComponent(customerRecord.advanceNumber)}/adjustments/${encodeURIComponent(firstAdjustment.body.adjustment.id)}`,
     json('DELETE', { version: secondAdjustment.body.advance.version, reason: 'Reverse test allocation' }));
-  assert(reversal.status === 200 && reversal.body.invoice.due === 80, 'Adjustment reversal restores customer invoice outstanding balance');
+  assert(reversal.status === 200 && reversal.body.invoice.due === 100, 'Adjustment reversal restores customer invoice outstanding balance');
   const reverseSecond = await api(`/api/advances/customer/${encodeURIComponent(customerRecord.advanceNumber)}/adjustments/${encodeURIComponent(secondAdjustment.body.adjustment.id)}`,
     json('DELETE', { version: reversal.body.advance.version, reason: 'Reverse second allocation' }));
   assert(reverseSecond.status === 200 && reverseSecond.body.advance.balanceAmount === 80, 'All advance balance is restored after reversal');
   const invoiceRows = await api('/api/customer-invoices');
   const firstInvoiceView = invoiceRows.body.records?.find((row) => row.reference === customerInvoices[0]);
-  assert(Number(firstInvoiceView?.balanceINR) === 80, 'Customer Invoice API reflects authoritative restored advance balance');
+  assert(Number(firstInvoiceView?.balanceINR) === 100, 'Customer Invoice API reflects authoritative restored advance balance');
 
   const supplierPayload = {
     payload: {

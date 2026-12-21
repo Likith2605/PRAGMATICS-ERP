@@ -37,12 +37,17 @@ assert.equal(invReceivableINR(makeInvoice({
 assert.equal(invReceivableINR({
   status: 'Partial', total: '₹ 1,000.00', amountReceived: '₹ 275.00',
   payload: { invoiceDetails: { currency: 'INR', paymentStatus: 'Partial', amountReceived: 275 }, totals: { grandTotal: 1000 } }
-}), 725, 'legacy INR invoice derives balance from total less amount received');
+}), 1000, 'legacy receipt properties no longer alter the invoice balance fallback');
 
 assert.equal(invReceivableINR({
   status: 'Partial', currency: 'USD', total: 'USD 100.00', amountReceived: 'USD 25.00',
   payload: { invoiceDetails: { currency: 'USD', exchangeRate: 80, paymentStatus: 'Partial', amountReceived: 25 }, totals: { grandTotal: 100 } }
-}), 6000, 'legacy foreign-currency invoice converts the remaining amount using its saved exchange rate');
+}), 8000, 'legacy foreign-currency receipt properties no longer alter the invoice balance fallback');
+
+assert.equal(invReceivableINR({
+  status: 'Partial', currency: 'USD', amountINR: 8000, advanceAdjustedINR: 2000,
+  payload: { invoiceDetails: { currency: 'USD', advanceAdjusted: 25, advanceAdjustedINR: 2000 }, totals: { grandTotal: 100 } }
+}), 6000, 'invoice balance continues to include separately recorded advance adjustments');
 
 assert.equal(invReceivableINR({
   status: 'Partial', currency: 'USD', balanceDue: 'USD 75.00',

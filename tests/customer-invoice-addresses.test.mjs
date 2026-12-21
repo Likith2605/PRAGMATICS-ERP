@@ -23,8 +23,16 @@ assert.deepEqual(makeInvoiceAddress(masterCustomer), {
   state: 'Karnataka',
   pinCode: '560001',
   gstNumber: '29ABCDE1234F1Z5',
-  contactNumber: '08012345678'
+  contactNumber: '08012345678',
+  countryCode: '',
+  nationalNumber: '',
+  countryIso: ''
 });
+
+assert.deepEqual(makeInvoiceAddress({ countryCode: '+971', nationalNumber: '501234567', countryIso: 'AE' }), {
+  name: '', address: '', city: '', state: '', pinCode: '', gstNumber: '', contactNumber: '',
+  countryCode: '+971', nationalNumber: '501234567', countryIso: 'AE'
+}, 'invoice address snapshots preserve international phone components');
 
 assert.deepEqual(
   (({ city, state, pinCode }) => ({ city, state, pinCode }))(

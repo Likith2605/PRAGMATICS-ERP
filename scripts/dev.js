@@ -9,6 +9,7 @@ const healthUrl = `http://${host}:${port}/api/health`;
 // an API started before a route was added is detected instead of silently
 // serving 404s to a hot-reloaded frontend.
 const requiredCapabilities = [
+  'customerEnquiries',
   'customerPurchaseOrders',
   'salesOrders',
   'inventoryCategoriesMaster',
@@ -17,6 +18,10 @@ const requiredCapabilities = [
   'vendorQuotationRevisionRequests',
   'procurementEmailHistory',
   'employeeProfiles',
+  'quotationTemplates',
+  'quotationTemplatesReady',
+  'consumablesStore',
+  'projectStore',
   'vyavasthaSkillMatrices',
   'ballooningDrawingFilesPostgres'
 ];
@@ -63,7 +68,7 @@ if (await backendHealthy()) {
   const health = await apiHealth();
   const missing = missingCapabilities(health);
   if (missing.length) {
-    console.error(`An Express API is responding at ${healthUrl}, but it is stale. Missing router capabilities: ${missing.join(', ')}. Stop or restart that API process, then run the development server again.`);
+    console.error(`An Express API is responding at ${healthUrl}, but it is stale or has not completed quotation-template initialization. Missing readiness capabilities: ${missing.join(', ')}. Stop or restart that API process, then run the development server again.`);
     stop(1);
   } else {
     console.log(`Using existing Express API at ${healthUrl} with all required routes.`);

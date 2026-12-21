@@ -116,7 +116,33 @@ const findReceipt = async (executor, receiptNumber) => {
   const target = text(receiptNumber);
   if (!target) return null;
   const db = await executor.query('SELECT receipt_number,po_number,invoice_number,vendor_name,payload FROM material_receipts WHERE receipt_number=$1 AND deleted_at IS NULL FOR SHARE', [target]);
-  if (!db.rowCount) return null;
+  if (!db.rowCount) {
+    const projectReceipt = await executor.query(
+      `SELECT receipt_number,po_number,invoice_number,vendor_name,project_id,receipt_date,status
+         FROM project_store_receipts WHERE receipt_number=$1 FOR SHARE`, [target]
+    );
+    if (projectReceipt.rowCount) {
+      const row = projectReceipt.rows[0];
+      return {
+        receiptNumber: row.receipt_number, poNumber: row.po_number,
+        invoiceNumber: row.invoice_number, vendor: row.vendor_name,
+        projectId: row.project_id, createdAt: row.receipt_date,
+        status: row.status, documents: [], sourceType: 'PROJECT_STORE'
+      };
+    }
+    const consumablesReceipt = await executor.query(
+      `SELECT inward_number,po_number,invoice_number,vendor_name,created_at,qc_status
+         FROM consumables_inward_documents WHERE inward_number=$1 OR id=$1 FOR SHARE`, [target]
+    );
+    if (!consumablesReceipt.rowCount) return null;
+    const row = consumablesReceipt.rows[0];
+    return {
+      receiptNumber: row.inward_number, poNumber: row.po_number,
+      invoiceNumber: row.invoice_number, vendor: row.vendor_name,
+      createdAt: row.created_at, status: row.qc_status,
+      documents: [], sourceType: 'CONSUMABLES_STORE'
+    };
+  }
   const row = db.rows[0];
   return {
     ...(row.payload || {}),
@@ -184,6 +210,13 @@ const findQualityCheck = async (executor, qcNumber) => {
 };
 
 const findPOItem = (poItems, line) => {
+  const poItemKey = text(line.poItemKey || line.sourcePOItemKey);
+  if (poItemKey) {
+    const exact = poItems.find((item, index) =>
+      text(item.id || item.lineId || item.line_id || item.lineNumber || index) === poItemKey
+    );
+    if (exact) return exact;
+  }
   const code = text(line.materialCode || line.itemCode).toLowerCase();
   if (code) {
     const matches = poItems.filter((item) =>

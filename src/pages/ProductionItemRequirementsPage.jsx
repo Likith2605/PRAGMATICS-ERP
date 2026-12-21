@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import NotificationsPanel from '../components/NotificationsPanel.jsx';
 import { hasPermission, isAdmin } from '../utils/permissions.js';
 import { hydrateInventoryItemAuthority } from '../utils/storeService.js';
-import MaterialNameSelector from '../components/MaterialNameSelector.jsx';
+import ProductionRequirementPartNumberInput from '../components/ProductionRequirementPartNumberInput.jsx';
 import { computeRequirementLines, getRequirementIndents } from '../utils/productionRequirementService.js';
 import {
   listRequirements,
@@ -14,7 +14,8 @@ import {
   requirementAction
 } from '../services/productionApi.js';
 import { normalizeSalesOrderItemLines } from '../services/salesOrderApi.js';
-import { getProductionSalesOrderReference, listProductionInventoryItems, listProductionSalesOrderReferences } from '../services/productionApi.js';
+import { getProductionSalesOrderReference, listProductionSalesOrderReferences } from '../services/productionApi.js';
+import { buildSalesOrderRequirementItems } from '../utils/salesOrderRequirementItems.js';
 import { saveWorkflowDocument, deleteWorkflowDocument, openWorkflowDocument } from '../utils/workflowFiles.js';
 import { getDrawingInfo, openDrawing, attachDrawing, hasEnquiryDrawing } from '../utils/drawingLookup.js';
 
@@ -35,6 +36,10 @@ const newCreateToken = () =>
 
 const badgeClass = (status) =>
   `status-badge st-${String(status || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}`;
+const purchaseTypeLabel = (purchaseType) => ({
+  REGULAR_PO: 'Regular PO',
+  PROJECT_PO: 'Project PO'
+}[purchaseType] || 'Regular PO');
 
 /* Draft / Cancelled requirements can be edited and deleted outright; any other
    status has to be cancelled first (the action buttons guide the user). */
@@ -43,27 +48,19 @@ const isRequirementEditable = (rec) =>
 
 const qty = (v) => Number(v) || 0;
 const requirementInventoryCodes = (rows) => (rows || []).flatMap((record) =>
-  (record.items || []).flatMap((item) => [item.itemCode, item.itemId, item.itemName])
+  (record.items || []).flatMap((item) => [item.itemPartNo, item.itemCode, item.itemId, item.materialDescription, item.itemName])
 );
-
-const sameText = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
-
-/** Two rows reference the same material (by itemId, else item code, else name). */
-const isSameMaterial = (a, b) => {
-  if (a.itemId && b.itemId) return String(a.itemId) === String(b.itemId);
-  if (a.itemCode && b.itemCode) return sameText(a.itemCode, b.itemCode);
-  return sameText(a.itemName, b.itemName);
-};
-
-const READONLY_CELL = { background: '#f1f5f9', cursor: 'default' };
 
 const emptyLine = () => ({
   lineId: undefined,
   itemId: '',
+  itemPartNo: '',
+  materialDescription: '',
   itemName: '',
   itemCode: '',
   description: '',
   specification: '',
+  hsnCode: '',
   size: '',
   purpose: '',
   quantity: '',
@@ -77,15 +74,18 @@ const emptyLine = () => ({
 const UNIT_OPTIONS = [
   'Nos', 'Set', 'Pair', 'Kit', 'Assembly', 'Kg', 'g', 'm', 'mm', 'L', 'Box', 'Pack', 'Roll', 'Bundle'
 ];
+const DECIMAL_QUANTITY_UNITS = new Set(['kg', 'g', 'm', 'mm', 'l']);
 
 const blankForm = () => ({
   projectId: '',
+  purchaseType: '',
   soNumber: '',
   jobCardNumber: '',
   customer: '',
   partName: '',
   productionJob: '',
   drawingNo: '',
+  enquiryRef: '',
   qty: '',
   requiredDate: '',
   attachments: [],
@@ -127,16 +127,16 @@ const ProductionItemRequirementsPage = () => {
   const [loadError, setLoadError] = useState('');
   const [inventoryLoading, setInventoryLoading] = useState(true);
   const [inventoryError, setInventoryError] = useState('');
-  const [inventoryRecords, setInventoryRecords] = useState([]);
   const [salesOrders, setSalesOrders] = useState([]);
   const [salesOrdersLoading, setSalesOrdersLoading] = useState(true);
+  const [salesOrderItemsLoading, setSalesOrderItemsLoading] = useState(false);
   const [salesOrderError, setSalesOrderError] = useState('');
+  const salesOrderRequestRef = useRef(0);
 
-  /* Defence in depth: the route Guard and the sidebar already hide this screen
-     from a Production Employee — this keeps the mutations safe if either is
-     ever bypassed. Only the Production Manager (and Admin) may manage. */
+  /* The page, its API and service-layer mutations all require this scoped
+     permission; it is granted only to Production roles and Admin. */
   const canManage = hasPermission('production.requirement.manage');
-  const denyManage = () => flash('err', 'Only the Production Manager (or an Admin) can manage Item Requirements.');
+  const denyManage = () => flash('err', 'Only a Production role or an Admin can manage Item Requirements.');
 
   const [requirements, setRequirements] = useState([]);
   useEffect(() => {
@@ -153,14 +153,6 @@ const ProductionItemRequirementsPage = () => {
       .finally(() => { if (active) setSalesOrdersLoading(false); });
     return () => { active = false; };
   }, [tick]);
-
-  useEffect(() => {
-    let active = true;
-    listProductionInventoryItems()
-      .then((rows) => { if (active) setInventoryRecords(rows); })
-      .catch((err) => { if (active) setLoadError(err.message || 'Could not load Inventory for the requirement form.'); });
-    return () => { active = false; };
-  }, [tick, mode]);
 
   const refresh = async () => {
     setLoading(true);
@@ -195,18 +187,6 @@ const ProductionItemRequirementsPage = () => {
     if (current && !list.includes(current)) list.push(current);
     return list;
   }, [form.projectId, form.drawingNo, salesOrders]);
-
-  /** Item Master record for a line that was chosen via the Material Name selector. */
-  const masterOf = (it) => {
-    const id = String(it?.itemId || '').trim();
-    if (!id) return null;
-    const lower = id.toLowerCase();
-    return (
-      inventoryRecords.find(
-        (x) => String(x.id || '').trim() === id || String(x.itemCode || '').toLowerCase() === lower
-      ) || null
-    );
-  };
 
   /* Deep links: /production/item-requirements?req=PR-0001 (?edit=PR-0001 opens the form) or location state. */
   useEffect(() => {
@@ -277,50 +257,6 @@ const ProductionItemRequirementsPage = () => {
     }));
 
   /**
-   * Commit an Item Master selection for a row: auto-populate the master fields
-   * (item code / description / specification / unit) and store the record's
-   * unique id. Returns false when the item is already in the list so the
-   * selector can keep the previous value.
-   */
-  const handleMaterialSelect = (idx, item) => {
-    const duplicate = form.items.some(
-      (r, i) => i !== idx && isSameMaterial(r, { itemId: item.id || '', itemCode: item.itemCode, itemName: item.itemName })
-    );
-    if (duplicate) {
-      flash('err', 'This item is already added to the requirement.');
-      return false;
-    }
-    setForm((f) => ({
-      ...f,
-      items: f.items.map((it, i) =>
-        i === idx
-          ? {
-              ...it,
-              itemId: String(item.id || item.itemCode || ''),
-              itemName: item.itemName || '',
-              itemCode: item.itemCode || '',
-              description: item.description || '',
-              specification: item.specification || item.spec || '',
-              unit: item.unit || it.unit || 'Nos'
-            }
-          : it
-      )
-    }));
-    return true;
-  };
-
-  const handleMaterialClear = (idx) => {
-    setForm((f) => ({
-      ...f,
-      items: f.items.map((it, i) =>
-        i === idx
-          ? { ...it, itemId: '', itemName: '', itemCode: '', description: '', specification: '', unit: 'Nos' }
-          : it
-      )
-    }));
-  };
-
-  /**
    * Project ID / Drawing No chosen → copy the drawing PDF the Sales team
    * uploaded with the Enquiry onto the record's attachments (a previous
    * auto-fetched drawing is replaced, a file the user attached by hand is
@@ -371,63 +307,100 @@ const ProductionItemRequirementsPage = () => {
   };
 
   const handleSOChange = async (ref) => {
+    const requestId = ++salesOrderRequestRef.current;
+    const currentRef = String(form.soNumber || '').trim();
+    const nextRef = String(ref || '').trim();
+    if (nextRef === currentRef) return;
+
+    const sourcedRows = form.items.filter((item) =>
+      String(item.sourceSalesOrderRef || item.source_sales_order_ref || '').trim()
+    );
+
+    if (sourcedRows.length && !window.confirm(
+      nextRef
+        ? `Changing the Sales Order replaces previously fetched Sales Order rows. Manually entered rows will be kept. Continue with ${nextRef}?`
+        : 'Clearing the Sales Order removes previously fetched Sales Order rows. Manually entered rows will be kept. Continue?'
+    )) return;
+
     setSalesOrderError('');
-    if (!ref) {
-      setForm((current) => ({ ...current, soNumber: '' }));
+    if (!nextRef) {
+      setSalesOrderItemsLoading(false);
+      setForm((current) => {
+        const manualRows = current.items.filter((item) =>
+          !String(item.sourceSalesOrderRef || item.source_sales_order_ref || '').trim()
+        );
+        return {
+          ...current,
+          soNumber: '',
+          enquiryRef: '',
+          items: manualRows.some((item) => [
+            item.itemPartNo, item.itemCode, item.materialDescription, item.specification, item.hsnCode,
+            item.size, item.purpose, item.quantity, item.remarks
+          ].some((value) => String(value || '').trim())) ? manualRows : [emptyLine()]
+        };
+      });
       return;
     }
+
+    setSalesOrderItemsLoading(true);
+    setSalesOrderError('');
+    setForm((current) => ({ ...current, soNumber: nextRef }));
     try {
-      const so = await getProductionSalesOrderReference(ref);
+      const so = await getProductionSalesOrderReference(nextRef);
+      if (requestId !== salesOrderRequestRef.current) return;
       if (!so?.payload) {
-        throw new Error(`Sales Order ${ref} could not be retrieved from PostgreSQL.`);
+        throw new Error(`Sales Order ${nextRef} could not be retrieved from PostgreSQL.`);
       }
       const lines = normalizeSalesOrderItemLines(so);
-      if (lines.length === 0) {
-        throw new Error(`Sales Order ${ref} has no retrievable item lines in PostgreSQL.`);
-      }
       const projectId = so.payload.soDetails?.projectId || form.projectId;
       const drawingNo = lines.map((item) => String(item.drawingNo || '').trim()).find(Boolean) || '';
       const orderQuantity = lines.reduce((total, item) => total + (Number(item.quantity) || 0), 0);
-      const itemInventoryByCode = new Map(
-        inventoryRecords.map((item) => [String(item.item_code || item.itemCode || '').trim().toLowerCase(), item])
+      const importedItems = buildSalesOrderRequirementItems(
+        lines,
+        nextRef,
+        so.payload.soDetails?.deliveryDate
       );
-      const requirementItems = lines.map((line, index) => {
-        const code = String(line.itemCode || '').trim();
-        const inventory = code ? itemInventoryByCode.get(code.toLowerCase()) : null;
+      setForm((current) => {
+        const manualRows = current.items.filter((item) =>
+          !String(item.sourceSalesOrderRef || item.source_sales_order_ref || '').trim()
+        );
+        const nonEmptyManualRows = manualRows.filter((item) => [
+          item.itemPartNo, item.itemCode, item.inventoryItemId, item.materialDescription,
+          item.specification, item.hsnCode, item.size, item.purpose, item.quantity, item.requiredDate, item.remarks
+        ].some((value) => String(value || '').trim()));
         return {
-          lineId: String(line.lineId || '').trim() || `SO:${ref}:LINE:${line.lineNumber || index + 1}`,
-          itemId: String(inventory?.item_code || inventory?.itemCode || line.itemId || '').trim(),
-          itemName: String(line.itemName || '').trim(),
-          itemCode: code,
-          description: String(line.description || line.itemName || '').trim(),
-          specification: String(line.specification || '').trim(),
-          size: String(line.size || line.sizeDimensions || '').trim(),
-          purpose: String(line.purpose || '').trim(),
-          quantity: String(Number(line.quantity) || ''),
-          unit: String(line.unit || 'Nos').trim() || 'Nos',
-          requiredDate: String(so.payload.soDetails?.deliveryDate || '').trim(),
-          remarks: ''
+          ...current,
+          soNumber: nextRef,
+          projectId: projectId || current.projectId,
+          customer:
+            so.payload.customerDetails?.companyName ||
+            so.payload.customerDetails?.customerName ||
+            so.company ||
+            current.customer,
+          requiredDate: current.requiredDate || so.payload.soDetails?.deliveryDate || '',
+          partName: current.partName || lines[0]?.itemName || '',
+          drawingNo: drawingNo || current.drawingNo,
+          enquiryRef:
+            so.payload.soDetails?.quotationRef ||
+            so.payload.soDetails?.enquiryRef ||
+            so.payload.enquiryRef ||
+            current.enquiryRef,
+          qty: orderQuantity > 0 ? String(orderQuantity) : current.qty,
+          items: [
+            ...nonEmptyManualRows,
+            ...(importedItems.length ? importedItems : (nonEmptyManualRows.length ? [] : [emptyLine()]))
+          ]
         };
       });
-      setForm((current) => ({
-        ...current,
-        soNumber: ref,
-        projectId,
-        customer:
-          so.payload.customerDetails?.companyName ||
-          so.payload.customerDetails?.customerName ||
-          so.company ||
-          current.customer,
-        requiredDate: current.requiredDate || so.payload.soDetails?.deliveryDate || '',
-        partName: current.partName || requirementItems[0]?.itemName || '',
-        drawingNo: drawingNo || current.drawingNo,
-        qty: orderQuantity > 0 ? String(orderQuantity) : current.qty,
-        items: requirementItems
-      }));
       syncDrawingPdf(projectId, drawingNo);
+      if (lines.length) flash('ok', `${importedItems.length} item(s) fetched from Sales Order ${nextRef}.`);
+      else setSalesOrderError(`Sales Order ${nextRef} has no retrievable item lines.`);
     } catch (error) {
-      setForm((current) => ({ ...current, soNumber: '' }));
+      if (requestId !== salesOrderRequestRef.current) return;
+      setForm((current) => ({ ...current, soNumber: currentRef }));
       setSalesOrderError(`Sales Order could not be loaded from PostgreSQL: ${error.message}`);
+    } finally {
+      if (requestId === salesOrderRequestRef.current) setSalesOrderItemsLoading(false);
     }
   };
 
@@ -474,43 +447,47 @@ const ProductionItemRequirementsPage = () => {
 
   const validate = () => {
     if (!form.projectId.trim()) return 'Project ID is required.';
+    if (!['REGULAR_PO', 'PROJECT_PO'].includes(form.purchaseType)) return 'Select Regular PO or Project PO.';
     if (qty(form.qty) <= 0) return 'Total required quantity must be greater than zero.';
     if (!form.items.length) return 'Add at least one item.';
     for (let i = 0; i < form.items.length; i += 1) {
       const it = form.items[i];
-      const name = String(it.itemName || '').trim();
-      /* New rows must be picked from the Inventory / Item Master; rows loaded
-         from a saved record (legacy, no itemId) or imported from the enquiry
-         keep the material typed against the drawing. */
-      if (!name || (!it.itemId && !it.fromSaved && !it.fromEnquiry)) {
-        return 'Please select a material/item from Inventory.';
-      }
-      for (let j = i + 1; j < form.items.length; j += 1) {
-        if (isSameMaterial(it, form.items[j])) return 'This item is already added to the requirement.';
-      }
+      if (!String(it.itemPartNo || it.itemCode || '').trim()) return `Item / Part No. is required for row ${i + 1}.`;
       if (qty(it.quantity) <= 0) return `Item #${i + 1}: quantity must be greater than zero.`;
+      if (!String(it.unit || '').trim()) return `Item #${i + 1}: unit is required.`;
+      if (!DECIMAL_QUANTITY_UNITS.has(String(it.unit).trim().toLowerCase()) && !Number.isInteger(qty(it.quantity))) {
+        return `Item #${i + 1}: quantity must be a whole number for ${it.unit}.`;
+      }
     }
     return null;
   };
 
   const payload = () => ({
     projectId: form.projectId.trim(),
+    purchaseType: form.purchaseType,
     soNumber: form.soNumber.trim(),
     jobCardNumber: form.jobCardNumber.trim(),
     customer: form.customer.trim(),
     partName: form.partName.trim(),
     productionJob: form.productionJob.trim(),
     drawingNo: form.drawingNo.trim(),
+    enquiryRef: form.enquiryRef.trim(),
     qty: qty(form.qty),
     requiredDate: form.requiredDate,
     attachments: form.attachments || [],
     items: form.items.map((it) => ({
       lineId: it.lineId,
-      itemId: it.itemId || '',
-      itemName: it.itemName,
-      itemCode: it.itemCode,
-      description: it.description,
+      itemId: it.inventoryItemId || it.itemId || '',
+      inventoryItemId: it.inventoryItemId || it.itemId || '',
+      itemPartNo: String(it.itemPartNo || it.itemCode || '').trim(),
+      materialDescription: String(it.materialDescription || it.description || it.itemName || '').trim(),
+      sourceSalesOrderRef: String(it.sourceSalesOrderRef || it.source_sales_order_ref || '').trim(),
+      sourceSalesOrderLineId: String(it.sourceSalesOrderLineId || it.source_sales_order_line_id || '').trim(),
+      itemName: String(it.materialDescription || it.description || it.itemName || '').trim(),
+      itemCode: String(it.itemCode || it.itemPartNo || '').trim(),
+      description: String(it.materialDescription || it.description || it.itemName || '').trim(),
       specification: it.specification,
+      ...(form.purchaseType === 'PROJECT_PO' ? { hsnCode: String(it.hsnCode || '').trim() } : {}),
       size: it.size,
       purpose: it.purpose,
       quantity: qty(it.quantity),
@@ -534,16 +511,38 @@ const ProductionItemRequirementsPage = () => {
     if (!rec) return;
     setForm({
       projectId: rec.projectId || '',
+      purchaseType: rec.purchaseType || 'REGULAR_PO',
       soNumber: rec.soNumber || '',
       jobCardNumber: rec.jobCardNumber || '',
       customer: rec.customer || '',
       partName: rec.partName || '',
       productionJob: rec.productionJob || '',
       drawingNo: rec.drawingNo || '',
+      enquiryRef: rec.enquiryRef || '',
       qty: rec.qty === undefined || rec.qty === null ? '' : String(rec.qty),
       requiredDate: rec.requiredDate || '',
       attachments: rec.attachments || [],
-      items: (rec.items || []).map((it) => ({ ...it, quantity: String(it.quantity ?? ''), fromSaved: true }))
+      items: (rec.items || []).map((it) => {
+        const itemPartNo =
+          it.itemPartNo || it.item_part_no || it.itemCode || it.item_code || it.materialCode || it.itemName || it.materialName || '';
+        const materialDescription =
+          it.materialDescription || it.material_description || it.description || it.itemName || it.materialName || '';
+        return {
+          ...it,
+          itemPartNo,
+          materialDescription,
+          itemCode: it.itemCode || it.item_code || it.materialCode || itemPartNo,
+          inventoryItemId: it.inventoryItemId || it.inventory_item_id || it.itemId || '',
+          itemId: it.inventoryItemId || it.inventory_item_id || it.itemId || '',
+          sourceSalesOrderRef: it.sourceSalesOrderRef || it.source_sales_order_ref || '',
+          sourceSalesOrderLineId: it.sourceSalesOrderLineId || it.source_sales_order_line_id || '',
+          hsnCode: it.hsnCode || it.hsn_code || '',
+          itemName: materialDescription,
+          description: materialDescription,
+          quantity: String(it.quantity ?? it.requiredQty ?? it.required_qty ?? ''),
+          fromSaved: true
+        };
+      })
     });
     setEditingNo(no);
     setMode('form');
@@ -569,7 +568,19 @@ const ProductionItemRequirementsPage = () => {
       let rec;
       if (editingNo) {
         const current = findRequirement(editingNo);
+        const originalStatus = current?.status;
         rec = (await updateRequirementApi(editingNo, Number(current?.version) || 1, payload())).record;
+        // When editing a previously submitted requirement (not DRAFT), re-submit it
+        // so the status becomes Pending Review and it appears in the Purchase queue again.
+        // DRAFT requirements are saved as-is without auto-submit.
+        if (!thenSubmit && originalStatus && originalStatus !== REQUIREMENT_STATUS.DRAFT) {
+          await requirementAction(editingNo, 'submit', Number(rec.version) || 1);
+          await refresh();
+          flash('ok', `Item Requirement ${rec.requirementNumber} updated and submitted to Purchase.`);
+          setMode('list');
+          setEditingNo(null);
+          return;
+        }
       } else {
         rec = (await createRequirementApi(payload(), newCreateToken())).record;
       }
@@ -657,6 +668,15 @@ const ProductionItemRequirementsPage = () => {
       flash('err', `${no} is Completed and cannot be edited.`);
       return;
     }
+    // For requirements already submitted (PENDING_REVIEW or higher), allow
+    // direct editing without cancelling. The status will be reset to Pending
+    // Review after saving, so the requirement remains visible in the Purchase queue.
+    if (rec.status === REQUIREMENT_STATUS.PENDING_REVIEW) {
+      openEdit(no, rec);
+      return;
+    }
+    // For other non-editable statuses, show the cancel confirmation
+    // (existing behaviour for DRAFT/CANCELLED is handled by isRequirementEditable above).
     const ok = window.confirm(
       `${no} is "${rec.status}".\n\nEditing will cancel this requirement and re-open it as a Draft, so Store must review it again.\n\nContinue?`
     );
@@ -756,8 +776,20 @@ const ProductionItemRequirementsPage = () => {
               />
             </div>
             <div className="field-group">
+              <label>Purchase Type *</label>
+              <select
+                required
+                value={form.purchaseType}
+                onChange={(e) => setField('purchaseType', e.target.value)}
+              >
+                <option value="">— Select Purchase Type —</option>
+                <option value="REGULAR_PO">Regular PO</option>
+                <option value="PROJECT_PO">Project PO</option>
+              </select>
+            </div>
+            <div className="field-group">
               <label>Sales Order Ref</label>
-              <select value={form.soNumber} onChange={(e) => void handleSOChange(e.target.value)} disabled={salesOrdersLoading}>
+              <select value={form.soNumber} onChange={(e) => void handleSOChange(e.target.value)} disabled={salesOrdersLoading || salesOrderItemsLoading}>
                 <option value="">{salesOrdersLoading ? 'Loading Sales Orders…' : '— Select Sales Order —'}</option>
                 {salesOrders.map((so) => (
                   <option key={so.reference} value={so.reference}>
@@ -765,11 +797,22 @@ const ProductionItemRequirementsPage = () => {
                   </option>
                 ))}
               </select>
+              {salesOrderItemsLoading && <p role="status">Fetching Sales Order items…</p>}
               {salesOrderError && <p className="form-error" role="alert">{salesOrderError}</p>}
             </div>
             <div className="field-group">
               <label>Customer</label>
               <input type="text" value={form.customer} onChange={(e) => setField('customer', e.target.value)} />
+            </div>
+            <div className="field-group">
+              <label>Enquiry Ref</label>
+              <input
+                type="text"
+                value={form.enquiryRef}
+                readOnly
+                placeholder="Auto-filled from Sales Order"
+                style={{ background: '#f1f5f9', cursor: 'default' }}
+              />
             </div>
             <div className="field-group">
               <label>
@@ -874,35 +917,54 @@ const ProductionItemRequirementsPage = () => {
               <thead>
                 <tr>
                   <th style={{ width: '68px' }}>SL.No</th>
-                  <th>Material *</th>
+                  <th>Item / Part No. *</th>
+                  <th>Material Description</th>
                   <th style={{ width: '90px' }}>Qty *</th>
                   <th style={{ width: '110px' }}>Unit</th>
-                  <th style={{ width: '130px' }}>Grade / Spec</th>
+                  {form.purchaseType === 'PROJECT_PO'
+                    ? <th style={{ width: '130px' }}>HSN Code</th>
+                    : <th style={{ width: '130px' }}>Grade / Spec</th>}
                   <th style={{ width: '130px' }}>Size</th>
                   <th style={{ width: '130px' }}>Purpose</th>
-                  <th style={{ width: '54px' }}></th>
+                  <th style={{ width: '90px' }}>Action (Remove)</th>
                 </tr>
               </thead>
               <tbody>
                 {form.items.map((it, idx) => {
-                  const master = masterOf(it);
-                  const specFromMaster = Boolean(master && String(master.specification || master.spec || '').trim());
                   return (
                   <tr key={it.lineId || `new-${idx}`}>
                     <td style={{ textAlign: 'center', color: '#94a3b8', fontWeight: 600 }}>{idx + 1}</td>
                     <td>
-                      <MaterialNameSelector
-                        value={it.itemName || ''}
-                        items={inventoryRecords}
-                        onSelect={(item) => handleMaterialSelect(idx, item)}
-                        onClear={() => handleMaterialClear(idx)}
-                        showAvailability={false}
+                      <ProductionRequirementPartNumberInput
+                        value={it.itemPartNo || ''}
+                        onChange={(value) => setForm((current) => ({
+                          ...current,
+                          items: current.items.map((line, lineIndex) => lineIndex === idx
+                            ? { ...line, itemPartNo: value, itemCode: value, itemId: '', inventoryItemId: '' }
+                            : line)
+                        }))}
+                        onSelect={(selected) => setForm((current) => ({
+                          ...current,
+                          items: current.items.map((line, lineIndex) => lineIndex === idx
+                            ? { ...line, ...selected }
+                            : line)
+                        }))}
+                      />
+                    </td>
+                    <td>
+                      <input
+                        type="text"
+                        className="action-select form-input"
+                        value={it.materialDescription || ''}
+                        placeholder="Enter material description"
+                        onChange={(e) => setLine(idx, 'materialDescription', e.target.value)}
                       />
                     </td>
                     <td>
                       <input
                         type="number"
                         min="0"
+                        step={DECIMAL_QUANTITY_UNITS.has(String(it.unit || '').trim().toLowerCase()) ? 'any' : '1'}
                         className="action-select form-input"
                         value={it.quantity}
                         onChange={(e) => setLine(idx, 'quantity', e.target.value)}
@@ -912,9 +974,6 @@ const ProductionItemRequirementsPage = () => {
                       <select
                         className="action-select form-input"
                         value={it.unit}
-                        disabled={Boolean(it.itemId)}
-                        title={it.itemId ? 'From Inventory' : ''}
-                        style={it.itemId ? READONLY_CELL : undefined}
                         onChange={(e) => setLine(idx, 'unit', e.target.value)}
                       >
                         {!it.unit && <option value="">— Unit —</option>}
@@ -926,18 +985,28 @@ const ProductionItemRequirementsPage = () => {
                         ))}
                       </select>
                     </td>
-                    <td>
-                      <input
-                        type="text"
-                        className="action-select form-input"
-                        value={it.specification}
-                        readOnly={specFromMaster}
-                        title={specFromMaster ? 'From Inventory' : ''}
-                        style={specFromMaster ? READONLY_CELL : undefined}
-                        placeholder="e.g. EN8"
-                        onChange={(e) => setLine(idx, 'specification', e.target.value)}
-                      />
-                    </td>
+                    {form.purchaseType === 'PROJECT_PO' ? (
+                      <td>
+                        <input
+                          type="text"
+                          className="action-select form-input"
+                          value={it.hsnCode || ''}
+                          maxLength={32}
+                          placeholder="Enter HSN Code"
+                          onChange={(e) => setLine(idx, 'hsnCode', e.target.value)}
+                        />
+                      </td>
+                    ) : (
+                      <td>
+                        <input
+                          type="text"
+                          className="action-select form-input"
+                          value={it.specification}
+                          placeholder="e.g. EN8"
+                          onChange={(e) => setLine(idx, 'specification', e.target.value)}
+                        />
+                      </td>
+                    )}
                     <td>
                       <input
                         type="text"
@@ -960,7 +1029,6 @@ const ProductionItemRequirementsPage = () => {
                       <button
                         className="button-small button-secondary"
                         onClick={() => removeLine(idx)}
-                        disabled={form.items.length === 1}
                         title="Remove item"
                       >
                         ✕
@@ -973,11 +1041,11 @@ const ProductionItemRequirementsPage = () => {
             </table>
           </div>
           <div className="form-actions" style={{ justifyContent: 'flex-start', marginTop: '14px' }}>
-            <button className="button-primary" onClick={() => handleSave(false)}>
+            <button className="button-primary" onClick={() => handleSave(false)} disabled={salesOrderItemsLoading}>
               {editingNo ? 'Save Changes' : 'Save Draft'}
             </button>
-            <button className="button-primary" onClick={handleSubmitOnly}>
-              Submit to Store
+            <button className="button-primary" onClick={handleSubmitOnly} disabled={salesOrderItemsLoading}>
+              {form.purchaseType === 'PROJECT_PO' ? 'Submit to Purchase' : 'Submit to Store'}
             </button>
             <button
               className="button-secondary"
@@ -1026,7 +1094,7 @@ const ProductionItemRequirementsPage = () => {
                 className="button-primary"
                 onClick={() => handleSubmit(requirement.requirementNumber)}
               >
-                Submit to Store
+                {requirement.purchaseType === 'PROJECT_PO' ? 'Submit to Purchase' : 'Submit to Store'}
               </button>
             )}
             <button className="button-secondary" onClick={() => { setMode('list'); setMessage(null); }}>
@@ -1046,6 +1114,7 @@ const ProductionItemRequirementsPage = () => {
             <div><strong>Requirement No:</strong> {requirement.requirementNumber}</div>
             <div><strong>Created:</strong> {requirement.requirementDate} by {requirement.createdBy}</div>
             <div><strong>Project ID:</strong> {requirement.projectId || '—'}</div>
+            <div><strong>Purchase Type:</strong> <span className={badgeClass(requirement.purchaseType)}>{purchaseTypeLabel(requirement.purchaseType)}</span></div>
             <div><strong>Sales Order:</strong> {requirement.soNumber || '—'}</div>
             <div><strong>Customer:</strong> {requirement.customer || '—'}</div>
             <div>
@@ -1070,10 +1139,12 @@ const ProductionItemRequirementsPage = () => {
             <div><strong>Required Date:</strong> {requirement.requiredDate || '—'}</div>
             <div><strong>Submitted At:</strong> {requirement.submittedAt || '—'}</div>
             <div>
-              <strong>Store Review:</strong>{' '}
-              {requirement.storeReview
-                ? `${requirement.storeReview.reviewedBy} · ${requirement.storeReview.reviewedAt}`
-                : 'Pending'}
+              <strong>{requirement.purchaseType === 'PROJECT_PO' ? 'Purchase Workflow:' : 'Store Review:'}</strong>{' '}
+              {requirement.purchaseType === 'PROJECT_PO'
+                ? (requirement.projectPurchaseWorkflow?.status || 'Awaiting Purchase review')
+                : requirement.storeReview
+                  ? `${requirement.storeReview.reviewedBy} · ${requirement.storeReview.reviewedAt}`
+                  : 'Pending'}
             </div>
             {(requirement.attachments || []).length > 0 && (
               <div style={{ gridColumn: '1 / -1', display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
@@ -1115,7 +1186,7 @@ const ProductionItemRequirementsPage = () => {
                 <tr>
                   <th>SL.No</th>
                   <th>Material</th>
-                  <th>Grade / Spec</th>
+                  {requirement.purchaseType === 'PROJECT_PO' ? <th>HSN Code</th> : <th>Grade / Spec</th>}
                   <th>Size</th>
                   <th>Purpose</th>
                   <th>Qty</th>
@@ -1134,7 +1205,7 @@ const ProductionItemRequirementsPage = () => {
                       <strong>{l.itemName}</strong>
                       {!l.inventoryMatched && <span className={badgeClass('Not In Stock')}>Not in inventory</span>}
                     </td>
-                    <td>{l.specification || '—'}</td>
+                    <td>{requirement.purchaseType === 'PROJECT_PO' ? (l.hsnCode || '—') : (l.specification || '—')}</td>
                     <td>{l.size || '—'}</td>
                     <td>{l.purpose || '—'}</td>
                     <td>{qty(l.requiredQty)}</td>
@@ -1289,6 +1360,7 @@ const ProductionItemRequirementsPage = () => {
                 <th>Project ID</th>
                 <th>Production Job</th>
                 <th>Sales Order</th>
+                <th>Purchase Type</th>
                 <th>Items</th>
                 <th>Store Review</th>
                 <th>Status</th>
@@ -1298,7 +1370,7 @@ const ProductionItemRequirementsPage = () => {
             <tbody>
               {filtered.length === 0 ? (
                 <tr>
-                  <td colSpan="9" className="no-history-row">
+                  <td colSpan="10" className="no-history-row">
                     No item requirements yet. Create one with “+ New Item Requirement”.
                   </td>
                 </tr>
@@ -1310,6 +1382,7 @@ const ProductionItemRequirementsPage = () => {
                     <td>{r.projectId || '—'}</td>
                     <td>{r.productionJob || '—'}</td>
                     <td>{r.soNumber || '—'}</td>
+                    <td><span className={badgeClass(r.purchaseType)}>{purchaseTypeLabel(r.purchaseType)}</span></td>
                     <td>{r.items?.length || 0}</td>
                     <td>
                       <span className={badgeClass(r.storeReview ? 'Reviewed' : 'Pending')}>

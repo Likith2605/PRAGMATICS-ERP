@@ -34,13 +34,13 @@ const request = async (path, options = {}, authToken = token) => {
   return { status: response.status, body: await response.json().catch(() => ({})) };
 };
 const start = async () => {
-  const env = { ...process.env, ERP_TEST_MODE: '1', ERP_TEST_DATABASE_URL: databaseUrl, PORT: String(port) };
+  const env = { ...process.env, ERP_TEST_MODE: '1', ERP_TEST_DATABASE_URL: databaseUrl, ERP_RUN_STARTUP_MIGRATIONS: '1', ERP_SKIP_STARTUP_MIGRATIONS: '0', PORT: String(port) };
   delete env.DATABASE_URL;
   child = spawn(process.execPath, ['server.js'], { env, stdio: 'ignore' });
   for (let i = 0; i < 100; i += 1) {
     try {
       const health = await (await fetch(`${base}/api/health`)).json();
-      if (health.ready && health.database?.migrations?.some((row) => row.version === '018_sales_orders')) return;
+      if (health.ready && health.database?.migrations?.some((row) => row.version === '086_quotation_item_part_number')) return;
     } catch { /* waiting for isolated server */ }
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
@@ -82,7 +82,7 @@ try {
     companyDetails: { companyName: 'Isolated Sales Test' },
     customerDetails: { customerName: 'Sales Test Customer', companyName: 'Isolated Sales Test' },
     quotationDetails: { quotationNumber: quoteNo, quotationDate: new Date().toISOString().slice(0, 10), currency: 'INR', projectId },
-    items: [{ itemName: 'Linked test part', quantity: 1, unitPrice: 50, amount: 50 }], totals: { grandTotal: 50 }
+    items: [{ partNumber: 'SO-PART-001', itemName: 'Linked test part', quantity: 1, unitPrice: 50, amount: 50 }], totals: { grandTotal: 50 }
   };
   const quoteCreated = await request('/api/quotations', { method: 'POST', body: JSON.stringify({ data: quotePayload, createToken: randomUUID() }) });
   assert(quoteCreated.status === 201, 'source Quotation is committed to isolated PostgreSQL');
@@ -91,7 +91,7 @@ try {
   const poPayload = {
     poDetails: { customerPoNumber: poNo, customerPoDate: new Date().toISOString().slice(0, 10), projectId, quotationRef: quoteNo, poStatus: 'Received' },
     customerDetails: { customerName: 'Sales Test Customer', companyName: 'Isolated Sales Test' },
-    companyDetails: {}, items: [{ itemName: 'Linked test part', quantity: 1, deliveredQty: 0, balanceQty: 1, unitPrice: 50, amount: 50, gst: '18', unit: 'Nos' }],
+    companyDetails: {},     items: [{ partNumber: 'SO-PART-001', itemName: 'Linked test part', quantity: 1, deliveredQty: 0, balanceQty: 1, unitPrice: 50, amount: 50, gst: '18', unit: 'Nos' }],
     totals: { grandTotal: 59 }, currency: 'INR', amountInWords: 'fifty nine'
   };
   const poCreated = await request('/api/customer-purchase-orders', { method: 'POST', body: JSON.stringify({ createToken: randomUUID(), record: { reference: poNo, date: poPayload.poDetails.customerPoDate, company: 'Isolated Sales Test', payload: poPayload } }) });
@@ -139,7 +139,7 @@ try {
   const soPayload = {
     soDetails: { soNumber, soDate: new Date().toISOString().slice(0, 10), quotationRef: quoteNo, customerPoNumber: poNo, customerPoDate: poPayload.poDetails.customerPoDate, orderStatus: 'Confirmed', currency: 'INR', exchangeRate: 1, projectId },
     customerDetails: { ...quotePayload.customerDetails, customerName: 'Sales Order Contact' }, companyDetails: quotePayload.companyDetails,
-    items: [{ itemName: 'Linked test part', quantity: 1, unitPrice: 50, amount: 50, gstAmount: 9, unit: 'Nos' }],
+    items: [{ partNumber: quotePayload.items[0].partNumber, itemName: 'Linked test part', quantity: 1, unitPrice: 50, amount: 50, gstAmount: 9, unit: 'Nos' }],
     totals: { grandTotal: 59 }, amountInWords: 'fifty nine', amountINR: 59, currency: 'INR'
   };
   const wrongProjectPayload = {
@@ -191,6 +191,7 @@ try {
   const secondRead = await request(`/api/sales-orders/${encodeURIComponent(soNumber)}`, {}, secondToken);
   assert(secondRead.status === 200
     && secondRead.body.record.payload.items[0].itemName === 'Linked test part'
+    && secondRead.body.record.payload.items[0].partNumber === 'SO-PART-001'
     && secondRead.body.record.payload.soDetails.customerPoNumber === poNo
     && secondRead.body.record.payload.soDetails.customerPoDate === poPayload.poDetails.customerPoDate
     && secondRead.body.record.payload.soDetails.quotationRef === quoteNo,

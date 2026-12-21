@@ -33,6 +33,7 @@ import TermsTemplateEditor from '../components/TermsTemplateEditor.jsx';
 import { listPurchaseOrders, getPurchaseOrder, updatePurchaseOrderApi, listProcurementRecords, getSupplierInvoiceApi, importPurchaseOrdersApi } from '../services/procurementIntakeApi.js';
 import { listPurchaseRequestsApi } from '../services/purchaseRequestApi.js';
 import { listInventoryItems } from '../services/inventoryApi.js';
+import { listProcurementDocuments, openProcurementDocument } from '../services/procurementDocumentApi.js';
 import {
   findPurchaseOrderVendor,
   getPurchaseOrderShareMessage,
@@ -174,6 +175,8 @@ const PurchaseOrderPage = () => {
   const [shareStatus, setShareStatus] = useState('');
   const [shareBusy, setShareBusy] = useState(false);
   const [storePdfBusy, setStorePdfBusy] = useState(false);
+  const [showStoreSelectionModal, setShowStoreSelectionModal] = useState(false);
+  const [selectedStoreDestination, setSelectedStoreDestination] = useState('');
   const poImportColumns = ['PO Number','PO Date','Vendor Name','Vendor Code','Project ID','Item Code','Item Description','Quantity','Unit','Rate','GST','Tax Amount','Total Amount','Delivery Date','Payment Terms','Remarks'];
   const validatePOImportRow = (row) => {
     const errors = [];
@@ -248,6 +251,7 @@ const PurchaseOrderPage = () => {
     poDate: new Date().toISOString().slice(0, 10),
     deliveryDueDate: new Date(Date.now() + 10 * 86400000).toISOString().slice(0, 10),
     projectRef: '',
+    storeDestination: 'REGULAR_STORE',
     salesOrderRef: '',
     prRef: '',
     indentRef: '',
@@ -287,6 +291,7 @@ const PurchaseOrderPage = () => {
   // null = not answered yet (compatibility cache shown); [] = server confirmed empty.
   const [serverEnquiries, setServerEnquiries] = useState(null);
   const [serverQuotations, setServerQuotations] = useState(null);
+  const [quotationSourceDocuments, setQuotationSourceDocuments] = useState([]);
   useEffect(() => {
     let active = true;
     loadVendorMaster()
@@ -385,7 +390,7 @@ const PurchaseOrderPage = () => {
    * from the quotation, so the Purchase user never re-enters anything. Only the
    * PO-specific fields stay editable.
    */
-  const loadQuotationAsPO = (quotationNumber) => {
+  const loadQuotationAsPO = async (quotationNumber) => {
     const gate = canCreatePOFromQuotation(quotationNumber);
     if (!gate.allowed) {
       alert(gate.reason);
@@ -398,6 +403,14 @@ const PurchaseOrderPage = () => {
       alert(err.message);
       return;
     }
+    let sourceDocuments = [];
+    try {
+      sourceDocuments = await listProcurementDocuments({ quotationNumber });
+    } catch (error) {
+      alert(`Quotation attachments could not be loaded: ${error.message}`);
+      return;
+    }
+    setQuotationSourceDocuments(sourceDocuments);
     setPoDetails((prev) => ({ ...prev, ...draft.poDetails, poNumber: draft.poNumber }));
     setVendorDetails((prev) => ({ ...prev, ...draft.vendorDetails }));
     setItems(draft.items.map((it) => ({ ...emptyItem, ...it, gst: String(it.gst ?? '') })));
@@ -552,9 +565,74 @@ const PurchaseOrderPage = () => {
     }
   };
 
+
+  const confirmSendPO = async () => {
+    setStorePdfBusy(true);
+    try {
+      const poNumber = selectedPO?.poDetails?.poNumber;
+      const destination = selectedStoreDestination;
+      if (!poNumber) throw new Error('No Purchase Order number.');
+      
+      // Generate/retrieve the PDF
+      const current = await getPurchaseOrder(poNumber);
+      if (!current || !current.version) throw new Error('Purchase Order not found in PostgreSQL.');
+      const documentPayload = current.payload || selectedPO?.poDetails;
+      
+      // Save the document to Store workflow
+      const meta = await saveWorkflowDocument(
+        new File([], `PurchaseOrder-${poNumber}.pdf`, { type: 'application/pdf' })
+      );
+      meta.kind = 'Purchase Order';
+      const stamped = { ...documentPayload, poDocuments: [...(documentPayload.poDocuments || []), meta] };
+      
+      // Update the PO in PostgreSQL
+      const confirmed = await updatePurchaseOrderApi(poNumber, { ...current, payload: stamped }, Number(current.version));
+      const persistedRecord = confirmed.record || { ...current, payload: stamped };
+      
+      // Add to history
+      setHistory((prev) => prev.some((row) => String(row.reference) === String(poNumber))
+        ? prev.map((row) => String(row.reference) === String(poNumber) ? { ...row, ...persistedRecord } : row)
+        : [persistedRecord, ...prev]);
+      
+      // Push notification with destination info
+      const destinationNames = { REGULAR_STORE: 'Regular Store', PROJECT_STORE: 'Project Store' };
+      pushNotification({
+        title: 'Purchase Order Copy sent to Store',
+        message: `The Purchase Order copy for ${poNumber} (${destinationNames[destination] || destination}) has been sent to the Store module. The PO remains unchanged; stock will only be updated through the Material Receipt workflow.`,
+        type: 'info',
+        reference: poNumber,
+        targetDept: 'Store Department',
+        link: `/material-receipts?po=${encodeURIComponent(poNumber)}`,
+        docId: meta.id,
+        docName: meta.name
+      });
+      
+      // Reset modal
+      setShowStoreSelectionModal(false);
+      setSelectedStoreDestination('');
+      setStorePdfBusy(false);
+      
+      // Reload data
+      void reloadPurchaseOrderHistory().catch(() => {});
+    } catch (err) {
+      console.error('Failed to send PO copy to Store', err);
+      alert(err.message || 'Failed to send Purchase Order copy to Store.');
+      setStorePdfBusy(false);
+    }
+  };
+
   const handleSavePO = async (e) => {
     e.preventDefault();
     const editingExistingPO = selectedPO?.poDetails?.poNumber === poDetails.poNumber;
+    const storeDestination = String(poDetails.storeDestination || 'REGULAR_STORE').toUpperCase();
+    if (!['REGULAR_STORE', 'PROJECT_STORE', 'CONSUMABLES_STORE'].includes(storeDestination)) {
+      alert('Select a valid Store Destination.');
+      return;
+    }
+    if (storeDestination !== 'CONSUMABLES_STORE' && !String(poDetails.projectRef || '').trim()) {
+      alert('Project ID is required for Regular Store and Project Store Purchase Orders.');
+      return;
+    }
     if (!vendorDetails.vendorName.trim() && !vendorDetails.companyName.trim()) {
       alert('Please enter Vendor / Supplier Name.');
       return;
@@ -585,13 +663,17 @@ const PurchaseOrderPage = () => {
       return;
     }
 
+    const savedPoDetails = storeDestination === 'CONSUMABLES_STORE'
+      ? { ...poDetails, projectRef: '', projectId: '', salesOrderRef: '', soNumber: '' }
+      : poDetails;
     const payload = {
-      poDetails,
+      poDetails: savedPoDetails,
       vendorDetails,
       companyDetails,
       items: computedItems,
       totals,
-      amountInWords
+      amountInWords,
+      sourceQuotationDocuments: selectedPO?.sourceQuotationDocuments || quotationSourceDocuments
     };
 
     try {
@@ -605,6 +687,8 @@ const PurchaseOrderPage = () => {
         const created = await createPurchaseOrderFromQuotation(poDetails.quotationRef, {
           poNumber: poDetails.poNumber,
           poDate: poDetails.poDate,
+          projectRef: savedPoDetails.projectRef,
+          storeDestination: poDetails.storeDestination,
           deliveryDueDate: poDetails.deliveryDueDate,
           poStatus: poDetails.poStatus,
           deliveryAddress: poDetails.deliveryAddress,
@@ -620,7 +704,8 @@ const PurchaseOrderPage = () => {
           shipToAddress: poDetails.shipToAddress,
           shipToMobile: poDetails.shipToMobile,
           packingCharges: poDetails.packingCharges,
-          freight: poDetails.freight
+          freight: poDetails.freight,
+          sourceQuotationDocuments: quotationSourceDocuments
         });
         await reloadPurchaseOrderHistory().catch(() => {});
         setSelectedPO(created.payload);
@@ -962,6 +1047,53 @@ const PurchaseOrderPage = () => {
         );
       })()}
 
+      {mode === 'list' && (() => {
+        const quotations = (serverQuotations || readStoredList('vendorQuotations'));
+        const readyQuotes = quotations.filter((quotation) => ['Accepted', 'Approved', 'PO Created', 'Ordered'].includes(String(quotation.status)));
+        if (!readyQuotes.length) return null;
+        return (
+          <div className="content-block">
+            <div className="block-header">
+              <div>
+                <h2>Accepted Quotations / Ready for PO</h2>
+                <p className="section-description">Only Admin-approved accepted quotations can create a PO. Each PO retains its quotation, enquiry and indent references.</p>
+              </div>
+              <span className="count-badge">{readyQuotes.length} Quotations</span>
+            </div>
+            <div className="history-table-wrapper">
+              <table className="history-table">
+                <thead><tr><th>Quotation</th><th>Vendor</th><th>Enquiry</th><th>Indent</th><th>Project / SO</th><th>Date</th><th>Total</th><th>Approval</th><th>Action</th></tr></thead>
+                <tbody>{readyQuotes.map((quotation) => {
+                  const linkedPO = history.find((order) => String(order.payload?.poDetails?.quotationRef || order.quotationRef || '') === String(quotation.quotationNumber));
+                  const canCreate = canCreatePOFromQuotation(quotation.quotationNumber).allowed;
+                  const details = quotation.poDetails || {};
+                  const sourceEnquiry = (serverEnquiries || readStoredList('vendorEnquiries')).find((enquiry) => String(enquiry.enquiryNumber) === String(quotation.enquiryNumber));
+                  const total = quotation.totalWithTax ?? quotation.grandTotal ?? quotation.totals?.grandTotal ?? quotation.totalAmount ?? quotation.total ?? quotation.payload?.totalWithTax ?? quotation.payload?.totalAmount ?? 0;
+                  return (
+                    <tr key={quotation.quotationNumber}>
+                      <td><strong>{quotation.quotationNumber}</strong></td>
+                      <td>{quotation.vendorName || '-'}</td>
+                      <td>{quotation.enquiryNumber || '-'}</td>
+                      <td>{quotation.indentNumber || quotation.indentRef || sourceEnquiry?.indentNumber || '-'}</td>
+                      <td>{[quotation.projectId || sourceEnquiry?.projectId || details.projectRef, quotation.soNumber || sourceEnquiry?.soNumber || details.salesOrderRef].filter(Boolean).join(' / ') || '-'}</td>
+                      <td>{quotation.quotationDate || quotation.date || '-'}</td>
+                      <td>{parseINR(total).toLocaleString('en-IN', { style: 'currency', currency: 'INR' })}</td>
+                      <td>{quotation.status === 'PO Created' || quotation.status === 'Ordered' ? 'Approved · PO Created' : 'Admin Approved'}</td>
+                      <td>{linkedPO
+                        ? <button type="button" className="button-small" onClick={() => loadPOForView(linkedPO.reference)}>View PO {linkedPO.reference}</button>
+                        : canCreate
+                          ? <button type="button" className="button-small button-primary" onClick={() => loadQuotationAsPO(quotation.quotationNumber)}>Create PO</button>
+                          : <span className="vq-secondary-text">Already converted</span>}
+                      </td>
+                    </tr>
+                  );
+                })}</tbody>
+              </table>
+            </div>
+          </div>
+        );
+      })()}
+
       <div className="content-block">
         {mode === 'list' && (
           <>
@@ -1215,6 +1347,7 @@ const PurchaseOrderPage = () => {
                   <div><strong>Purchase Indent:</strong> {poDetails.indentRef || '-'}</div>
                   <div><strong>Vendor Enquiry:</strong> {poDetails.enquiryRef || '-'}</div>
                   <div><strong>Vendor Quotation:</strong> {poDetails.quotationRef || '-'}</div>
+                  <div><strong>Approval:</strong> Admin Approved</div>
                   <div><strong>Sales Order:</strong> {poDetails.salesOrderRef || '-'}</div>
                   <div><strong>Project ID:</strong> {poDetails.projectRef || '-'}</div>
                 </div>
@@ -1232,6 +1365,18 @@ const PurchaseOrderPage = () => {
                     value={poDetails.poNumber}
                     onChange={(e) => setPoDetails({ ...poDetails, poNumber: e.target.value })}
                   />
+                </div>
+                <div className="field-group">
+                  <label>Store Destination *</label>
+                  <select
+                    required
+                    value={poDetails.storeDestination || 'REGULAR_STORE'}
+                    onChange={(e) => setPoDetails({ ...poDetails, storeDestination: e.target.value })}
+                  >
+                    <option value="REGULAR_STORE">Regular Store</option>
+                    <option value="PROJECT_STORE">Project Store</option>
+                    <option value="CONSUMABLES_STORE">Consumables Store</option>
+                  </select>
                 </div>
                 <div className="field-group">
                   <label>PO Date</label>
@@ -1266,10 +1411,12 @@ const PurchaseOrderPage = () => {
                   />
                 </div>
                 <div className="field-group">
-                  <label>Project / SO Reference</label>
+                  <label>Project ID {poDetails.storeDestination === 'CONSUMABLES_STORE' ? '(not used)' : '*'}</label>
                   <input
                     type="text"
-                    placeholder="e.g. PRAG-PRJ-01 or SO-XXXX"
+                    placeholder="e.g. PRAG-PRJ-01"
+                    required={poDetails.storeDestination !== 'CONSUMABLES_STORE'}
+                    disabled={poDetails.storeDestination === 'CONSUMABLES_STORE'}
                     value={poDetails.projectRef}
                     onChange={(e) => setPoDetails({ ...poDetails, projectRef: e.target.value })}
                   />
@@ -1304,6 +1451,7 @@ const PurchaseOrderPage = () => {
                         indentRef: indentNo,
                         salesOrderRef: ind.soNumber || prev.salesOrderRef,
                         projectRef: ind.projectId || prev.projectRef,
+                        storeDestination: ind.purchaseType === 'PROJECT_PO' ? 'PROJECT_STORE' : ind.purchaseType === 'CONSUMABLES' ? 'CONSUMABLES_STORE' : 'REGULAR_STORE',
                         deliveryDueDate: ind.requiredDate || prev.deliveryDueDate,
                         notes: `Converted from Purchase Indent ${indentNo} (Sales Order ${ind.soNumber}).`
                       }));
@@ -1848,6 +1996,17 @@ const PurchaseOrderPage = () => {
                   <FileText size={14} aria-hidden="true" /> {storePdfBusy ? 'Updating Store PDF…' : 'PO PDF sent to Store'}
                 </button>
               ))}
+              {(selectedPO.sourceQuotationDocuments || []).map((document) => (
+                <button
+                  key={document.id}
+                  type="button"
+                  className="button-secondary"
+                  onClick={() => openProcurementDocument(document.id)}
+                  title="Open the original Vendor Quotation attachment"
+                >
+                  <FileText size={14} aria-hidden="true" /> Quotation: {document.fileName || document.name || 'Attachment'}
+                </button>
+              ))}
               <button
                 className="button-secondary"
                 onClick={() => {
@@ -1882,6 +2041,19 @@ const PurchaseOrderPage = () => {
                 </button>
               )}
             </div>
+
+            {selectedPO.sourceQuotation && (
+              <div className="content-block no-print" style={{ marginBottom: '16px' }}>
+                <strong>Vendor Quotation Approval Traceability</strong>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '16px', marginTop: '8px', color: '#475569', fontSize: '13px' }}>
+                  <span>Quotation: {selectedPO.sourceQuotation.quotationNumber}</span>
+                  <span>Revision: {String(selectedPO.sourceQuotation.revisionNumber ?? selectedPO.quotationRevisionNumber ?? 0).padStart(2, '0')}</span>
+                  <span>Status: {selectedPO.sourceQuotation.approvalStatus || 'Admin Approved'}</span>
+                  {selectedPO.sourceQuotation.acceptedBy && <span>Approved by: {selectedPO.sourceQuotation.acceptedBy}</span>}
+                  {selectedPO.sourceQuotation.acceptedDate && <span>Approved on: {selectedPO.sourceQuotation.acceptedDate}</span>}
+                </div>
+              </div>
+            )}
 
             <div className="doc-page-container">
               <div
@@ -1937,37 +2109,7 @@ const PurchaseOrderPage = () => {
                     <div className="doc-box-body">
                       <div><strong>PO Number:</strong> {selectedPO.poDetails?.poNumber || '-'}</div>
                       <div><strong>PO Date:</strong> {selectedPO.poDetails?.poDate || '-'}</div>
-                      <div><strong>Your Ref No.:</strong> {selectedPO.poDetails?.yourRefNo || selectedPO.poDetails?.quotationRef || '-'}</div>
-                      <div><strong>Your Ref Date:</strong> {selectedPO.poDetails?.yourRefDate || selectedPO.poDetails?.quotationDate || '-'}</div>
-                      {selectedPO.poDetails?.deliveryDueDate && (
-                        <div><strong>Target Delivery:</strong> {selectedPO.poDetails.deliveryDueDate}</div>
-                      )}
-                      {selectedPO.poDetails?.projectRef && (
-                        <div><strong>Project Ref:</strong> {selectedPO.poDetails.projectRef}</div>
-                      )}
-                      <div><strong>Payment Terms:</strong> {selectedPO.poDetails?.paymentTerms || '30 Days'}</div>
-                      <div><strong>Status:</strong> {progressOf(history.find((h) => String(h.reference) === String(selectedPO.poDetails?.poNumber))).status || selectedPO.poDetails?.poStatus || 'Issued'}</div>
-                      {selectedPO.poDetails?.indentRef && (
-                        <div><strong>Purchase Indent:</strong> {selectedPO.poDetails.indentRef}</div>
-                      )}
-                      {selectedPO.poDetails?.salesOrderRef && (
-                        <div><strong>Sales Order:</strong> {selectedPO.poDetails.salesOrderRef}</div>
-                      )}
-                      {(() => {
-                        const prog = progressOf(history.find((h) => String(h.reference) === String(selectedPO.poDetails?.poNumber)));
-                        if (!prog.ordered) return null;
-                        return (
-                          <>
-                            <div style={{ fontWeight: 700 }}>
-                              Ordered: {prog.ordered} | Physical receipt balance: {prog.physicalReceiptBalance} | Accepted quantity shortage: {prog.acceptedQuantityShortage}
-                              {prog.status === 'Fully Received' ? ' - Fully Received' : prog.status === 'Received / Awaiting QC' ? ' - Awaiting Quality Check' : ''}
-                            </div>
-                            <div style={{ fontWeight: 600, fontSize: '12px', color: '#475569' }}>
-                              Original Received: {prog.originalArrived} | Original Accepted: {prog.originalAccepted} | Rejected: {prog.rejected} | Replacement Received: {prog.replacementArrived} | Replacement Accepted: {prog.replacementAccepted} | Total Accepted: {prog.totalAccepted} | QC Pending: {prog.qcPending} | Unresolved Rejected: {prog.openRejected}
-                            </div>
-                          </>
-                        );
-                      })()}
+                      <div><strong>Payment Terms:</strong> {selectedPO.poDetails?.paymentTerms || '30 Days from Invoice'}</div>
                     </div>
                   </div>
                 </div>

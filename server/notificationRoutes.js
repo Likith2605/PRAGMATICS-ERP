@@ -79,7 +79,7 @@ router.get('/', async (req, res) => {
   if (!access.allDepartments) values.push(access.department);
   const result = await getPool().query(
     `SELECT n.id, n.notification_type, n.title, n.message, n.reference_id,
-            n.target_department, n.navigation_path, n.created_at,
+            n.target_department, n.navigation_path, n.created_at, n.resolved_at,
             (r.read_at IS NOT NULL) AS is_read,
             count(*) FILTER (WHERE r.read_at IS NULL) OVER () AS unread_count
      FROM erp_notifications n
@@ -100,6 +100,8 @@ router.get('/', async (req, res) => {
     link: row.navigation_path,
     dateTime: new Date(row.created_at).toLocaleString(),
     createdAt: row.created_at,
+    resolvedAt: row.resolved_at,
+    resolved: Boolean(row.resolved_at),
     read: row.is_read
   }));
   res.json({ records, unreadCount: Number(result.rows[0]?.unread_count || 0) });

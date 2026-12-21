@@ -162,20 +162,20 @@ assert.equal(request.customerName, 'Test Customer');
 assert.deepEqual(JSON.parse(localStorage.getItem('productionJobCards')), staleJobCards,
   'dispatch eligibility uses PostgreSQL and never replaces or trusts the stale browser Job Card snapshot');
 assert.equal(server.get('productionDispatchRequests').size, 1, 'dispatch request is committed to the shared backend record store');
-assert.equal(JSON.parse(localStorage.getItem('notifications')).filter((item) => item.targetDept === 'Sales Department').length, 1);
+assert.equal(JSON.parse(localStorage.getItem('notifications')).filter((item) => item.targetDept === 'Store Department').length, 1);
 await assert.rejects(() => dispatch.requestProductionDispatch('JC-DISPATCH-001'), /already exists/);
 assert.equal(server.get('productionDispatchRequests').size, 1, 'duplicate request does not create a second backend record');
 
 // Simulate a second computer/login with an empty local request cache.
 save('productionDispatchRequests', []);
-loginAs('Sales Department', 'sales_employee', 'Sales User');
-const visibleToSales = await dispatch.refreshProductionDispatchRequests();
-assert.equal(visibleToSales.length, 1, 'Sales pulls the pending request from the backend after login');
-assert.equal(visibleToSales[0].status, 'Pending');
+loginAs('Store Department', 'store_employee', 'Store User');
+const visibleToStore = await dispatch.refreshProductionDispatchRequests();
+assert.equal(visibleToStore.length, 1, 'Store pulls the pending request from the backend after login');
+assert.equal(visibleToStore[0].status, 'Pending');
 await assert.rejects(() => dispatch.requestProductionDispatch('JC-DISPATCH-001'), /only Production users/);
-loginAs('Store Department', 'store_manager', 'Store User');
-await assert.rejects(() => dispatch.linkDispatchRequestToChallan({ requestId: request.id, challanNumber: 'DC-STORE', quantity: 8 }), /only Sales users/);
 loginAs('Sales Department', 'sales_employee', 'Sales User');
+await assert.rejects(() => dispatch.linkDispatchRequestToChallan({ requestId: request.id, challanNumber: 'DC-STORE', quantity: 8 }), /only Store users/);
+loginAs('Store Department', 'store_employee', 'Store User');
 await assert.rejects(() => dispatch.linkDispatchRequestToChallan({ requestId: request.id, challanNumber: 'DC-OVER', quantity: 11 }), /no more than 10/);
 
 await dispatch.linkDispatchRequestToChallan({ requestId: request.id, challanNumber: 'DC-DISPATCH-001', quantity: 8 });

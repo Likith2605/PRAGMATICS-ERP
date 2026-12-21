@@ -40,9 +40,26 @@ export const cacheConfirmedProcurementRecord = (kind, record) => {
   try { localStorage.setItem(key, JSON.stringify(next)); } catch { /* cache is never proof of persistence */ }
 };
 
-export const listProcurementRecords = async (kind) => {
-  const records = (await request(`/${encodeURIComponent(kind)}`)).records || [];
-  cacheConfirmedProcurementRecords(kind, records);
+const mergeConfirmedProcurementRecords = (kind, records) => {
+  const key = LEGACY_KEYS[kind];
+  if (!key || typeof localStorage === 'undefined') return;
+  const idField = { purchaseIndent: 'indentNumber', vendorEnquiry: 'enquiryNumber', vendorQuotation: 'quotationNumber' }[kind];
+  let cached = [];
+  try { cached = JSON.parse(localStorage.getItem(key) || '[]'); } catch { /* replace malformed compatibility cache */ }
+  const byId = new Map((Array.isArray(cached) ? cached : []).map((item) => [String(item?.[idField]), item]));
+  records.forEach((record) => { if (record?.[idField]) byId.set(String(record[idField]), record); });
+  try { localStorage.setItem(key, JSON.stringify(Array.from(byId.values()))); } catch { /* cache is never proof of persistence */ }
+};
+
+export const listProcurementRecords = async (kind, params = {}) => {
+  const query = new URLSearchParams(
+    Object.entries(params || {}).filter(([, value]) => value !== undefined && value !== null && String(value) !== '')
+  ).toString();
+  const records = (await request(`/${encodeURIComponent(kind)}${query ? `?${query}` : ''}`)).records || [];
+  // A scoped response (e.g. Project PO or Regular Store indents) must not erase
+  // cached records of the other scope; only a complete listing replaces it.
+  if (query) mergeConfirmedProcurementRecords(kind, records);
+  else cacheConfirmedProcurementRecords(kind, records);
   return records;
 };
 export const searchVendorEnquiryVendors = async (query) => {
@@ -50,7 +67,12 @@ export const searchVendorEnquiryVendors = async (query) => {
   if (!Array.isArray(body.records)) throw new Error('Vendor Enquiry vendor search response did not contain a record list.');
   return body.records;
 };
-export const getProcurementRecord = async (kind, id) => (await request(`/${encodeURIComponent(kind)}/${encodeURIComponent(id)}`)).record;
+export const getProcurementRecord = async (kind, id, params = {}) => {
+  const query = new URLSearchParams(
+    Object.entries(params || {}).filter(([, value]) => value !== undefined && value !== null && String(value) !== '')
+  ).toString();
+  return (await request(`/${encodeURIComponent(kind)}/${encodeURIComponent(id)}${query ? `?${query}` : ''}`)).record;
+};
 export const reserveProcurementNumber = async (kind) => (await request(`/sequences/${encodeURIComponent(kind)}/next`)).number;
 export const createProcurementRecord = async (kind, data, createToken) => {
   const result = await request(`/${encodeURIComponent(kind)}`, { method: 'POST', body: JSON.stringify({ data, createToken }) });
@@ -63,6 +85,14 @@ export const createVendorEnquiriesFromIndent = async (data, createToken) => {
     body: JSON.stringify({ data, createToken })
   });
   (result.records || []).forEach((record) => cacheConfirmedProcurementRecord('vendorEnquiry', record));
+  return result;
+};
+export const createProjectPurchaseIndent = async (requirementNumber, items, createToken) => {
+  const result = await request(
+    `/purchase-indents/from-project-requirement/${encodeURIComponent(requirementNumber)}`,
+    { method: 'POST', body: JSON.stringify({ items, createToken }) }
+  );
+  cacheConfirmedProcurementRecord('purchaseIndent', result.record);
   return result;
 };
 export const getVendorQuotationRevisionHistory = async (quotationNumber) =>

@@ -17,10 +17,16 @@ export const invTotalINR = (row) => {
 };
 
 export const invReceivedINR = (row) => {
+  const invoiceDetails = row?.payload?.invoiceDetails;
+  if (invoiceDetails && Object.hasOwn(row || {}, 'customerPoNumber')) {
+    const advanceApplied = Number(row?.advanceAdjustedINR ?? row?.payload?.advanceAdjustedINR ?? invoiceDetails.advanceAdjustedINR);
+    if (Number.isFinite(advanceApplied)) return Math.max(0, advanceApplied);
+    return Math.max(0, convertToINR(Number(invoiceDetails.advanceAdjusted) || 0, invCurrency(row), invoiceDetails.exchangeRate));
+  }
   const stored = Number(row?.receivedINR);
   if (Number.isFinite(stored) && stored > 0) return stored;
   if (invCurrency(row) !== 'INR') return Number(row?.payload?.receivedINR) || 0;
-  return parseINR(row?.status === 'Paid' ? row?.total : row?.amountReceived);
+  return parseINR(row?.status === 'Paid' ? row?.total : 0);
 };
 
 export const invBalanceINR = (row) => {
@@ -70,17 +76,14 @@ export const invReceivableINR = (row) => {
     return Math.max(0, convertToINR(nativeBalance, currency, exchangeRate));
   }
 
-  // Legacy invoices may predate the explicit balance fields. Derive their balance
-  // from the existing total and receipt fields using the invoice's stored FX rate.
+  // Legacy Customer Invoices derive their balance from total and applied advances.
   const storedTotalINR = firstNumericValue(row?.amountINR, payload.amountINR);
   const nativeTotal = firstNumericValue(payload.totals?.grandTotal, row?.total) ?? 0;
   const totalINR = storedTotalINR !== null && storedTotalINR > 0
     ? storedTotalINR
     : convertToINR(nativeTotal, currency, exchangeRate);
-  const storedReceivedINR = firstNumericValue(row?.receivedINR, payload.receivedINR);
-  const nativeReceived = firstNumericValue(details.amountReceived, row?.amountReceived) ?? 0;
-  const receivedINR = storedReceivedINR !== null
-    ? storedReceivedINR
-    : convertToINR(nativeReceived, currency, exchangeRate);
-  return Math.max(0, totalINR - receivedINR);
+  const nativeAdvance = firstNumericValue(details.advanceAdjusted, row?.advanceAdjusted) ?? 0;
+  const advanceINR = firstNumericValue(row?.advanceAdjustedINR, payload.advanceAdjustedINR, details.advanceAdjustedINR) ??
+    convertToINR(nativeAdvance, currency, exchangeRate);
+  return Math.max(0, totalINR - advanceINR);
 };

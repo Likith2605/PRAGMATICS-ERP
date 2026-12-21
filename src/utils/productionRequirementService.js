@@ -90,16 +90,11 @@ const historyEntry = (action, details = '') => ({ ...currentUser(), action, deta
 
 const notify = (payload) => pushNotification(payload);
 
-/**
- * Item Requirements are a Production MANAGER responsibility: a Production
- * Employee must not see or touch this screen. The token is granted only to
- * Production Manager (and Administrator), so both the permission and the
- * department are enforced here.
- */
+/** Item Requirements require the scoped permission and Production department. */
 const requireProduction = () => {
   requirePerm(
     'production.requirement.manage',
-    'Permission denied: only the Production Manager of the Production Department can manage Item Requirements.'
+    'Permission denied: only a Production role or Admin can manage Item Requirements.'
   );
   if (!isProduction()) deny('Only the Production Department can manage Item Requirements.');
 };
@@ -116,49 +111,33 @@ export const ensureRequirementsSeeded = () => {
 
 /* ------------------------------ line normalisation ------------------------------ */
 
-/**
- * Item Master identity check: a requirement line may carry the inventory
- * record's unique id (set by the Material Name selector). Records written
- * before ids existed fall back to their item code, which is unique in the
- * master (see addInventoryItem in storeService).
- */
-const inventoryHasId = (id) => {
-  const s = String(id || '').trim();
-  if (!s) return false;
-  const lower = s.toLowerCase();
-  return getInventoryItems().some(
-    (x) => String(x.id || '').trim() === s || String(x.itemCode || '').toLowerCase() === lower
-  );
-};
-
 const normalizeMaterialName = (value) => String(value || '')
   .replace(/\u00a0/g, ' ')
   .trim()
   .toLowerCase()
   .replace(/\s+/g, ' ')
   .replace(/(\d)\s+(mm|cm|km|kg|mg|ml|m|g|l)\b/g, '$1$2');
-
-const sameText = (a, b) => normalizeMaterialName(a) === normalizeMaterialName(b);
-
-/** Two requirement lines reference the same material (by itemId, else code, else name). */
-const isSameMaterial = (a, b) => {
-  if (a.itemId && b.itemId) return String(a.itemId) === String(b.itemId);
-  if (a.itemCode && b.itemCode) return sameText(a.itemCode, b.itemCode);
-  return sameText(a.itemName, b.itemName);
-};
-
 const normalizeItems = (items) => {
   if (!Array.isArray(items) || items.length === 0) {
     deny('Add at least one item to the Required Item List.');
   }
   const norm = items.map((raw, idx) => {
     const it = raw || {};
+    const itemPartNo = String(
+      it.itemPartNo ?? it.item_part_no ?? it.itemCode ?? it.item_code ?? it.materialCode ?? it.itemName ?? it.item_name ?? it.materialName ?? ''
+    ).trim();
+    const materialDescription = String(
+      it.materialDescription ?? it.material_description ?? it.description ?? it.itemName ?? it.item_name ?? it.materialName ?? ''
+    ).trim();
     const item = {
       lineId: String(it.lineId || `l-${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 6)}`),
-      itemId: String(it.itemId ?? '').trim(),
-      itemName: String(it.itemName ?? '').trim(),
-      itemCode: String(it.itemCode ?? '').trim(),
-      description: String(it.description ?? '').trim(),
+      itemId: String(it.inventoryItemId ?? it.inventory_item_id ?? it.itemId ?? '').trim(),
+      inventoryItemId: String(it.inventoryItemId ?? it.inventory_item_id ?? it.itemId ?? '').trim(),
+      itemPartNo,
+      materialDescription,
+      itemName: materialDescription || itemPartNo,
+      itemCode: String(it.itemCode ?? it.item_code ?? it.materialCode ?? itemPartNo).trim(),
+      description: materialDescription,
       specification: String(it.specification ?? '').trim(),
       size: String(it.size ?? '').trim(),
       purpose: String(it.purpose ?? '').trim(),
@@ -167,16 +146,10 @@ const normalizeItems = (items) => {
       requiredDate: String(it.requiredDate ?? '').trim(),
       remarks: String(it.remarks ?? '').trim()
     };
-    if (!item.itemName) deny('Please select a material/item from Inventory.');
-    if (item.itemId && !inventoryHasId(item.itemId)) deny('Please select a material/item from Inventory.');
-    if (item.quantity <= 0) deny(`"${item.itemName}": quantity must be greater than zero.`);
+    if (!item.itemPartNo) deny('Item / Part No. is required.');
+    if (item.quantity <= 0) deny(`"${item.itemPartNo}": quantity must be greater than zero.`);
     return item;
   });
-  for (let a = 0; a < norm.length; a += 1) {
-    for (let b = a + 1; b < norm.length; b += 1) {
-      if (isSameMaterial(norm[a], norm[b])) deny('This item is already added to the requirement.');
-    }
-  }
   return norm;
 };
 
@@ -342,6 +315,9 @@ export const updateRequirement = (requirementNumber, patch = {}) => {
   requireProduction();
   const rec = getRequirement(requirementNumber);
   if (!rec) deny(`Item Requirement ${requirementNumber} not found.`);
+  if (rec.purchaseType === 'PROJECT_PO') {
+    deny('Project PO requirements are routed to Purchase and cannot create an indent through the Store workflow.');
+  }
   const wasCancelled = rec.status === REQUIREMENT_STATUS.CANCELLED;
   if (rec.status !== REQUIREMENT_STATUS.DRAFT && !wasCancelled) {
     deny('Only Draft or Cancelled Item Requirements can be edited - cancel the requirement before making changes.');
@@ -584,6 +560,7 @@ export const createIndentFromRequirement = ({
       productionJob: rec.productionJob,
       projectId: rec.projectId,
       customer: rec.customer,
+      purchaseType: rec.purchaseType || 'REGULAR_PO',
       source: 'Production Requirement Shortage'
     },
     persistToPostgres: typeof window !== 'undefined' && Boolean(window.document)

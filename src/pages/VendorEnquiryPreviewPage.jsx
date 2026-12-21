@@ -97,7 +97,7 @@ const VendorEnquiryPreviewPage = () => {
   const buildRfqMessage = (enq, vendor) => {
     const lines = (enq.items || []).map(
       (it, i) =>
-        `${i + 1}. ${it.materialName || it.materialId} — Qty ${it.shortageQty || it.requiredQty} ${it.unit || ''}` +
+        `${i + 1}. ${it.materialName || it.materialId} — Qty ${it.enquiryQty || it.shortageQty || it.requiredQty} ${it.unit || ''}` +
         `${it.specification ? ` | Spec: ${it.specification}` : ''}`
     );
     return [

@@ -15,12 +15,16 @@ import enquiryRouter from './server/enquiryRoutes.js';
 import quotationRouter from './server/quotationRoutes.js';
 import salesOrderRouter from './server/salesOrderRoutes.js';
 import deliveryChallanRouter from './server/deliveryChallanRoutes.js';
+import deliveryChallanReferenceRouter from './server/deliveryChallanReferenceRoutes.js';
+import { normalizeDepartment } from './server/departmentAccess.js';
 import customerInvoiceRouter from './server/customerInvoiceRoutes.js';
 import exportInvoiceRouter from './server/exportInvoiceRoutes.js';
 import procurementIntakeRouter from './server/procurementIntakeRoutes.js';
 import materialReceiptRouter from './server/materialReceiptRoutes.js';
 import storeRouter from './server/storeRoutes.js';
 import inventoryRouter from './server/inventoryRoutes.js';
+import consumablesRouter from './server/consumablesRoutes.js';
+import projectStoreRouter from './server/projectStoreRoutes.js';
 import masterRouter from './server/masterRoutes.js';
 import debitNoteRouter from './server/debitNoteRoutes.js';
 import commercialReturnsRouter from './server/commercialReturnRoutes.js';
@@ -37,7 +41,7 @@ import employeeRouter from './server/employeeRoutes.js';
 import departmentRoleCatalogRouter from './server/departmentRoleCatalogRoutes.js';
 import notificationRouter from './server/notificationRoutes.js';
 import vyavasthaRouter from './server/vyavasthaRoutes.js';
-import { checkDatabase, closeDatabase, runMigrations, getMigrationStatus, hasDatabaseConfiguration } from './server/database.js';
+import { checkDatabase, closeDatabase, ensureQuotationTemplates, runMigrations, getMigrationStatus, hasDatabaseConfiguration } from './server/database.js';
 import { startQualityPullSync } from './server/qualityPullSync.js';
 import { validateEmail } from './shared/fieldValidation.js';
 import { authRouter, authenticateRequest, requireDepartmentPermission } from './server/auth.js';
@@ -58,6 +62,9 @@ const hasPostRoute = (router, path) => router.stack.some((layer) =>
 const hasPutRoute = (router, path) => router.stack.some((layer) =>
   layer.route?.path === path && Boolean(layer.route.methods?.put));
 const apiCapabilities = Object.freeze({
+  customerEnquiries: hasGetRoute(enquiryRouter, '/') &&
+    hasPostRoute(enquiryRouter, '/') &&
+    hasPutRoute(enquiryRouter, '/:id'),
   customerPurchaseOrders: hasGetRoute(customerPurchaseOrderRouter, '/'),
   salesOrders: hasGetRoute(salesOrderRouter, '/'),
   inventoryCategoriesMaster: hasGetRoute(masterRouter, '/inventoryCategories'),
@@ -68,6 +75,31 @@ const apiCapabilities = Object.freeze({
     hasPostRoute(procurementIntakeRouter, '/vendor-enquiries/:number/emails'),
   employeeProfiles: hasGetRoute(employeeProfileRouter, '/profiles') &&
     hasGetRoute(employeeProfileRouter, '/profile/:employeeId'),
+  quotationTemplates: hasGetRoute(quotationRouter, '/templates') &&
+    hasGetRoute(quotationRouter, '/templates/:id'),
+  consumablesStore: hasGetRoute(consumablesRouter, '/stock') &&
+    hasGetRoute(consumablesRouter, '/reorder-alerts') &&
+    hasGetRoute(consumablesRouter, '/outward-documents') &&
+    hasPostRoute(consumablesRouter, '/outward-documents') &&
+    hasGetRoute(consumablesRouter, '/reports/:kind') &&
+    hasGetRoute(consumablesRouter, '/outward-reports/:kind'),
+  projectStore: hasGetRoute(projectStoreRouter, '/dashboard') &&
+    hasGetRoute(projectStoreRouter, '/projects') &&
+    hasGetRoute(projectStoreRouter, '/purchase-orders') &&
+    hasGetRoute(projectStoreRouter, '/job-cards') &&
+    hasGetRoute(projectStoreRouter, '/employees') &&
+    hasGetRoute(projectStoreRouter, '/balances') &&
+    hasGetRoute(projectStoreRouter, '/receipts') &&
+    hasPostRoute(projectStoreRouter, '/receipts') &&
+    hasPostRoute(projectStoreRouter, '/receipts/:receiptNumber/qc') &&
+    hasGetRoute(projectStoreRouter, '/issues') &&
+    hasGetRoute(projectStoreRouter, '/issues/my-pending') &&
+    hasPostRoute(projectStoreRouter, '/issues') &&
+    hasPostRoute(projectStoreRouter, '/issues/:issueNumber/acknowledge') &&
+    hasPostRoute(projectStoreRouter, '/returns') &&
+    hasPostRoute(projectStoreRouter, '/adjustments') &&
+    hasGetRoute(projectStoreRouter, '/transactions') &&
+    hasGetRoute(projectStoreRouter, '/reports'),
   vyavasthaSkillMatrices: hasGetRoute(vyavasthaRouter, '/skill-matrices/:employeeId') &&
     hasPutRoute(vyavasthaRouter, '/skill-matrices/:employeeId'),
   postgresNotifications: hasGetRoute(notificationRouter, '/') && hasPostRoute(notificationRouter, '/read'),
@@ -78,6 +110,7 @@ const apiCapabilities = Object.freeze({
 const app = express();
 app.use(cors(createCorsOptions()));
 let databaseReady = !hasDatabaseConfiguration();
+let quotationTemplatesReady = false;
 // Base64 file payloads inflate ~33%; the limit must fit MAX_FILE_BYTES (50 MB)
 // uploads for /api/files alongside the existing ERP state records.
 app.use(express.json({ limit: '120mb' }));
@@ -157,9 +190,13 @@ app.get('/api/health', async (_req, res) => {
         status: degraded ? 'degraded' : 'ok',
         smtp: Boolean(process.env.SMTP_HOST),
         database,
-        ready: databaseReady && (!database.configured || database.connected),
+        ready: databaseReady && quotationTemplatesReady &&
+            (!database.configured || database.connected),
         version: '1.1.0',
-        capabilities: apiCapabilities
+        capabilities: {
+            ...apiCapabilities,
+            quotationTemplatesReady
+        }
     });
 });
 
@@ -173,13 +210,41 @@ app.use('/api/organization-catalogs', departmentRoleCatalogRouter);
 app.use('/api/ballooning', requireDepartmentPermission('ballooning.view', 'ballooning.manage'), ballooningRouter);
 app.use('/api/enquiries', enquiryRouter);
 app.use('/api/quotations', requireDepartmentPermission('sales.quotation'), quotationRouter);
-app.use('/api/sales-orders', requireDepartmentPermission('sales_order.view'), salesOrderRouter);
-app.use('/api/delivery-challans', requireDepartmentPermission('delivery.view', 'delivery.create'), deliveryChallanRouter);
-app.use('/api/customer-invoices', requireDepartmentPermission('invoice.view'), customerInvoiceRouter);
+// Store roles can read the Sales Order data needed by Delivery Challans through
+// the dedicated lookup permission; all writes retain the existing Sales guard.
+app.use('/api/sales-orders', (req, res, next) => {
+  const department = normalizeDepartment(req.user?.activeDepartment || req.user?.department);
+  const read = ['GET', 'HEAD'].includes(req.method);
+  const permission = department === 'Store Department' && read
+    ? 'delivery.sales_order.lookup'
+    : read ? 'sales_order.view' : 'sales.customer_order';
+  return requireDepartmentPermission(permission)(req, res, next);
+}, salesOrderRouter);
+app.use('/api/delivery-challan-references', requireDepartmentPermission('delivery.status.view', 'delivery.view'), deliveryChallanReferenceRouter);
+app.use('/api/delivery-challans', (req, res, next) => {
+  const department = normalizeDepartment(req.user?.activeDepartment || req.user?.department);
+  if (req.user?.roleKey === 'admin' || req.user?.role === 'Administrator' || department === 'Store Department') return next();
+  return res.status(403).json({ error: 'Delivery Challans are managed by the Store Department.' });
+}, requireDepartmentPermission('delivery.view', 'delivery.create'), deliveryChallanRouter);
+// Customer Invoices currently use invoice.view for existing Sales read/write
+// workflows. Keep that behavior for Sales and Accounts while making the new
+// Store access strictly read-only.
+app.use('/api/customer-invoices', (req, res, next) => {
+  const department = normalizeDepartment(req.user?.activeDepartment || req.user?.department);
+  if (department === 'Store Department') {
+    if (!['GET', 'HEAD'].includes(req.method)) {
+      return res.status(403).json({ error: 'Store Department users may only view Customer Invoices.' });
+    }
+    return requireDepartmentPermission('delivery.invoice.lookup')(req, res, next);
+  }
+  return requireDepartmentPermission('invoice.view')(req, res, next);
+}, customerInvoiceRouter);
 app.use('/api/export-invoices', requireDepartmentPermission('invoice.view'), exportInvoiceRouter);
 app.use('/api/procurement', procurementIntakeRouter);
 app.use('/api/store', storeRouter);
 app.use('/api/inventory', inventoryRouter);
+app.use('/api/consumables', consumablesRouter);
+app.use('/api/project-store', projectStoreRouter);
 app.use('/api/masters', masterRouter);
 app.use('/api/debit-notes', debitNoteRouter);
 app.use('/api/commercial-returns', commercialReturnsRouter);
@@ -267,6 +332,9 @@ const server = app.listen(PORT, HOST, async() => {
                 await runMigrations();
                 console.log('PostgreSQL migrations are up to date.');
             }
+            await ensureQuotationTemplates();
+            console.log('PostgreSQL quotation templates are initialized.');
+            quotationTemplatesReady = true;
             databaseReady = true;
             // Two-way sync with the mobile QC server: periodically pull
             // checks/measurements/dispatches recorded on phones into the
@@ -274,6 +342,7 @@ const server = app.listen(PORT, HOST, async() => {
             if (process.env.QC_PULL_ENABLED !== '0') startQualityPullSync();
         } catch (error) {
             databaseReady = false;
+            quotationTemplatesReady = false;
             console.error('PostgreSQL migration startup check failed:', error.message);
         }
     } else {

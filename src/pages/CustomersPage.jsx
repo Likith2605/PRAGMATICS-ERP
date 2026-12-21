@@ -1,6 +1,6 @@
 import React, { useMemo, useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { invTotalINR, invReceivedINR, invReceivableINR } from '../utils/invoiceValues.js';
+import { invTotalINR, invReceivableINR } from '../utils/invoiceValues.js';
 import { generateRegisterPDF } from '../services/pdfGenerator.js';
 import { matchesCustomerSearch } from '../utils/customerSearch.js';
 import ExcelImportDialog, { downloadImportTemplate } from '../components/ExcelImportDialog.jsx';
@@ -10,11 +10,13 @@ import { isAdmin } from '../utils/auth.js';
 import { hasPermission } from '../utils/permissions.js';
 import { listQuotations } from '../services/quotationApi.js';
 import { listSalesOrders } from '../services/salesOrderApi.js';
-import { listDeliveryChallans } from '../services/deliveryChallanApi.js';
+import { listDeliveryChallanReferences } from '../services/deliveryChallanApi.js';
 import { listCustomerInvoices } from '../services/customerInvoiceApi.js';
 import { listExportInvoicesApi } from '../services/exportInvoiceApi.js';
 import { listAdvances } from '../services/advanceApi.js';
 import { validateContactField } from '../../shared/fieldValidation.js';
+import { customerPhonePayload, formatCustomerPhone, normalizeCustomerPhone, validateCustomerPhone } from '../../shared/customerPhone.js';
+import CountryCodePhoneInput from '../components/CountryCodePhoneInput.jsx';
 import { CUSTOMER_EXCEL_COLUMNS, mapCustomerExcelRow, validateCustomerExcelRow } from '../utils/customerExcelImport.js';
 
 /**
@@ -59,7 +61,7 @@ const CUSTOMER_IMPORT_INSTRUCTIONS = [
   'Heading matching is case-insensitive and tolerates minor spacing/punctuation differences.'
 ];
 
-const EMPTY_CUSTOMER_FORM = { companyName: '', customerName: '', gstin: '', phone: '', email: '', address: '' };
+const EMPTY_CUSTOMER_FORM = { companyName: '', customerName: '', gstin: '', phone: '', countryIso: 'IN', countryCode: '+91', nationalNumber: '', email: '', address: '' };
 
 const relDate = (d) => {
   const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(d || ''));
@@ -251,7 +253,7 @@ const CustomersPage = () => {
     const sources = [
       { key: 'quotations', label: 'Quotations', permission: 'sales.quotation', load: listQuotations },
       { key: 'salesOrders', label: 'Sales Orders', permission: 'sales_order.view', load: listSalesOrders },
-      { key: 'deliveryChallans', label: 'Delivery Challans', permission: 'delivery.view', load: listDeliveryChallans },
+      { key: 'deliveryChallans', label: 'Delivery Challans', permission: 'delivery.status.view', load: listDeliveryChallanReferences },
       { key: 'customerInvoices', label: 'Customer Invoices', permission: 'invoice.view', load: listCustomerInvoices },
       { key: 'exportInvoices', label: 'Export Invoices', permission: 'invoice.view', load: listExportInvoicesApi },
       { key: 'advances', label: 'Customer Payments', permission: 'invoice.view', load: () => listAdvances('customer') }
@@ -285,7 +287,7 @@ const CustomersPage = () => {
       companyName: customer.companyName || '',
       customerName: customer.customerName || customer.contactPerson || '',
       gstin: customer.gstin || '',
-      phone: customer.phone || '',
+      ...normalizeCustomerPhone(customer),
       email: customer.email || '',
       address: customer.address || ''
     } : EMPTY_CUSTOMER_FORM);
@@ -298,16 +300,19 @@ const CustomersPage = () => {
     if (!customerForm.companyName.trim() || !customerForm.customerName.trim()) {
       return setCustomerFormError('Customer / Company Name and Contact Person are required.');
     }
-    const issues = [['phone', 'phone'], ['email', 'email'], ['gstin', 'gstin']]
+    const phoneError = validateCustomerPhone(customerForm);
+    const issues = [['email', 'email'], ['gstin', 'gstin']]
       .map(([field, type]) => validateContactField(type, customerForm[field]))
       .filter(Boolean);
+    if (phoneError) issues.unshift(phoneError);
     if (issues.length) return setCustomerFormError(issues[0]);
+    const savedPhone = customerPhonePayload(customerForm);
     const payload = {
       companyName: customerForm.companyName.trim(),
       customerName: customerForm.customerName.trim(),
       contactPerson: customerForm.customerName.trim(),
       gstin: customerForm.gstin.trim().toUpperCase(),
-      phone: customerForm.phone.trim(),
+      ...savedPhone,
       email: customerForm.email.trim(),
       address: customerForm.address.trim()
     };
@@ -384,7 +389,6 @@ const CustomersPage = () => {
         if (t.kind === 'INV') {
           out.invoices += 1;
           out.invoiced += invTotalINR(t.raw);
-          out.received += invReceivedINR(t.raw);
           out.outstanding += invReceivableINR(t.raw);
         }
         if (t.kind === 'EINV') out.exports += 1;
@@ -403,7 +407,7 @@ const CustomersPage = () => {
       const ownKey = m.id || `${keys[0] || 'customer'}-${i}`;
       if (list.some((entry) => entry.key === ownKey)) return;
       const txs = keys.flatMap((k) => txMap[k]?.tx || []);
-      list.push({ key: ownKey, id: m.id, name, source: txs.length ? 'Master + Transactions' : 'Customer Directory', contactPerson: m.customerName || m.contactPerson || '', phone: m.phone || '', email: m.email || '', gstin: m.gstin || '', address: (m.address || m.billingAddress || '').replace(/\n/g, ', '), txs, ...countFor({ tx: txs }) });
+      list.push({ key: ownKey, id: m.id, name, source: txs.length ? 'Master + Transactions' : 'Customer Directory', contactPerson: m.customerName || m.contactPerson || '', phone: formatCustomerPhone(m), countryIso: m.countryIso || '', countryCode: m.countryCode || '', nationalNumber: m.nationalNumber || '', email: m.email || '', gstin: m.gstin || '', address: (m.address || m.billingAddress || '').replace(/\n/g, ', '), txs, ...countFor({ tx: txs }) });
     });
 
     list.sort((a, b) => a.name.localeCompare(b.name));
@@ -556,19 +560,26 @@ const CustomersPage = () => {
                 ['companyName', 'Customer / Company Name *'], ['customerName', 'Contact Person *'], ['gstin', 'GSTIN'],
                 ['phone', 'Phone / Mobile'], ['email', 'Email Address'], ['address', 'Address']
               ].map(([field, label]) => (
-                <label key={field} className={`form-field ${field === 'address' ? 'full-width' : ''}`}>
-                  <span>{label}</span>
-                  {field === 'address' ? (
-                    <textarea rows="3" value={customerForm[field]} onChange={(e) => setCustomerForm({ ...customerForm, [field]: e.target.value })} />
-                  ) : (
-                    <input
-                      type={field === 'email' ? 'email' : field === 'phone' ? 'tel' : 'text'}
-                      value={customerForm[field]}
-                      maxLength={field === 'phone' ? 10 : field === 'gstin' ? 15 : undefined}
-                      onChange={(e) => setCustomerForm({ ...customerForm, [field]: field === 'gstin' ? e.target.value.toUpperCase() : e.target.value })}
-                    />
-                  )}
-                </label>
+                field === 'phone' ? (
+                  <div key={field} className="form-field">
+                    <span>{label}</span>
+                    <CountryCodePhoneInput value={customerForm} onChange={(phone) => setCustomerForm((current) => ({ ...current, ...phone }))} idPrefix="customer-master-phone" />
+                  </div>
+                ) : (
+                  <label key={field} className={`form-field ${field === 'address' ? 'full-width' : ''}`}>
+                    <span>{label}</span>
+                    {field === 'address' ? (
+                      <textarea rows="3" value={customerForm[field]} onChange={(e) => setCustomerForm({ ...customerForm, [field]: e.target.value })} />
+                    ) : (
+                      <input
+                        type={field === 'email' ? 'email' : 'text'}
+                        value={customerForm[field]}
+                        maxLength={field === 'gstin' ? 15 : undefined}
+                        onChange={(e) => setCustomerForm({ ...customerForm, [field]: field === 'gstin' ? e.target.value.toUpperCase() : e.target.value })}
+                      />
+                    )}
+                  </label>
+                )
               ))}
             </div>
             {customerFormError && <div role="alert" style={{ color: '#b91c1c', marginTop: 12 }}>{customerFormError}</div>}
@@ -784,7 +795,7 @@ const CustomersPage = () => {
               <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', margin: '12px 0' }}>
                 <ActionBtn icon="＋" label="Quotation" onClick={() => navigate('/quotation')} />
                 <ActionBtn icon="＋" label="Sales Order" onClick={() => navigate('/sales-order')} />
-                <ActionBtn icon="＋" label="Delivery Challan" onClick={() => navigate('/delivery-challan')} />
+                {hasPermission('delivery.view') && <ActionBtn icon="＋" label="Delivery Challan" onClick={() => navigate('/delivery-challan')} />}
                 <ActionBtn icon="＋" label="Tax Invoice" onClick={() => navigate('/customer-invoice')} />
                 <span style={{ flex: 1 }} />
                 {active.id && <button type="button" className="button-secondary button-small" title="Edit Customer" onClick={() => openCustomerForm(masterRecords.find((record) => String(record.id) === String(active.id)) || active)} disabled={masterBusy}>Edit</button>}
@@ -836,7 +847,6 @@ const CustomersPage = () => {
                         const d = DOC[t.kind];
                         const st = statusColor(t.raw?.status);
                         const due = t.kind === 'INV' ? invReceivableINR(t.raw) : 0;
-                        const received = t.kind === 'INV' ? invReceivedINR(t.raw) : 0;
                         const amt = amountCell(t);
                         return (
                           <div
@@ -878,9 +888,6 @@ const CustomersPage = () => {
                               {amt}
                               {t.kind === 'INV' && due > 0 && (
                                 <div style={{ fontSize: '10px', fontWeight: 700, color: '#e11d48' }}>Due {inr(due)}</div>
-                              )}
-                              {t.kind === 'INV' && received > 0 && (
-                                <div style={{ fontSize: '10px', fontWeight: 700, color: '#047857' }}>Received {inr(received)}</div>
                               )}
                               <span
                                 style={{

@@ -1,5 +1,9 @@
 export const STORE_MANAGER_PERMISSION_MATRIX = Object.freeze([
   'store.module',
+  'delivery.view',
+  'delivery.create',
+  'delivery.sales_order.lookup',
+  'delivery.invoice.lookup',
   'material_request.view',
   'material_request.create',
   'material_request.edit',
@@ -39,6 +43,8 @@ export const STORE_MANAGER_PERMISSION_MATRIX = Object.freeze([
 
 export const STORE_MANAGER_REQUIRED_READ_PERMISSIONS = Object.freeze([
   'store.module',
+  'delivery.sales_order.lookup',
+  'delivery.invoice.lookup',
   'material_request.view',
   'material_issue.view',
   'material_return.view',
@@ -54,4 +60,15 @@ export const withStoreManagerPermissions = (roleKey, permissions) => {
   const configured = Array.isArray(permissions) ? permissions : [];
   if (roleKey !== 'store_manager') return configured;
   return [...new Set([...configured, ...STORE_MANAGER_PERMISSION_MATRIX])];
+};
+
+export const withDeliveryChallanDepartmentPermissions = (roleKey, permissions) => {
+  const configured = Array.isArray(permissions) ? permissions : [];
+  if (['sales_manager', 'sales_employee', 'sales_executive'].includes(roleKey)) {
+    return [...new Set([...configured.filter((permission) => !['delivery.view', 'delivery.create'].includes(permission)), 'delivery.status.view'])];
+  }
+  if (['store_manager', 'store_incharge', 'store_employee'].includes(roleKey)) {
+    return [...new Set([...configured, 'delivery.view', 'delivery.create', 'delivery.status.view', 'delivery.sales_order.lookup', 'delivery.invoice.lookup'])];
+  }
+  return configured;
 };

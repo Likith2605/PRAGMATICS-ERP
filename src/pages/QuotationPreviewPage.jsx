@@ -49,13 +49,14 @@ const QuotationPreviewPage = () => {
   const navigate = useNavigate();
   const [quotationData, setQuotationData] = useState(null);
   const [shareOpen, setShareOpen] = useState(false);
-  const [message, setMessage] = useState('');
+  const [message, setMessage] = useState(location.state?.successMessage || '');
   const [downloading, setDownloading] = useState(false);
 
   useEffect(() => {
     let active = true;
     if (location.state?.quotation) {
       setQuotationData(location.state.quotation);
+      if (location.state?.successMessage) setMessage(location.state.successMessage);
       return () => { active = false; };
     }
     const number = new URLSearchParams(location.search).get('quotationNumber');
@@ -86,6 +87,7 @@ const QuotationPreviewPage = () => {
         documentDetails: [
           { label: 'Quotation No.', value: quotationData.quotationDetails?.quotationNumber || '-' },
           { label: 'Date', value: quotationData.quotationDetails?.quotationDate || '-' },
+          ...(quotationData.quotationDetails?.validUntil ? [{ label: 'Valid Until', value: quotationData.quotationDetails.validUntil }] : []),
           { label: 'Place Of Supply', value: quotationData.quotationDetails?.placeOfSupply || '-' },
           { label: 'Project ID', value: quotationData.quotationDetails?.projectId }
         ]
@@ -112,6 +114,7 @@ const QuotationPreviewPage = () => {
         documentDetails: [
           { label: 'Quotation No.', value: quotationData.quotationDetails?.quotationNumber || '-' },
           { label: 'Date', value: quotationData.quotationDetails?.quotationDate || '-' },
+          ...(quotationData.quotationDetails?.validUntil ? [{ label: 'Valid Until', value: quotationData.quotationDetails.validUntil }] : []),
           { label: 'Place Of Supply', value: quotationData.quotationDetails?.placeOfSupply || '-' },
           { label: 'Project ID', value: quotationData.quotationDetails?.projectId }
         ]
@@ -158,6 +161,7 @@ ${getCompanyProfile().email}`;
       documentDetails: [
         { label: 'Quotation No.', value: quotationNumber || '-' },
         { label: 'Date', value: quotation.quotationDate || '-' },
+        ...(quotation.validUntil ? [{ label: 'Valid Until', value: quotation.validUntil }] : []),
         { label: 'Place Of Supply', value: quotation.placeOfSupply || '-' },
         { label: 'Project ID', value: projectId }
       ]
@@ -208,6 +212,7 @@ ${getCompanyProfile().email}`;
       documentDetails: [
         { label: 'Quotation No.', value: quotationNumber || '-' },
         { label: 'Date', value: quotation.quotationDate || '-' },
+        ...(quotation.validUntil ? [{ label: 'Valid Until', value: quotation.validUntil }] : []),
         { label: 'Place Of Supply', value: quotation.placeOfSupply || '-' },
         { label: 'Project ID', value: projectId }
       ]

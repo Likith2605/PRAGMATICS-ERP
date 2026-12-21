@@ -2,6 +2,7 @@ import express from 'express';
 import { randomUUID } from 'node:crypto';
 import { getPool } from './database.js';
 import { requireAdmin } from './auth.js';
+import { normalizeDepartment } from './departmentAccess.js';
 import {
   bad, conflict, notFound, forbidden, text, num, dateOnly, idempotencyToken,
   readVersion, assertVersion, payloadSize, requirePermissions, writeAudit,
@@ -9,9 +10,13 @@ import {
 } from './productionSupport.js';
 import { normalizeOperation, viewOperation, pendingOperations } from './routingSupport.js';
 import { moveHtStock } from './productionStock.js';
+import { applyProjectSupplySummary, getProjectSupplySummary } from './projectStoreSupply.js';
 
 const router = express.Router();
 const SAFE_NUMBER = /^[A-Za-z0-9._:-]{1,100}$/;
+const PURCHASE_TYPES = new Set(['REGULAR_PO', 'PROJECT_PO']);
+const DECIMAL_QUANTITY_UNITS = new Set(['kg', 'g', 'm', 'mm', 'l']);
+const purchaseTypeFor = (row) => String(row.purchase_type || row.payload?.purchaseType || 'REGULAR_PO');
 
 const REQUIREMENT_STATUS = Object.freeze({
   DRAFT: 'Draft',
@@ -44,6 +49,25 @@ const productionSalesOrderView = (row, items) => {
   const payload = row.payload && typeof row.payload === 'object' ? row.payload : {};
   const soDetails = payload.soDetails || {};
   const customerDetails = payload.customerDetails || {};
+  const payloadItems = Array.isArray(payload.items)
+    ? payload.items
+    : Array.isArray(payload.orderItems)
+      ? payload.orderItems
+      : Array.isArray(payload.lineItems)
+        ? payload.lineItems
+        : Array.isArray(payload.soDetails?.items)
+          ? payload.soDetails.items
+          : Array.isArray(payload.soDetails?.orderItems)
+            ? payload.soDetails.orderItems
+            : [];
+  const itemLines = items.length
+    ? items
+    : payloadItems.map((line, index) => ({
+      line_number: index + 1,
+      item_name: line?.itemName || line?.item_name || line?.name || '',
+      quantity: line?.quantity,
+      payload: line
+    }));
   return {
     date: String(row.so_date).slice(0, 10),
     reference: row.so_number,
@@ -55,6 +79,8 @@ const productionSalesOrderView = (row, items) => {
         soDate: String(row.so_date).slice(0, 10),
         projectId: String(soDetails.projectId || row.project_id || ''),
         projectName: String(soDetails.projectName || payload.projectName || ''),
+        quotationRef: String(soDetails.quotationRef || soDetails.enquiryRef || payload.enquiryRef || ''),
+        enquiryRef: String(soDetails.enquiryRef || soDetails.quotationRef || payload.enquiryRef || ''),
         customerPoNumber: String(soDetails.customerPoNumber || ''),
         deliveryDate: String(soDetails.deliveryDate || soDetails.deliveryDueDate || '')
       },
@@ -62,21 +88,30 @@ const productionSalesOrderView = (row, items) => {
         customerName: String(customerDetails.customerName || row.customer_name || ''),
         companyName: String(customerDetails.companyName || row.customer_name || '')
       },
-      items: items.map((item, index) => {
-        const line = item.payload && typeof item.payload === 'object' ? item.payload : {};
+      items: itemLines.map((item, index) => {
+        const orderLine = payloadItems[index] && typeof payloadItems[index] === 'object' ? payloadItems[index] : {};
+        const storedLine = item.payload && typeof item.payload === 'object' ? item.payload : {};
+        const line = { ...orderLine, ...storedLine };
+        const itemPartNo = [
+          storedLine.itemPartNo, storedLine.item_part_no, storedLine.partNumber, storedLine.part_number,
+          storedLine.partNo, storedLine.part_no,
+          orderLine.itemPartNo, orderLine.item_part_no, orderLine.partNumber, orderLine.part_number,
+          orderLine.partNo, orderLine.part_no
+        ].map((value) => String(value ?? '').trim()).find(Boolean) || '';
         return {
-          lineNumber: Number(item.line_number) || index + 1,
+          lineNumber: Number(item.line_number || line.lineNumber) || index + 1,
           lineId: String(line.lineId || line.line_id || ''),
           itemCode: String(line.itemCode || line.item_code || line.materialCode || ''),
-          itemName: String(item.item_name || line.itemName || line.item_name || ''),
-          description: String(line.description || line.itemDescription || ''),
+          itemPartNo,
+          itemName: String(item.item_name || line.itemName || line.item_name || line.itemDescription || line.item_description || line.description || ''),
+          description: String(line.itemDescription || line.item_description || line.description || line.itemName || line.item_name || item.item_name || ''),
           specification: String(line.specification || line.spec || ''),
           size: String(line.size || line.sizeDimensions || ''),
           purpose: String(line.purpose || ''),
           drawingNo: String(line.drawingNo || line.drawingNumber || line.drawing_no || ''),
           drawingRev: String(line.drawingRev || line.drawingRevision || ''),
           materialSpec: String(line.materialSpec || line.material || ''),
-          quantity: Number(item.quantity) || 0,
+          quantity: Number(item.quantity ?? line.quantity) || 0,
           unit: String(line.unit || 'Nos')
         };
       })
@@ -202,13 +237,41 @@ router.get('/inventory-availability', async (req, res) => {
   res.json({ records, count: records.length, search });
 });
 
+router.get('/requirement-item-lookup', async (req, res) => {
+  requirePermissions(req, 'production.requirement.manage');
+  if (Array.isArray(req.query.search)) throw bad('Only one inventory search parameter is allowed.');
+  const search = text(req.query.search).trim();
+  if (!search) return res.json({ records: [] });
+  if (search.length > 100) throw bad('Inventory search must be 100 characters or fewer.');
+  const partNumber = `COALESCE(payload->>'partNumber',payload->>'part_number',payload->>'itemPartNo',payload->>'item_part_no',payload->>'partNo',payload->>'part_no','')`;
+  const result = await getPool().query(
+    `SELECT item_code,material_name,${partNumber} AS part_number
+       FROM inventory_items
+      WHERE deleted_at IS NULL
+        AND (lower(item_code) LIKE $1 OR lower(material_name) LIKE $1 OR lower(${partNumber}) LIKE $1)
+      ORDER BY lower(material_name),item_code
+      LIMIT 25`,
+    [`%${search.toLowerCase()}%`]
+  );
+  res.json({
+    records: result.rows.map((row) => ({
+      id: row.item_code,
+      itemId: row.item_code,
+      itemCode: row.item_code,
+      partNumber: row.part_number,
+      itemPartNo: row.part_number || row.item_code,
+      itemName: row.material_name
+    }))
+  });
+});
+
 router.get('/sales-order-references', async (req, res) => {
   requirePermissions(req, 'production.view');
   res.json({ records: await salesOrderReferences() });
 });
 
 router.get('/sales-order-references/:number', async (req, res) => {
-  requirePermissions(req, 'production.view');
+  requirePermissions(req, 'production.requirement.manage');
   const records = await salesOrderReferences(requireNumber(req.params.number, 'Sales Order number'));
   if (!records.length) throw notFound('Sales Order reference not found.');
   res.json({ record: records[0] });
@@ -223,23 +286,64 @@ router.get('/customer-order-references', async (req, res) => {
 /* Production Requirements                                              */
 /* ------------------------------------------------------------------ */
 
-const normalizeRequirementItem = (raw, index) => {
+const normalizeRequirementItem = (raw, index, { includeHsn = false } = {}) => {
   const item = raw || {};
-  const materialCode = text(item.materialCode || item.itemCode || item.materialId);
-  const materialName = text(item.materialName || item.itemName || materialCode);
-  if (!materialCode || !materialName) throw bad(`Requirement line ${index + 1} needs a material code and name.`);
+  const itemPartNo = text(
+    item.itemPartNo || item.item_part_no || item.materialCode || item.material_code ||
+    item.itemCode || item.item_code || item.materialId
+  );
+  const inventoryItemId = text(item.inventoryItemId || item.inventory_item_id || item.itemId) || null;
+  const itemCode = text(item.itemCode || item.item_code || item.materialCode || item.material_code || inventoryItemId || itemPartNo);
+  const materialDescription = text(
+    item.materialDescription || item.material_description || item.description ||
+    item.materialName || item.material_name || item.itemName || item.item_name
+  );
+  const sourceSalesOrderRef = text(item.sourceSalesOrderRef || item.source_sales_order_ref);
+  const sourceSalesOrderLineId = text(item.sourceSalesOrderLineId || item.source_sales_order_line_id);
+  const hsnCode = includeHsn ? text(item.hsnCode || item.hsn_code) : '';
+  if (!itemPartNo) throw bad(`Requirement line ${index + 1} needs an item / part number.`);
+  if (hsnCode.length > 32 || /[\u0000-\u001f\u007f]/.test(hsnCode)) {
+    throw bad(`Requirement line ${index + 1} has an invalid HSN Code (maximum 32 visible characters).`);
+  }
   const requiredQty = num(item.requiredQty ?? item.quantity, 0);
-  if (requiredQty < 0) throw bad(`Requirement line ${index + 1} quantity cannot be negative.`);
+  if (!Number.isFinite(requiredQty) || requiredQty <= 0) {
+    throw bad(`Requirement line ${index + 1} quantity must be greater than zero.`);
+  }
+  const unit = text(item.unit);
+  if (!unit) throw bad(`Requirement line ${index + 1} needs a unit.`);
+  if (!DECIMAL_QUANTITY_UNITS.has(unit.toLowerCase()) && !Number.isInteger(requiredQty)) {
+    throw bad(`Requirement line ${index + 1} quantity must be a whole number for ${unit}.`);
+  }
   const lineId = text(item.lineId, `line-${index + 1}`);
   return {
     lineId,
-    materialCode,
-    materialName,
+    itemPartNo,
+    itemCode,
+    inventoryItemId,
+    materialDescription,
+    hsnCode,
+    sourceSalesOrderRef,
+    sourceSalesOrderLineId,
+    materialCode: itemCode,
+    materialName: materialDescription || itemPartNo,
     requiredQty,
     availableQty: num(item.availableQty, 0),
     shortageQty: num(item.shortageQty, Math.max(0, requiredQty - num(item.availableQty, 0))),
-    unit: text(item.unit, 'Nos'),
-    payload: { ...item, lineId }
+    unit,
+    payload: {
+      ...item,
+      lineId,
+      itemPartNo,
+      itemCode,
+      inventoryItemId,
+      itemId: inventoryItemId || '',
+      materialDescription,
+      hsnCode,
+      sourceSalesOrderRef,
+      sourceSalesOrderLineId,
+      itemName: materialDescription,
+      description: materialDescription
+    }
   };
 };
 
@@ -252,14 +356,11 @@ const normalizeRequirement = (data, fallbackNumber = '') => {
   if (!partName) throw bad('Part name is required.');
   const requiredQty = num(data?.requiredQty ?? data?.orderQuantity ?? data?.qty, 0);
   if (requiredQty <= 0) throw bad('Required quantity must be greater than zero.');
+  if (!text(data?.projectId)) throw bad('Project ID is required for a Production Item Requirement.');
+  const purchaseType = text(data?.purchaseType || data?.purchase_type).toUpperCase();
+  if (!PURCHASE_TYPES.has(purchaseType)) throw bad('Select a valid Purchase Type: Regular PO or Project PO.');
   const status = text(data?.status, REQUIREMENT_STATUS.DRAFT);
   if (!Object.values(REQUIREMENT_STATUS).includes(status)) throw bad(`Unsupported requirement status "${status}".`);
-  const seenMaterials = new Set();
-  for (const item of items) {
-    const key = String(item.materialCode || item.itemCode || item.materialId || item.materialName || item.itemName || '').trim().toLowerCase();
-    if (key && seenMaterials.has(key)) throw bad(`Duplicate material "${item.materialName || item.itemName || key}" is not allowed in a Production Requirement.`);
-    if (key) seenMaterials.add(key);
-  }
   return {
     ...data,
     requirementNumber,
@@ -269,9 +370,12 @@ const normalizeRequirement = (data, fallbackNumber = '') => {
     customer: text(data?.customer || data?.customerName),
     partName,
     requiredQty,
+    purchaseType,
     status,
     remarks: text(data?.remarks),
-    items: items.map(normalizeRequirementItem)
+    items: items.map((item, index) =>
+      normalizeRequirementItem(item, index, { includeHsn: purchaseType === 'PROJECT_PO' })
+    )
   };
 };
 
@@ -288,52 +392,175 @@ const viewRequirement = async (client, row) => {
     customer: row.customer || '',
     partName: row.part_name,
     requiredQty: Number(row.required_qty),
+    qty: Number(row.required_qty),
+    purchaseType: purchaseTypeFor(row),
     status: row.status,
     remarks: row.remarks || '',
     version: Number(row.version),
     updatedAt: row.updated_at?.toISOString?.() || row.updated_at,
-    items: items.rows.map((item, index) => ({
-      ...(item.payload || {}),
-      ...item,
-      lineId: String(item.payload?.lineId || item.payload?.line_id || `REQ:${row.requirement_number}#${Number(item.line_number) || index + 1}`),
-      lineNumber: Number(item.line_number) || index + 1
-    }))
+    items: items.rows.map((item, index) => {
+      const itemPartNo = String(item.item_part_no || item.payload?.itemPartNo || item.material_code || item.material_name || '');
+      const itemCode = String(item.material_code || item.payload?.itemCode || itemPartNo);
+      const inventoryItemId = String(item.inventory_item_id || '');
+      const materialDescription = String(
+        item.material_description ?? item.payload?.materialDescription ?? item.payload?.description ?? ''
+      );
+      const hsnCode = String(item.hsn_code ?? item.payload?.hsnCode ?? item.payload?.hsn_code ?? '');
+      const sourceSalesOrderRef = String(
+        item.source_sales_order_ref ?? item.payload?.sourceSalesOrderRef ?? item.payload?.source_sales_order_ref ?? ''
+      );
+      const sourceSalesOrderLineId = String(
+        item.source_sales_order_line_id ?? item.payload?.sourceSalesOrderLineId ?? item.payload?.source_sales_order_line_id ?? ''
+      );
+      const displayName = materialDescription || itemPartNo;
+      return {
+        ...(item.payload || {}),
+        ...item,
+        itemPartNo,
+        itemCode,
+        inventoryItemId,
+        itemId: inventoryItemId,
+        sourceSalesOrderRef,
+        sourceSalesOrderLineId,
+        materialDescription,
+        hsnCode,
+        itemName: displayName,
+        materialCode: itemCode,
+        materialName: displayName,
+        quantity: Number(item.required_qty),
+        requiredQty: Number(item.required_qty),
+        unit: item.unit,
+        lineId: String(item.payload?.lineId || item.payload?.line_id || `REQ:${row.requirement_number}#${Number(item.line_number) || index + 1}`),
+        lineNumber: Number(item.line_number) || index + 1
+      };
+    })
   };
 };
 
+const validateRequirementInventoryReferences = async (client, items) => {
+  const itemCodes = [...new Set(items.map((item) => item.inventoryItemId).filter(Boolean))];
+  if (!itemCodes.length) return;
+  const result = await client.query(
+    'SELECT item_code FROM inventory_items WHERE item_code=ANY($1::text[]) AND deleted_at IS NULL',
+    [itemCodes]
+  );
+  const found = new Set(result.rows.map((row) => row.item_code));
+  const missing = itemCodes.find((itemCode) => !found.has(itemCode));
+  if (missing) throw bad(`Selected Inventory item "${missing}" is no longer available.`);
+};
+
+const validateRequirementHeaderReferences = async (client, payload) => {
+  if (!payload.soNumber) return;
+  const result = await client.query(
+    'SELECT project_id FROM sales_orders WHERE so_number=$1 AND deleted_at IS NULL',
+    [payload.soNumber]
+  );
+  if (!result.rowCount) throw bad(`Sales Order "${payload.soNumber}" is not available.`);
+  const salesOrderProjectId = text(result.rows[0].project_id);
+  if (payload.projectId && salesOrderProjectId &&
+      payload.projectId.toLowerCase() !== salesOrderProjectId.toLowerCase()) {
+    throw bad(`Sales Order "${payload.soNumber}" belongs to Project "${salesOrderProjectId}".`);
+  }
+};
+
+const validateRequirementSalesOrderSources = async (client, items) => {
+  const sourcedItems = items.filter((item) => item.sourceSalesOrderRef);
+  if (!sourcedItems.length) return;
+
+  const references = [...new Set(sourcedItems.map((item) => item.sourceSalesOrderRef))];
+  const orders = await client.query(
+    'SELECT so_number FROM sales_orders WHERE so_number=ANY($1::text[]) AND deleted_at IS NULL',
+    [references]
+  );
+  const availableOrders = new Set(orders.rows.map((row) => row.so_number));
+  const missingOrder = references.find((reference) => !availableOrders.has(reference));
+  if (missingOrder) throw bad(`Source Sales Order "${missingOrder}" is not available.`);
+
+  const orderLines = await client.query(
+    'SELECT so_number,line_number,payload FROM sales_order_items WHERE so_number=ANY($1::text[])',
+    [references]
+  );
+  const availableLines = new Set(orderLines.rows.flatMap((row) => {
+    const lineId = text(row.payload?.lineId || row.payload?.line_id || row.payload?.id);
+    return [
+      `${row.so_number}\u0000${row.line_number}`,
+      ...(lineId ? [`${row.so_number}\u0000${lineId}`] : [])
+    ];
+  }));
+  const missingLine = sourcedItems.find((item) =>
+    item.sourceSalesOrderLineId &&
+    !availableLines.has(`${item.sourceSalesOrderRef}\u0000${item.sourceSalesOrderLineId}`)
+  );
+  if (missingLine) {
+    throw bad(`Source Sales Order line "${missingLine.sourceSalesOrderLineId}" is not available in "${missingLine.sourceSalesOrderRef}".`);
+  }
+};
+
 const insertRequirement = async (client, req, payload, createToken = null) => {
+  await validateRequirementInventoryReferences(client, payload.items);
   await client.query(
-    `INSERT INTO production_requirements(requirement_number,requirement_date,so_number,project_id,customer,part_name,required_qty,status,remarks,created_by,updated_by,payload,create_token)
-     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10,$11::jsonb,$12)`,
+    `INSERT INTO production_requirements(requirement_number,requirement_date,so_number,project_id,customer,part_name,required_qty,status,purchase_type,remarks,created_by,updated_by,payload,create_token)
+     VALUES($1,$2,NULLIF($3,''),$4,$5,$6,$7,$8,$9,$10,$11,$11,$12::jsonb,$13)`,
     [payload.requirementNumber, payload.requirementDate, payload.soNumber, payload.projectId, payload.customer,
-      payload.partName, payload.requiredQty, payload.status, payload.remarks, text(req.user?.email), JSON.stringify(payload), createToken]
+      payload.partName, payload.requiredQty, payload.status, payload.purchaseType, payload.remarks,
+      text(req.user?.email), JSON.stringify(payload), createToken]
   );
   for (const [index, item] of payload.items.entries()) {
     await client.query(
-      `INSERT INTO production_requirement_items(requirement_number,line_number,material_code,material_name,required_qty,available_qty,shortage_qty,unit,payload)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)`,
+      `INSERT INTO production_requirement_items(requirement_number,line_number,material_code,material_name,required_qty,available_qty,shortage_qty,unit,item_part_no,material_description,inventory_item_id,source_sales_order_ref,source_sales_order_line_id,hsn_code,payload)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb)`,
       [payload.requirementNumber, index + 1, item.materialCode, item.materialName, item.requiredQty,
-        item.availableQty, item.shortageQty, item.unit, JSON.stringify(item.payload || item)]
+        item.availableQty, item.shortageQty, item.unit, item.itemPartNo, item.materialDescription, item.inventoryItemId,
+        item.sourceSalesOrderRef, item.sourceSalesOrderLineId, item.hsnCode, JSON.stringify(item.payload || item)]
     );
   }
 };
 
 const replaceRequirementItems = async (client, number, items) => {
+  await validateRequirementInventoryReferences(client, items);
   await client.query('DELETE FROM production_requirement_items WHERE requirement_number=$1', [number]);
   for (const [index, item] of items.entries()) {
     await client.query(
-      `INSERT INTO production_requirement_items(requirement_number,line_number,material_code,material_name,required_qty,available_qty,shortage_qty,unit,payload)
-       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)`,
+      `INSERT INTO production_requirement_items(requirement_number,line_number,material_code,material_name,required_qty,available_qty,shortage_qty,unit,item_part_no,material_description,inventory_item_id,source_sales_order_ref,source_sales_order_line_id,hsn_code,payload)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb)`,
       [number, index + 1, item.materialCode, item.materialName, item.requiredQty, item.availableQty,
-        item.shortageQty, item.unit, JSON.stringify(item.payload || item)]
+        item.shortageQty, item.unit, item.itemPartNo, item.materialDescription, item.inventoryItemId,
+        item.sourceSalesOrderRef, item.sourceSalesOrderLineId, item.hsnCode, JSON.stringify(item.payload || item)]
     );
   }
 };
+
+router.get('/project-purchase-requirements', async (req, res) => {
+  requirePermissions(req, 'project_requirement.view');
+  const result = await getPool().query(
+    `SELECT * FROM production_requirements
+      WHERE deleted_at IS NULL AND purchase_type='PROJECT_PO' AND status NOT IN ('Draft','Cancelled')
+      ORDER BY requirement_date DESC,requirement_number DESC`
+  );
+  const records = [];
+  for (const row of result.rows) {
+    const record = await viewRequirement(getPool(), row);
+    const itemCodes = (record.items || []).map((item) =>
+      item.itemCode || item.materialCode || item.itemPartNo
+    );
+    const summary = await getProjectSupplySummary(getPool(), record.projectId, itemCodes);
+    record.items = (record.items || []).map((item) => {
+      const code = item.itemCode || item.materialCode || item.itemPartNo;
+      const supply = applyProjectSupplySummary(summary.get(code), item.requiredQty);
+      return { ...item, ...supply, shortageQty: supply.purchaseQty };
+    });
+    records.push(record);
+  }
+  res.json({ records });
+});
 
 router.get('/requirements', async (req, res) => {
   requirePermissions(req, 'production.requirement.manage', 'production.view', 'job_card.view', 'store.module');
   const params = [];
   let where = 'deleted_at IS NULL';
+  if (normalizeDepartment(req.user?.activeDepartment || req.user?.department) === 'Store Department' && !isAdmin(req)) {
+    where += ` AND purchase_type IN ('REGULAR_PO','CONSUMABLES')`;
+  }
   if (req.query.status) { params.push(text(req.query.status)); where += ` AND status=$${params.length}`; }
   if (req.query.projectId) { params.push(text(req.query.projectId)); where += ` AND lower(project_id)=lower($${params.length})`; }
   if (req.query.soNumber) { params.push(text(req.query.soNumber)); where += ` AND lower(so_number)=lower($${params.length})`; }
@@ -366,6 +593,7 @@ router.post('/requirements', async (req, res) => {
   requirePermissions(req, 'production.requirement.manage');
   const createToken = idempotencyToken(req.body?.createToken);
   const payload = normalizeRequirement(req.body?.data, 'PENDING');
+  if (payload.items.some((item) => item.sourceSalesOrderRef)) requirePermissions(req, 'production.view');
   payload.status = REQUIREMENT_STATUS.DRAFT;
   payload.history = [historyEntry(req, 'Requirement created', `${payload.items.length} item(s)`)];
   const client = await getPool().connect();
@@ -377,6 +605,8 @@ router.post('/requirements', async (req, res) => {
       await client.query('COMMIT');
       return res.json({ record: await viewRequirement(client, prior.rows[0]), duplicate: true });
     }
+    await validateRequirementSalesOrderSources(client, payload.items);
+    await validateRequirementHeaderReferences(client, payload);
     payload.requirementNumber = await nextNumber(client, {
       prefix: 'PR-', table: 'production_requirements', column: 'requirement_number', sequenceKey: 'productionRequirement'
     });
@@ -392,14 +622,26 @@ router.put('/requirements/:number', async (req, res) => {
   const number = requireNumber(req.params.number, 'requirement number');
   const version = readVersion(req.body?.version);
   const payload = normalizeRequirement(req.body?.data, number);
+  if (payload.items.some((item) => item.sourceSalesOrderRef)) requirePermissions(req, 'production.view');
   const client = await getPool().connect();
   try {
     await client.query('BEGIN');
     const current = await client.query('SELECT * FROM production_requirements WHERE requirement_number=$1 AND deleted_at IS NULL FOR UPDATE', [number]);
     if (!current.rowCount) throw notFound('Production requirement not found.');
     assertVersion(current.rows[0], version, 'Production requirement');
+    if (purchaseTypeFor(current.rows[0]) === 'PROJECT_PO' &&
+        current.rows[0].payload?.projectPurchaseWorkflow?.indentNumber && !isAdmin(req)) {
+      throw conflict('A Project PO requirement with a linked Purchase Indent cannot be edited.');
+    }
     if (![REQUIREMENT_STATUS.DRAFT, REQUIREMENT_STATUS.CANCELLED].includes(current.rows[0].status))
       throw conflict('Only Draft or Cancelled requirements can be edited.');
+    await validateRequirementHeaderReferences(client, payload);
+    await validateRequirementSalesOrderSources(client, payload.items);
+    if (purchaseTypeFor(current.rows[0]) === 'PROJECT_PO' &&
+        current.rows[0].payload?.projectPurchaseWorkflow?.indentNumber && isAdmin(req)) {
+      payload.indentNumbers = current.rows[0].payload.indentNumbers || [];
+      payload.projectPurchaseWorkflow = current.rows[0].payload.projectPurchaseWorkflow;
+    }
     payload.requirementNumber = number;
     // Editing a cancelled requirement re-opens it as a Draft, matching the
     // legacy workflow used by the Item Requirements page.
@@ -407,9 +649,9 @@ router.put('/requirements/:number', async (req, res) => {
     payload.version = version + 1;
     payload.history = [...((current.rows[0].payload || {}).history || []), historyEntry(req, 'Requirement updated')];
     await client.query(
-      `UPDATE production_requirements SET requirement_date=$2,so_number=$3,project_id=$4,customer=$5,part_name=$6,required_qty=$7,remarks=$8,payload=$9::jsonb,version=version+1,updated_at=now(),updated_by=$10 WHERE requirement_number=$1`,
+      `UPDATE production_requirements SET requirement_date=$2,so_number=NULLIF($3,''),project_id=$4,customer=$5,part_name=$6,required_qty=$7,purchase_type=$8,remarks=$9,payload=$10::jsonb,version=version+1,updated_at=now(),updated_by=$11 WHERE requirement_number=$1`,
       [number, payload.requirementDate, payload.soNumber, payload.projectId, payload.customer, payload.partName,
-        payload.requiredQty, payload.remarks, JSON.stringify(payload), text(req.user?.email)]
+        payload.requiredQty, payload.purchaseType, payload.remarks, JSON.stringify(payload), text(req.user?.email)]
     );
     await replaceRequirementItems(client, number, payload.items);
     await writeAudit(client, req, { table: 'erp_audit_log', idColumn: 'record_id', global: false, id: number, action: 'UPDATE', before: current.rows[0].payload, after: payload, module: 'production_requirements' });
@@ -431,6 +673,10 @@ const requirementTransition = async (req, res, allowed, nextStatus, action, opti
     assertVersion(current.rows[0], version, 'Production requirement');
     if (!allowed.includes(current.rows[0].status))
       throw conflict(`Requirement cannot be ${action.toLowerCase()} from ${current.rows[0].status}.`);
+    if (purchaseTypeFor(current.rows[0]) === 'PROJECT_PO' &&
+        ['REVIEW', 'PURCHASE_COMPLETED', 'MATERIAL_AVAILABLE', 'COMPLETE'].includes(action)) {
+      throw conflict('Project PO requirements are handled by Purchase, not the Store review workflow.');
+    }
     const payload = {
       ...(current.rows[0].payload || {}),
       status: nextStatus,
@@ -459,16 +705,19 @@ const requirementTransition = async (req, res, allowed, nextStatus, action, opti
       await client.query(
         `INSERT INTO erp_notifications
            (id, event_key, target_department, notification_type, title, message, reference_id, navigation_path, created_by)
-         VALUES ($1, $2, 'Store Department', 'item_requirement_submitted',
-                 'New Item Requirement Request',
-                 $3, $4, $5, $6)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT (event_key) DO NOTHING`,
         [
           randomUUID(),
           `item-requirement-submit:${number}:${Number(current.rows[0].version) + 1}`,
-          `New Item Requirement Request ${number} received from Production for Project ${projectId}.`,
+          payload.purchaseType === 'PROJECT_PO' ? 'Purchase Department' : 'Store Department',
+          payload.purchaseType === 'PROJECT_PO' ? 'project_purchase_requirement_submitted' : 'item_requirement_submitted',
+          payload.purchaseType === 'PROJECT_PO' ? 'New Project PO Requirement' : 'New Item Requirement Request',
+          `${payload.purchaseType === 'PROJECT_PO' ? 'New Project PO Requirement' : 'New Item Requirement Request'} ${number} received from Production for Project ${projectId}.`,
           number,
-          `/store/item-requirements?req=${encodeURIComponent(number)}`,
+          payload.purchaseType === 'PROJECT_PO'
+            ? `/purchase/project-requirements?req=${encodeURIComponent(number)}`
+            : `/store/item-requirements?req=${encodeURIComponent(number)}`,
           text(req.user?.email)
         ]
       );
@@ -1088,6 +1337,7 @@ router.post('/job-cards/:number/dispatch-request', async (req, res) => {
       projectId,
       salesOrderNo,
       customerName,
+      partCode: text(payload.partCode || card.part_code),
       partName: text(payload.partName || card.part_name),
       drawingNumber: text(payload.drawingNumber),
       productionQuantity: eligible,

@@ -1207,12 +1207,12 @@ const ProductionPage = () => {
     }
   };
 
-  // Production only raises the persistent request; Sales owns challan creation.
+  // Production raises the persistent request; Store owns challan creation.
   const handleDispatchRequest = async (jc) => {
     try {
       const result = await requestJobCardDispatch(jc.jobCardNumber, Number(jc.version) || 1);
       await loadProductionData();
-      window.alert('Dispatch request sent successfully to the Sales Department.');
+      window.alert('Dispatch request sent successfully to the Store Department.');
       return result;
     } catch (error) {
       window.alert(error.message || 'Could not send the dispatch request.');
@@ -1791,7 +1791,7 @@ const ProductionPage = () => {
                                   className="button-small"
                                   style={{ color: '#16a34a', borderColor: '#bbf7d0' }}
                                   onClick={() => handleDispatchRequest(jc)}
-                                  title="Send a dispatch request to Sales"
+                                  title="Send a dispatch request to Store"
                                 >
                                   Dispatch Request
                                 </button>

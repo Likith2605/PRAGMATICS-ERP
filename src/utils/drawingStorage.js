@@ -29,11 +29,7 @@ const blobToDataUrl = (blob) =>
     reader.readAsDataURL(blob);
   });
 
-const sha256 = async (blob) => {
-  const bytes = await blob.arrayBuffer();
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
-  return [...new Uint8Array(digest)].map((value) => value.toString(16).padStart(2, '0')).join('');
-};
+const isSha256 = (value) => /^[a-f0-9]{64}$/i.test(String(value || ''));
 
 const normalizeMetadata = (metadata) => {
   if (typeof metadata === 'string') {
@@ -68,8 +64,11 @@ const verifyServerAttachment = async (stored, id, projectId, drawingNo) => {
       throw new Error(`Drawing attachment '${drawingNo}' is not a valid PDF.`);
     }
   }
-  if (stored.checksumSha256 && stored.checksumSha256 !== await sha256(stored.blob)) {
-    throw new Error(`Drawing attachment integrity check failed for '${drawingNo}'.`);
+  // The API verifies the stored bytes against Node's SHA-256 checksum before
+  // serving them. Browser Web Crypto is intentionally not required here:
+  // crypto.subtle is unavailable to clients using HTTP on a LAN IP address.
+  if (stored.checksumSha256 && !isSha256(stored.checksumSha256)) {
+    throw new Error(`Drawing attachment '${drawingNo}' has an invalid server SHA-256 checksum.`);
   }
   return stored;
 };
@@ -86,43 +85,30 @@ export const saveDrawing = async (projectId, drawingNo, dataUrl, fileName = '') 
   if (!dataUrl) return;
   const blob = dataUrlToBlob(dataUrl);
   const id = getDrawingFileId(projectId, drawingNo);
-  const storedChecksum = await sha256(blob);
-  const existing = await getFileContentWithMetadata(id);
-  if (existing) {
-    await verifyServerAttachment(existing, id, projectId, drawingNo);
-    const existingChecksum = await sha256(existing.blob);
-    if (existingChecksum !== storedChecksum) {
-      throw new Error(`A valid PostgreSQL drawing already exists for '${drawingNo}' and was preserved.`);
-    }
-    return {
-      id,
-      drawingNo: String(drawingNo),
-      fileName: existing.fileName,
-      sizeBytes: existing.sizeBytes,
-      checksumSha256: existing.checksumSha256 || existingChecksum
-    };
-  }
-
   const expectedFileName = fileName || `${drawingNo || 'drawing'}`;
   const expectedMimeType = blob.type || 'application/octet-stream';
   const typeError = validateDrawingFileMetadata(expectedFileName, expectedMimeType);
   if (typeError) throw new Error(typeError);
+  // The backend hashes the actual decoded bytes with Node crypto and rejects
+  // a different file at an existing deterministic drawing ID. This also
+  // makes retries idempotent without a client-side digest.
   const saved = await saveServerDrawing(projectId, drawingNo, blob, fileName);
+  if (!isSha256(saved?.checksumSha256)) throw new Error(`Drawing '${drawingNo}' was not returned with a server SHA-256 checksum.`);
   if (!saved || saved.id !== id || saved.fileName !== expectedFileName ||
       saved.mimeType !== expectedMimeType || saved.sizeBytes !== blob.size ||
       saved.scope !== 'drawing' || saved.metadata?.projectId !== String(projectId) ||
-      saved.metadata?.drawingNo !== String(drawingNo) || saved.checksumSha256 !== storedChecksum) {
+      saved.metadata?.drawingNo !== String(drawingNo)) {
     throw new Error(`Drawing '${drawingNo}' was not confirmed by PostgreSQL integrity check.`);
   }
   const verified = await getFileContentWithMetadata(id);
   await verifyServerAttachment(verified, id, projectId, drawingNo);
-  if ((verified.checksumSha256 && verified.checksumSha256 !== storedChecksum) ||
+  if (verified.checksumSha256 !== saved.checksumSha256 ||
       (verified.sizeBytes !== undefined && verified.sizeBytes !== blob.size) ||
-      await sha256(verified.blob) !== storedChecksum ||
+      verified.blob.size !== blob.size ||
       verified.fileName !== expectedFileName || verified.mimeType !== expectedMimeType) {
     throw new Error(`Drawing '${drawingNo}' did not pass PostgreSQL read-back verification.`);
   }
-  return { id, drawingNo: String(drawingNo), fileName: fileName || '', sizeBytes: verified.sizeBytes, checksumSha256: verified.checksumSha256 };
+  return { id, drawingNo: String(drawingNo), fileName: verified.fileName, sizeBytes: verified.sizeBytes, checksumSha256: verified.checksumSha256 };
 };
 
 export const saveAllDrawings = async (projectId, items) => {

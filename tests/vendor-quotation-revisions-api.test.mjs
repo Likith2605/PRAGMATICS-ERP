@@ -129,7 +129,7 @@ const callAs = async (authToken, path, options = {}, department = 'Admin') => {
 const call = (path, options = {}) => callAs(token, path, options);
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const createToken = (prefix) => `${prefix}:${stamp}:${Math.random().toString(36).slice(2, 8)}`;
-const createIndentAndEnquiry = async ({ suffix, vendor, qty = 5 }) => {
+const createIndentAndEnquiry = async ({ suffix, vendor, vendors = [vendor], qty = 5 }) => {
   const indentNumber = `IND-VQR-${suffix}-${stamp}`;
   const enquiryNumber = `VE-VQR-${suffix}-${stamp}`;
   const itemCode = `VQR-${suffix}-${stamp}`;
@@ -152,24 +152,24 @@ const createIndentAndEnquiry = async ({ suffix, vendor, qty = 5 }) => {
     body: JSON.stringify({
       data: {
         indentNumber,
-        groups: [{
+        groups: vendors.map((entry) => ({
           vendor: {
-            vendorId: vendor.id,
-            name: vendor.name,
-            contact: vendor.contactPerson,
-            email: vendor.email,
-            phone: vendor.phone
+            vendorId: entry.id,
+            name: entry.name,
+            contact: entry.contactPerson,
+            email: entry.email,
+            phone: entry.phone
           },
-          allocations: [{ sourceLineNumber: 1, allocatedQty: qty }],
+          allocations: [{ sourceLineNumber: 1, enquiryQty: qty }],
           termsAndConditions: `Vendor-specific ${suffix} terms`,
           remarks: `${suffix} remarks`
-        }]
+        }))
       },
       createToken: createToken(`enquiry-${suffix}`)
     })
   });
   assert.equal(enquiry.status, 201, enquiry.body.error);
-  return { indentNumber, enquiryNumber: enquiry.body.records[0].enquiryNumber, itemCode, qty };
+  return { indentNumber, enquiryNumber: enquiry.body.records[0].enquiryNumber, enquiryNumbers: enquiry.body.records.map((record) => record.enquiryNumber), itemCode, qty };
 };
 const createQuotation = async ({ quotationNumber, enquiryNumber, indentNumber, itemCode, vendor, qty, status = 'Received' }) => {
   const result = await call('/api/procurement/vendorQuotation', {
@@ -513,6 +513,17 @@ try {
     })
   }, 'Purchase Department');
   check(rejectedPOAttempt.status === 409, 'Rejected Vendor Quotation cannot proceed to Purchase Order creation');
+  const decisionFixture = await createIndentAndEnquiry({ suffix: 'DECISIONS', vendors: vendors.slice(0, 2) });
+  const acceptedByAdminNumber = `VQ-VQR-DECISIONS-A-${stamp}`;
+  const pendingAlternativeNumber = `VQ-VQR-DECISIONS-B-${stamp}`;
+  await createQuotation({ quotationNumber: acceptedByAdminNumber, enquiryNumber: decisionFixture.enquiryNumber, indentNumber: decisionFixture.indentNumber, itemCode: decisionFixture.itemCode, vendor: vendors[0], qty: decisionFixture.qty });
+  await createQuotation({ quotationNumber: pendingAlternativeNumber, enquiryNumber: decisionFixture.enquiryNumbers[1], indentNumber: decisionFixture.indentNumber, itemCode: decisionFixture.itemCode, vendor: vendors[1], qty: decisionFixture.qty });
+  const acceptOne = await call(`/api/procurement/vendorQuotation/${acceptedByAdminNumber}`, {
+    method: 'PUT', body: JSON.stringify({ version: 1, data: { status: 'Accepted' } })
+  });
+  const untouchedAlternative = await call(`/api/procurement/vendorQuotation/${pendingAlternativeNumber}`);
+  check(acceptOne.status === 200 && untouchedAlternative.status === 200 && untouchedAlternative.body.record.status === 'Received',
+    'accepting one quotation leaves unreviewed vendor alternatives pending');
   const purchaseNotifications = await pool.query(
     `SELECT message,navigation_path FROM erp_notifications
      WHERE target_department='Purchase Department' AND reference_id=$1

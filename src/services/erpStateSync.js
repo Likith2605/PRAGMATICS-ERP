@@ -371,6 +371,14 @@ const hydrate = (records, versions = {}) => {
 
 let inFlight = false;
 let lastSnapshot = '';
+// Serialize writes in this tab so direct saves cannot race bulk synchronization
+// with the same optimistic version. Other tabs still use server 409 reconciliation.
+let stateWriteQueue = Promise.resolve();
+const serializeStateWrite = (operation) => {
+    const next = stateWriteQueue.then(operation, operation);
+    stateWriteQueue = next.catch(() => {});
+    return next;
+};
 const REASON_KEY = 'erp_state_action_reasons';
 const actionReasons = () => { try { return JSON.parse(localStorage.getItem(REASON_KEY) || '{}'); } catch { return {}; } };
 const recordKey = (item) => {
@@ -423,12 +431,20 @@ const putStateRecords = async (records, reasons) => {
     const keys = Object.keys(records || {});
     if (!keys.length) return null;
     try {
-        const result = await request('/state', {
-            method: 'PUT',
-            body: JSON.stringify({ records, versions: versionsFor(keys), reasons })
+        const result = await serializeStateWrite(async () => {
+            try {
+                const saved = await request('/state', {
+                    method: 'PUT',
+                    body: JSON.stringify({ records, versions: versionsFor(keys), reasons })
+                });
+                if (saved?.versions) setStateVersions({ ...getStateVersions(), ...saved.versions });
+                return null;
+            } catch (error) {
+                if (error.status === 409 && error.current?.key) return applyStateConflict(error.current.key, error.current);
+                throw error;
+            }
         });
-        if (result?.versions) setStateVersions({ ...getStateVersions(), ...result.versions });
-        return null;
+        return result;
     } catch (error) {
         if (error.status === 409 && error.current?.key) {
             return applyStateConflict(error.current.key, error.current);
@@ -527,14 +543,21 @@ export const saveERPRecord = async(key, value, options = {}) => {
     pendingKeys.add(key);
     emitStatus();
     try {
-        const result = await request(`/state/${encodeURIComponent(key)}`, {
-            method: 'PUT',
-            body: JSON.stringify({
-                data: value,
-                version: versionsFor([key])[key],
-                reasons: stateMutationReasons(lastSnapshot, { [key]: value })
-            })
+        const result = await serializeStateWrite(async () => {
+            try {
+                return await request(`/state/${encodeURIComponent(key)}`, {
+                    method: 'PUT',
+                    body: JSON.stringify({ data: value, version: versionsFor([key])[key], reasons: stateMutationReasons(lastSnapshot, { [key]: value }) })
+                });
+            } catch (error) {
+                if (error.status === 409 && error.current?.key) return { conflictKey: applyStateConflict(key, error.current) };
+                throw error;
+            }
         });
+        if (result?.conflictKey) {
+            setStatus({ connected: true, lastError: null });
+            return withError ? { ok: true, conflicted: true, key: result.conflictKey } : true;
+        }
         if (Number.isFinite(Number(result?.version))) {
             setStateVersions({ ...getStateVersions(), [key]: Number(result.version) });
         }

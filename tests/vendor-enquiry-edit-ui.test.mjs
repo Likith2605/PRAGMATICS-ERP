@@ -20,7 +20,11 @@ assert.ok(page.includes('remarks: record.remarks ||'), 'saved vendor remarks pre
 assert.ok(page.includes('setValidUntil(record.validUntil ||'), 'saved quote validity date prepopulates edit mode');
 assert.ok(page.includes('status: editingEnquiry.status'), 'saving preserves the existing enquiry status');
 assert.ok(page.includes("updateProcurementRecord(\n            'vendorEnquiry',\n            editingEnquiry.enquiryNumber"), 'edit mode updates the existing enquiry ID');
-assert.ok(api.includes('DELETE FROM vendor_enquiry_items WHERE enquiry_number=$1'), 'allocation edits replace only the selected enquiry allocation rows');
-assert.ok(api.includes('existingIndentAllocationTotals(client, indentNumber, sourceItems, req.params.id)'), 'allocation validation excludes the selected enquiry but includes other vendors');
+assert.ok(api.includes('DELETE FROM vendor_enquiry_items WHERE enquiry_number=$1'), 'enquiry edits replace only the selected enquiry item rows');
+assert.ok(api.includes('const allocatedQty = Number(source.required_qty)'), 'edited enquiry lines retain the original Purchase Indent quantity');
+assert.ok(api.includes('const enquiryQty = Number(item.enquiryQty ?? item.enquiryQuantity ?? item.quantity ?? item.requiredQty ?? item.allocatedQty)'), 'edited enquiry lines validate their vendor-specific enquiry quantity');
+assert.ok(page.includes('Enquiry Quantity ({item.unit || \'Nos\'})'), 'vendor cards expose a unit-aware enquiry quantity input for selected materials');
+assert.ok(page.includes("allocations: (selectedPR.items || []).flatMap"), 'each vendor submits only its selected Purchase Indent materials');
+assert.ok(!api.includes('existingIndentAllocationTotals(client, indentNumber, sourceItems, req.params.id)'), 'editing one enquiry is not constrained by other vendors');
 
 console.log('PASS Vendor Enquiry edit navigation, prepopulation, and update wiring');

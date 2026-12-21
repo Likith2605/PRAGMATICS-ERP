@@ -216,7 +216,7 @@ try {
   check(ui0.tables === 0, 'no sub parts table exists before adding any');
   check(ui0.addBtn && ui0.hint && ui0.title, 'the section shows the "Sub Parts" title, hint and Add Sub Part button');
 
-  await fillItem(0, { 'Drawing Number': 'Machine A', 'Qty': '2', 'Price': '1000' });
+  await fillItem(0, { 'Item / Part No.': 'Machine A', 'Item Description': 'Machine A assembly', 'Qty': '2', 'Price': '1000' });
 
   await evaluate('window.__addSub(0)'); await sleep(250);
   await evaluate('window.__addSub(0)'); await sleep(250);
@@ -262,7 +262,7 @@ try {
   console.log('\n== Separate sub parts per machine ==');
   await evaluate(`window.__click(window.__btn('+ Add Item'))`);
   await sleep(350);
-  await fillItem(1, { 'Drawing Number': 'Machine B', 'Qty': '1', 'Price': '2500' });
+  await fillItem(1, { 'Item / Part No.': 'Machine B', 'Item Description': 'Machine B assembly', 'Qty': '1', 'Price': '2500' });
 
   const sep0 = await evaluate(`(() => ({
     sections: document.querySelectorAll('.item-table tbody tr.sub-parts-row').length,
@@ -280,7 +280,7 @@ try {
 
   await evaluate(`window.__click(window.__btn('+ Add Item'))`);
   await sleep(350);
-  await fillItem(2, { 'Drawing Number': 'Machine C', 'Qty': '3', 'Price': '500' });
+  await fillItem(2, { 'Item / Part No.': 'Machine C', 'Item Description': 'Machine C assembly', 'Qty': '3', 'Price': '500' });
 
   const sep1 = await evaluate(`(() => ({
     sections: document.querySelectorAll('.item-table tbody tr.sub-parts-row').length,
@@ -328,14 +328,14 @@ try {
 
   const histPayload = await evaluate(`(() => {
     const h = JSON.parse(localStorage.getItem('quotationHistory') || '[]');
-    const entry = h.find((x) => (x.payload.items || []).some((i) => i.itemName === 'Machine A'));
+    const entry = h.find((x) => (x.payload.items || []).some((i) => i.partNumber === 'Machine A'));
     if (!entry) return null;
     const items = entry.payload.items;
     return {
       count: h.length,
-      a: (items.find((i) => i.itemName === 'Machine A').subParts) || null,
-      b: (items.find((i) => i.itemName === 'Machine B').subParts) || null,
-      c: (items.find((i) => i.itemName === 'Machine C').subParts) || null
+      a: (items.find((i) => i.partNumber === 'Machine A').subParts) || null,
+      b: (items.find((i) => i.partNumber === 'Machine B').subParts) || null,
+      c: (items.find((i) => i.partNumber === 'Machine C').subParts) || null
     };
   })()`);
   check(Boolean(histPayload), 'the quotation is saved to quotation history');
@@ -354,7 +354,7 @@ try {
   await go('/quotation');
   const machineRef = await evaluate(`(() => {
     const h = JSON.parse(localStorage.getItem('quotationHistory') || '[]');
-    const e = h.find((x) => (x.payload.items || []).some((i) => i.itemName === 'Machine A'));
+    const e = h.find((x) => (x.payload.items || []).some((i) => i.partNumber === 'Machine A'));
     return e ? e.reference : null;
   })()`);
   check(Boolean(machineRef), 'the machine quotation reference is found in history', String(machineRef));
@@ -375,7 +375,7 @@ try {
   const editState = await evaluate(`(() => ({
     header: document.body.innerText.includes('Edit Quotation'),
     itemNames: Array.from(document.querySelectorAll('.item-table tbody tr.item-row'))
-      .map((r) => (r.querySelector('[placeholder="Drawing Number"]') || {}).value),
+      .map((r) => (r.querySelector('[placeholder="Item / Part No."]') || {}).value),
     sections: document.querySelectorAll('.item-table tbody tr.sub-parts-row').length,
     a: window.__subVals(0),
     b: window.__subVals(1),
@@ -403,8 +403,8 @@ try {
 
   const reHist = await evaluate(`(() => {
     const h = JSON.parse(localStorage.getItem('quotationHistory') || '[]');
-    const rows = h.filter((x) => (x.payload.items || []).some((i) => i.itemName === 'Machine A'));
-    const a = rows[0] ? (rows[0].payload.items.find((i) => i.itemName === 'Machine A').subParts) : null;
+    const rows = h.filter((x) => (x.payload.items || []).some((i) => i.partNumber === 'Machine A'));
+    const a = rows[0] ? (rows[0].payload.items.find((i) => i.partNumber === 'Machine A').subParts) : null;
     return { total: h.length, machineRows: rows.length, a };
   })()`);
   check(reHist.machineRows === 1 && reHist.total === 1, 're-saving the edited quotation does not duplicate the history entry', JSON.stringify(reHist));
@@ -427,10 +427,10 @@ try {
   check(stdUi.sections === 0, 'the Standard Part template has NO Sub Parts sections');
   check(!stdUi.addBtn, 'the Standard Part template has NO Add Sub Part button');
   check(!stdUi.subWord, 'the Standard Part form shows no "Sub Parts" terminology');
-  check(stdUi.headers.includes('Drawing No.') && stdUi.headers.some((h) => h.startsWith('Item Description')),
-    'the Standard Part columns are exactly as before', JSON.stringify(stdUi.headers));
+  check(stdUi.headers.includes('Item / Part No.') && !stdUi.headers.includes('Drawing No.') && stdUi.headers.some((h) => h.startsWith('Item Description')),
+    'the Standard Part uses the replacement item/part-number column', JSON.stringify(stdUi.headers));
 
-  await fillItem(0, { 'Drawing No.': 'DWG-001', 'Item Description': 'Standard Bearing Housing', 'Qty': '5', 'Price': '100' });
+  await fillItem(0, { 'Item / Part No.': 'DWG-001', 'Item Description': 'Standard Bearing Housing', 'Qty': '5', 'Price': '100' });
   await evaluate(`window.__click(window.__btn('Save', document.querySelector('form.quotation-form')))`);
   await sleep(1500);
 

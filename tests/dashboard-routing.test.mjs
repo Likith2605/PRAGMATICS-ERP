@@ -59,12 +59,16 @@ assert.match(sidebarSource, /\.filter\(\(item\) => item\.path !== SALES_DASHBOAR
 assert.match(sidebarSource, /onClick=\{onToggle\}/);
 assert.match(sidebarSource, /aria-expanded=\{isOpen\}/,
   'Sales group retains its expand/collapse control');
-assert.match(sidebarSource, /group\.items\.some\(\(item\) => location\.pathname === item\.path/,
-  'an active Sales route initializes and expands its group');
+assert.match(sidebarSource, /validateNavigationItems\(group\.items\)\.some\(\(item\) => location\.pathname === item\.path/,
+  'an active Sales route initializes and expands its group after menu validation');
 assert.match(sidebarSource, /<NavLink to=\{path\} end=\{end\} className=\{\(\{ isActive \}\)/,
   'active submenu links use exact NavLink matching');
 assert.match(sidebarSource, /group\.label === 'Sales' && !isSalesDept && !userAdmin && item\.path === SALES_DASHBOARD_LINK\.path/,
   'Sales Dashboard submenu is available to Sales Department and Admin users only');
+assert.match(sidebarSource, /isPurchaseDept && \['Store', 'Maintenance', 'HR', 'Utilities'\]\.includes\(group\.label\)/,
+  'Purchase Department sidebar hides the Store, Maintenance, HR, and Utilities groups');
+assert.match(sidebarSource, /const isPurchaseDept = info\.employee\?\.department === 'Purchase Department'/,
+  'Purchase Department visibility uses the authenticated employee department');
 assert.match(appSource, /<Route path="\/sales-dashboard" element=\{<Guard perm=\{\['sales\.enquiry', 'sales\.quotation', 'sales\.customer_order', 'sales_order\.view'\]\}><SalesDashboardPage \/><\/Guard>\} \/>/,
   'Sales Dashboard route continues to reuse its existing page and role guard');
 for (const [roleKey, department] of [['admin', 'Admin'], ['sales_employee', 'Sales Department']]) {

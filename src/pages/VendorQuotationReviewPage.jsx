@@ -123,8 +123,8 @@ const VendorQuotationReviewPage = () => {
             materialName: item.materialName || source.materialName || source.partName || '',
             description: item.description || source.description || '',
             specification: item.specification || item.specifications || source.specification || source.specifications || '',
-            requiredQty: item.requiredQty ?? source.allocatedQty ?? source.requiredQty ?? source.shortageQty,
-            quotedQty: item.quotedQty ?? item.quantity ?? item.requiredQty ?? source.allocatedQty ?? source.requiredQty
+            requiredQty: item.requiredQty ?? source.enquiryQty ?? source.allocatedQty ?? source.requiredQty ?? source.shortageQty,
+            quotedQty: item.quotedQty ?? item.quantity ?? item.requiredQty ?? source.enquiryQty ?? source.allocatedQty ?? source.requiredQty
           };
         });
         setQuotation({

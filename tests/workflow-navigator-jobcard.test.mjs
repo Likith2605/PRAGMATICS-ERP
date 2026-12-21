@@ -67,6 +67,15 @@ try {
     return { data, html, stageHtml };
   };
 
+  assert.doesNotThrow(() => getFullProjectData(projectId, {
+    invoiceDetails: { invoiceNumber: 'INV-WORKFLOW-001', projectId },
+    items: 1
+  }), 'numeric invoice payload.items does not get spread as an iterable');
+  assert.doesNotThrow(() => getFullProjectData(projectId, {
+    dcDetails: { dcNumber: 'DC-WORKFLOW-001', projectId },
+    items: 1
+  }), 'numeric Delivery Challan payload.items does not get spread as an iterable');
+
   let view = htmlForJobCard(jobCard('Completed', 'PASS'));
   assert.equal(view.data.jobCardNumber, 'JC-WORKFLOW-001', 'linked Job Card reference is resolved via invoice DC/SO/project references');
   assert.equal(view.data.jobCardComplete, true, 'Completed plus final QC PASS qualifies for completion');

@@ -43,7 +43,10 @@ export const makeInvoiceAddress = (source = {}) => ({
   address: source.address || '',
   ...addressLocation(source),
   gstNumber: source.gstNumber || source.gstin || '',
-  contactNumber: source.contactNumber || source.phone || ''
+  contactNumber: source.contactNumber || source.phone || '',
+  countryCode: source.countryCode || source.country_code || '',
+  nationalNumber: source.nationalNumber || source.national_number || '',
+  countryIso: source.countryIso || source.country_iso || ''
 });
 
 export const getInvoiceBillTo = (invoice = {}) =>

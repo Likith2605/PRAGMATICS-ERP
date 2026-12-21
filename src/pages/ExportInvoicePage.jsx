@@ -16,6 +16,7 @@ import { isAdmin } from '../utils/auth.js';
 import { listExportInvoicesApi, getExportInvoiceApi, reserveExportInvoiceNumber, createExportInvoiceApi, updateExportInvoiceApi, cancelExportInvoiceApi } from '../services/exportInvoiceApi.js';
 import { listSalesOrders } from '../services/salesOrderApi.js';
 import { listCustomerInvoices } from '../services/customerInvoiceApi.js';
+import { formatCustomerPhone } from '../../shared/customerPhone.js';
 import { CURRENCIES, getCurrency, isForeignCurrency } from '../utils/currency.js';
 import {
   buildExportProjectOptions,
@@ -202,7 +203,7 @@ const ExportInvoicePage = () => {
           name: so.customerDetails?.companyName || so.customerDetails?.customerName || '',
           address: so.customerDetails?.address || '',
           contactPerson: '',
-          contactNo: so.customerDetails?.contactNumber || ''
+          contactNo: formatCustomerPhone(so.customerDetails || {})
         },
         shipToAddress: so.soDetails?.placeOfSupply || '',
         logistics: {

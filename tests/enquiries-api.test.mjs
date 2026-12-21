@@ -34,6 +34,8 @@ let child;
 let tokenA = '';
 let tokenB = '';
 let createdId = '';
+let customerFixtureId = '';
+const optionalFieldEnquiryIds = [];
 let referenceRecordId = '';
 let missingChecksumId = '';
 let checksumFixtureProjectId = '';
@@ -66,7 +68,9 @@ const startServer = async() => {
         try {
             const response = await fetch(`${BASE}/api/health`);
             const health = await response.json();
-            if (response.ok && health.ready && health.database?.migrations?.some((migration) => migration.version === '015_file_checksum_verification')) return;
+            if (response.ok && health.ready &&
+                health.database?.migrations?.some((migration) => migration.version === '015_file_checksum_verification') &&
+                health.database?.migrations?.some((migration) => migration.version === '088_customer_enquiry_item_part_number')) return;
         } catch { /* server starting */ }
         await wait(250);
     }
@@ -101,8 +105,63 @@ try {
     const projectPage = await readFile(new URL('../src/pages/ProjectRequestPage.jsx', import.meta.url), 'utf8');
     const enquiryClient = await readFile(new URL('../src/services/enquiryApi.js', import.meta.url), 'utf8');
     const addEnquiryPage = await readFile(new URL('../src/pages/AddProjectRequestPage.jsx', import.meta.url), 'utf8');
+    const enquiryRoutes = await readFile(new URL('../server/enquiryRoutes.js', import.meta.url), 'utf8');
+    const serverSource = await readFile(new URL('../server.js', import.meta.url), 'utf8');
+    const devScript = await readFile(new URL('../scripts/dev.js', import.meta.url), 'utf8');
     const bomPage = await readFile(new URL('../src/pages/BOMPage.jsx', import.meta.url), 'utf8');
     const fileRoutes = await readFile(new URL('../server/fileRoutes.js', import.meta.url), 'utf8');
+    const customerFieldsSection = addEnquiryPage.slice(
+        addEnquiryPage.indexOf('1. Customer & Company Information'),
+        addEnquiryPage.indexOf('2. Component Items, Drawing Numbers & Material Specs')
+    );
+    assert(customerFieldsSection.includes('onChange={(e) => updateField(\'customerName\', e.target.value)}') &&
+        customerFieldsSection.includes('onChange={(e) => updateField(\'companyName\', e.target.value)}') &&
+        customerFieldsSection.includes('onChange={(e) => updateField(\'gstin\', e.target.value.toUpperCase())}') &&
+        customerFieldsSection.includes('<CountryCodePhoneInput value={form}') &&
+        customerFieldsSection.includes("phone: phone.phone || formatCustomerPhone(phone)") &&
+        customerFieldsSection.includes('onChange={(e) => updateField(\'email\', e.target.value)}') &&
+        customerFieldsSection.includes('onChange={(e) => updateField(\'state\', e.target.value)}') &&
+        customerFieldsSection.includes('onChange={(e) => updateField(\'address\', e.target.value)}') &&
+        !customerFieldsSection.includes('readOnly') && !customerFieldsSection.includes('disabled'),
+    'fetched customer contact, company, GSTIN, phone, email, state, and address remain editable');
+    assert(addEnquiryPage.includes('Discard the unsaved customer detail edits and load the selected customer?') &&
+        addEnquiryPage.includes('setSelectedCustomerSnapshot(customerSnapshot(nextCustomer))'),
+    'switching customers confirms before discarding unsaved customer-detail edits and refreshes the snapshot');
+    assert(addEnquiryPage.includes('customerId: match.id || \'\'') && addEnquiryPage.includes('customerId: form.customerId || \'\''),
+    'the selected Customer Master ID is retained as the Enquiry snapshot source');
+    assert(!enquiryRoutes.includes('UPDATE customers') && !enquiryRoutes.includes('INSERT INTO customers'),
+    'Enquiry persistence never writes edited snapshots to Customer Master');
+    const componentFieldPositions = [
+        addEnquiryPage.indexOf('>Drawing No.</span>'),
+        addEnquiryPage.indexOf('Attach PDF'),
+        addEnquiryPage.indexOf('>Item / Part No.</span>'),
+        addEnquiryPage.indexOf('>Item Description</span>'),
+        addEnquiryPage.indexOf('>Qty</span>'),
+        addEnquiryPage.indexOf('>Unit</span>')
+    ];
+    assert(componentFieldPositions.every((position) => position >= 0) && componentFieldPositions.every((position, index) => index === 0 || position > componentFieldPositions[index - 1]), 'Enquiry item fields appear in the requested order with Attach PDF beside Drawing No.');
+    assert(addEnquiryPage.includes("updateItem(index, 'itemPartNo', e.target.value)") && addEnquiryPage.includes("itemPartNo: String(item.itemPartNo || '').trim()"), 'Item / Part No. is independently editable and included in saved item data');
+    assert(!addEnquiryPage.includes('Please add at least one component item.') && addEnquiryPage.includes('items: current.items.filter((_, itemIndex) => itemIndex !== index)'), 'Enquiry form permits removing its final item row and saving with no items');
+    const componentModalTable = projectPage.match(/Component Specifications:[\s\S]*?<table[\s\S]*?<\/table>/)?.[0] || '';
+    assert(componentModalTable.includes('Item / Part No.') &&
+        componentModalTable.includes('Drawing No.') &&
+        componentModalTable.includes('<th>Qty</th>') &&
+        componentModalTable.includes('<th>Unit</th>') &&
+        componentModalTable.includes('it.quantity ===') &&
+        componentModalTable.includes('it.qty ===') &&
+        componentModalTable.includes('String(it.unit ?? it.uom ??') &&
+        !componentModalTable.includes('<th>Item Name</th>') &&
+        !componentModalTable.match(/<td><strong>\{it\.itemName\}<\/strong><\/td>/),
+    'Enquiry View modal shows separate Qty and Unit columns with saved-value fallbacks and no Item Name column');
+    assert(projectPage.includes('setSelectedProject(project)') &&
+        projectPage.includes('navigate(`/project-request/${encodeURIComponent(project.projectId)}`)'),
+    'View button opens the Enquiry modal immediately from the clicked row before the direct-detail refresh');
+    assert(serverSource.includes('customerEnquiries: hasGetRoute(enquiryRouter, \'/\')') && devScript.includes("'customerEnquiries'"), 'development startup detects an Express process without the current Enquiry routes');
+    const descriptionField = addEnquiryPage.slice(addEnquiryPage.indexOf('>Item Description</span>'), addEnquiryPage.indexOf('>Material Specification</span>'));
+    const quantityField = addEnquiryPage.slice(addEnquiryPage.indexOf('>Qty</span>'), addEnquiryPage.indexOf('>Unit</span>'));
+    assert(descriptionField.length > 0 && !descriptionField.includes('required') && !addEnquiryPage.includes('Item Description *'), 'Enquiry item description has no required indicator or browser validation');
+    assert(quantityField.length > 0 && !quantityField.includes('required') && !quantityField.includes('min="1"') && !addEnquiryPage.includes('Qty *') && addEnquiryPage.includes("quantity: ''") && addEnquiryPage.includes("item.quantity === '' || item.quantity == null ? null : Number(item.quantity)"), 'Enquiry quantity allows blank and zero values and stores blank input as null');
+    assert(enquiryRoutes.includes('if (data.items == null) data.items = [];') && !enquiryRoutes.includes('At least one enquiry item with a name and positive quantity is required') && !enquiryRoutes.includes("Number(item?.quantity) > 0") && enquiryRoutes.includes("item.quantity === '' || item.quantity == null ? null : item.quantity"), 'Enquiry API accepts missing items and optional fields while normalizing blank quantity to null');
     assert(projectPage.includes('setProjects(records)') && !projectPage.includes('setProjects(local'), 'refresh replaces the active list with PostgreSQL and never activates local cached rows');
     assert(/import\s*\{[^}]*\bExternalLink\b[^}]*\}\s*from\s*['"]lucide-react['"]/.test(projectPage), 'Customer Enquiry PDF preview imports its external-link icon');
     assert(projectPage.includes('target="_blank"') && projectPage.includes('rel="noopener noreferrer"') && projectPage.includes('URL.revokeObjectURL(blobUrl)'), 'PDF preview opens safely in a new tab and releases its Blob URL when closed');
@@ -123,6 +182,7 @@ try {
     assert(drawingStorage.includes("stored.blob.type.toLowerCase() === 'application/pdf'") && drawingStorage.includes('%%EOF'), 'drawing preview rejects empty or malformed stored PDFs before opening them');
     const health = await api('/api/health', '');
     assert(health.body?.database?.connected === true, 'isolated PostgreSQL database is connected');
+    assert(health.body?.capabilities?.customerEnquiries === true, 'running Express process reports current Customer Enquiry routes');
     const untrackedDeletes = await testPool.query(
         `SELECT count(DISTINCT audit.record_id)::integer AS count
          FROM erp_audit_log audit
@@ -172,22 +232,148 @@ try {
     assert(verificationEvidence.rowCount === 1 && verificationEvidence.rows[0].verified_by && verificationEvidence.rows[0].verified_by_email && verificationEvidence.rows[0].verified_at && verificationEvidence.rows[0].verification_method === 'trusted_original_sha256' && verificationEvidence.rows[0].verification_reference === 'trusted-original-checksum-fixture.pdf' && checksumAudit.rowCount === 1, 'checksum verification records Admin, time, method, source reference, and audit history');
 
     const createToken = `enqtest-${randomUUID()}`;
+    customerFixtureId = `ENQ-CUSTOMER-${randomUUID()}`;
+    await testPool.query(
+        `INSERT INTO customers(id,company_name,contact_person,phone,email,gstin,address,state,payload,created_by,updated_by)
+         VALUES($1,'Master Company Original','Master Contact','9876543210','master@example.test','29ABCDE1234F1Z5','Master Address','Karnataka',$2::jsonb,'enquiry-test','enquiry-test')`,
+        [customerFixtureId, JSON.stringify({ companyName: 'Master Company Original', customerName: 'Master Contact' })]
+    );
+    const masterBeforeSnapshot = await testPool.query(
+        'SELECT company_name,contact_person,phone,email,gstin,address,state,version FROM customers WHERE id=$1',
+        [customerFixtureId]
+    );
     const data = {
+        customerId: customerFixtureId,
         customerName: 'Persistence Test Contact',
         companyName: 'Persistence Test Company',
+        phone: '9876543210',
+        email: 'snapshot@example.test',
+        gstin: '29ABCDE1234F1Z5',
+        state: 'Karnataka',
         requestedDate: new Date().toISOString().slice(0, 10),
         address: 'Isolated Test Address',
         items: [
-            { itemName: 'Test Item', drawingNo: 'TEST-001', drawingFileName: 'test-001.pdf', quantity: 1, unit: 'Nos' },
+            { itemPartNo: 'ENQ-PART-001', itemName: 'Test Item', drawingNo: 'TEST-001', drawingFileName: 'test-001.pdf', quantity: 1, unit: 'Nos' },
             { itemName: 'Second Test Item', drawingNo: 'TEST-002', quantity: 2, unit: 'Nos' }
         ],
         createdAt: new Date().toISOString()
     };
+    for (const [field, value, label] of [
+        ['phone', '12345', 'edited phone validation'],
+        ['email', 'not-an-email', 'edited email validation'],
+        ['gstin', 'BAD-GSTIN', 'edited GSTIN validation']
+    ]) {
+        const invalidContact = await api('/api/enquiries', tokenA, {
+            method: 'POST',
+            body: JSON.stringify({ data: { ...data, [field]: value }, createToken: `enqinvalid-${randomUUID()}`, sequenceHint: 0 })
+        });
+        assert(invalidContact.status === 400, `${label} remains enforced after customer fields are editable`);
+    }
     const created = await api('/api/enquiries', tokenA, { method: 'POST', body: JSON.stringify({ data, createToken, sequenceHint: 0 }) });
     assert(created.status === 201 && created.body.record?.projectId, 'create persists and returns a database-assigned enquiry ID');
     createdId = created.body.record.projectId;
     const detailRead = await api(`/api/enquiries/${encodeURIComponent(createdId)}`, tokenB);
-    assert(detailRead.status === 200 && detailRead.body.record.projectId === createdId && detailRead.body.record.items.length === 2, 'direct enquiry detail endpoint retrieves all persisted item lines by ID');
+    assert(detailRead.status === 200 && detailRead.body.record.projectId === createdId && detailRead.body.record.items.length === 2 && detailRead.body.record.items[0].itemPartNo === 'ENQ-PART-001' && detailRead.body.record.items[1].itemPartNo === '', 'direct enquiry detail returns each Item / Part No., including blank for a legacy-style item');
+    assert(detailRead.body.record.customerName === data.customerName && detailRead.body.record.companyName === data.companyName && detailRead.body.record.phone === data.phone && detailRead.body.record.email === data.email && detailRead.body.record.gstin === data.gstin && detailRead.body.record.state === data.state && detailRead.body.record.address === data.address,
+        'edited customer snapshot values are returned when reopening the saved Enquiry');
+    assert(detailRead.body.record.customerId === customerFixtureId, 'saved Enquiry retains the selected Customer Master ID');
+    const masterAfterCreate = await testPool.query(
+        'SELECT company_name,contact_person,phone,email,gstin,address,state,version FROM customers WHERE id=$1',
+        [customerFixtureId]
+    );
+    assert(JSON.stringify(masterAfterCreate.rows[0]) === JSON.stringify(masterBeforeSnapshot.rows[0]),
+        'saving an Enquiry snapshot leaves the original Customer Master row unchanged');
+    const storedItemPartNumbers = await testPool.query(
+        'SELECT line_number,item_part_no FROM customer_enquiry_item_parts WHERE storage_key=$1 AND enquiry_id=$2 ORDER BY line_number',
+        ['projectRequests', createdId]
+    );
+    assert(storedItemPartNumbers.rowCount === 2 && storedItemPartNumbers.rows[0].line_number === 1 && storedItemPartNumbers.rows[0].item_part_no === 'ENQ-PART-001' && storedItemPartNumbers.rows[1].line_number === 2 && storedItemPartNumbers.rows[1].item_part_no === '', 'PostgreSQL stores Item / Part No. in separate per-enquiry-item rows without changing Drawing No.');
+    const noItemDataCases = [
+        { label: 'empty item array', value: { ...data, items: [] } },
+        { label: 'omitted item array', value: Object.fromEntries(Object.entries(data).filter(([key]) => key !== 'items')) }
+    ];
+    for (const [index, itemCase] of noItemDataCases.entries()) {
+        const noItemsCreate = await api('/api/enquiries', tokenA, {
+            method: 'POST',
+            body: JSON.stringify({ data: itemCase.value, createToken: `enqnoitems-${randomUUID()}`, sequenceHint: 0 })
+        });
+        assert(noItemsCreate.status === 201 && Array.isArray(noItemsCreate.body.record.items) && noItemsCreate.body.record.items.length === 0, `Enquiry saves with ${itemCase.label}`);
+        const noItemsId = noItemsCreate.body.record.projectId;
+        optionalFieldEnquiryIds.push(noItemsId);
+        const reopenedWithoutItems = await api(`/api/enquiries/${encodeURIComponent(noItemsId)}`, tokenB);
+        assert(reopenedWithoutItems.status === 200 && reopenedWithoutItems.body.record.items.length === 0, `Enquiry with ${itemCase.label} reopens without component items`);
+        const editedWithoutItems = await api(`/api/enquiries/${encodeURIComponent(noItemsId)}`, tokenA, {
+            method: 'PUT',
+            body: JSON.stringify({ data: { ...reopenedWithoutItems.body.record, engineeringNotes: 'Saved without component items' }, version: reopenedWithoutItems.body.record.version })
+        });
+        assert(editedWithoutItems.status === 200 && editedWithoutItems.body.record.items.length === 0, `Enquiry with ${itemCase.label} remains editable`);
+    }
+    const optionalItemCases = [
+        { itemName: '', quantity: '', drawingNo: '', itemPartNo: '' },
+        { itemName: 'Description only', quantity: '', drawingNo: '', itemPartNo: '' },
+        { itemName: '', quantity: 5, drawingNo: '', itemPartNo: '' },
+        { itemName: 'Description and quantity', quantity: 3 },
+        { itemName: 'Zero quantity', quantity: 0 },
+        { itemName: 'Ten quantity', quantity: 10 },
+        { itemName: '', quantity: '', drawingNo: 'ONLY-DRAWING', itemPartNo: '' },
+        { itemName: '', quantity: '', drawingNo: '', itemPartNo: 'ONLY-PART' }
+    ];
+    for (const [index, item] of optionalItemCases.entries()) {
+        const optionalData = {
+            ...data,
+            items: [{ drawingNo: '', itemPartNo: '', materialSpec: '', unit: 'Nos', ...item }]
+        };
+        const optionalCreate = await api('/api/enquiries', tokenA, {
+            method: 'POST',
+            body: JSON.stringify({ data: optionalData, createToken: `enqoptional-${randomUUID()}`, sequenceHint: 0 })
+        });
+        assert(optionalCreate.status === 201, `optional-field case ${index + 1} saves through the Enquiry API`);
+        const optionalId = optionalCreate.body.record.projectId;
+        optionalFieldEnquiryIds.push(optionalId);
+        const expectedQuantity = item.quantity === '' || item.quantity == null ? null : item.quantity;
+        const reopened = await api(`/api/enquiries/${encodeURIComponent(optionalId)}`, tokenB);
+        assert(reopened.status === 200 && reopened.body.record.items[0].itemName === item.itemName && reopened.body.record.items[0].quantity === expectedQuantity && reopened.body.record.items[0].unit === 'Nos' && reopened.body.record.items[0].itemPartNo === (item.itemPartNo || '') && reopened.body.record.items[0].drawingNo === (item.drawingNo || ''), `optional-field case ${index + 1} reopens with its optional component values unchanged`);
+        const storedQuantity = await testPool.query(
+            "SELECT jsonb_typeof(data->'items'->0->'quantity') AS quantity_type, data->'items'->0->'quantity' AS quantity FROM module_records WHERE storage_key='projectRequests' AND record_id=$1",
+            [optionalId]
+        );
+        assert(storedQuantity.rows[0]?.quantity_type === (expectedQuantity === null ? 'null' : 'number') && storedQuantity.rows[0]?.quantity === expectedQuantity, `optional-field case ${index + 1} stores quantity as JSON null or the entered number`);
+        const edited = await api(`/api/enquiries/${encodeURIComponent(optionalId)}`, tokenA, {
+            method: 'PUT',
+            body: JSON.stringify({ data: { ...reopened.body.record, engineeringNotes: 'Optional fields edit verified' }, version: reopened.body.record.version })
+        });
+        assert(edited.status === 200 && edited.body.record.items[0].itemName === item.itemName && edited.body.record.items[0].quantity === expectedQuantity && edited.body.record.items[0].unit === 'Nos' && edited.body.record.items[0].itemPartNo === (item.itemPartNo || '') && edited.body.record.items[0].drawingNo === (item.drawingNo || ''), `optional-field case ${index + 1} remains editable without changing blank or filled values`);
+    }
+    const multipleEmptyQuantityData = {
+        ...data,
+        items: [
+            { itemName: '', drawingNo: 'EMPTY-001', quantity: '', unit: 'Nos' },
+            { itemPartNo: 'EMPTY-PART-002', itemName: '', drawingNo: '', quantity: '', unit: 'Nos' },
+            { materialSpec: 'SS304', itemName: '', drawingNo: '', quantity: '', unit: 'Nos' }
+        ]
+    };
+    const multipleEmptyQuantityCreate = await api('/api/enquiries', tokenA, {
+        method: 'POST',
+        body: JSON.stringify({ data: multipleEmptyQuantityData, createToken: `enqemptyqty-${randomUUID()}`, sequenceHint: 0 })
+    });
+    assert(multipleEmptyQuantityCreate.status === 201 && multipleEmptyQuantityCreate.body.record.items.every((item) => item.quantity === null), 'multiple component items can be saved with empty quantities');
+    const multipleEmptyQuantityId = multipleEmptyQuantityCreate.body.record.projectId;
+    optionalFieldEnquiryIds.push(multipleEmptyQuantityId);
+    const multipleEmptyQuantityRead = await api(`/api/enquiries/${encodeURIComponent(multipleEmptyQuantityId)}`, tokenB);
+    assert(multipleEmptyQuantityRead.status === 200 && multipleEmptyQuantityRead.body.record.items.length === 3 && multipleEmptyQuantityRead.body.record.items.every((item) => item.quantity === null) && multipleEmptyQuantityRead.body.record.items[0].drawingNo === 'EMPTY-001' && multipleEmptyQuantityRead.body.record.items[1].itemPartNo === 'EMPTY-PART-002' && multipleEmptyQuantityRead.body.record.items[2].materialSpec === 'SS304', 'multiple partially completed items and empty quantities remain intact when the Enquiry is reopened');
+    const multipleEmptyQuantityEdit = await api(`/api/enquiries/${encodeURIComponent(multipleEmptyQuantityId)}`, tokenA, {
+        method: 'PUT',
+        body: JSON.stringify({ data: { ...multipleEmptyQuantityRead.body.record, engineeringNotes: 'Multiple empty quantities edited' }, version: multipleEmptyQuantityRead.body.record.version })
+    });
+    assert(multipleEmptyQuantityEdit.status === 200 && multipleEmptyQuantityEdit.body.record.items.every((item) => item.quantity === null), 'editing an Enquiry preserves null quantities across multiple items');
+    for (const optionalId of optionalFieldEnquiryIds) {
+        const reopened = await api(`/api/enquiries/${encodeURIComponent(optionalId)}`, tokenA);
+        const removed = await api(`/api/enquiries/${encodeURIComponent(optionalId)}`, tokenA, {
+            method: 'DELETE',
+            body: JSON.stringify({ version: reopened.body.record.version, reason: 'Isolated optional Enquiry field test cleanup' })
+        });
+        assert(removed.status === 200, 'optional-field Enquiry integration fixture is cleaned up through the Admin API');
+    }
     const missingDetail = await api('/api/enquiries/PE-MISSING-TEST', tokenB);
     assert(missingDetail.status === 404 && /not found in PostgreSQL/.test(missingDetail.body.error), 'missing enquiry detail returns an explicit PostgreSQL not-found response');
     const unauthenticatedDetail = await api(`/api/enquiries/${encodeURIComponent(createdId)}`, '');
@@ -316,9 +502,33 @@ try {
     const drawingFetch = await api(`/api/files/${encodeURIComponent(fileId)}`, tokenB);
     assert(drawingFetch.status === 200 && drawingFetch.body.mimeType === 'application/pdf' && Buffer.compare(Buffer.from(drawingFetch.body.contentBase64, 'base64'), drawingBytesV1) === 0, 'second client reads the original byte-identical PDF content from PostgreSQL');
 
-    const edited = {...linkedData, engineeringNotes: 'Saved by client A' };
+    const edited = {
+        ...linkedData,
+        customerName: 'Updated Enquiry Contact',
+        companyName: 'Updated Enquiry Client',
+        phone: '9123456789',
+        email: 'updated-snapshot@example.test',
+        gstin: '27ABCDE1234F1Z5',
+        state: 'Maharashtra',
+        address: 'Updated Plant Delivery Address',
+        engineeringNotes: 'Saved by client A',
+        items: linkedData.items.map((item, index) => index === 0 ? { ...item, itemPartNo: 'ENQ-PART-UPDATED' } : item)
+    };
     const update = await api(`/api/enquiries/${encodeURIComponent(createdId)}`, tokenA, { method: 'PUT', body: JSON.stringify({ data: edited, version: linkedEnquiry.body.record.version }) });
-    assert(update.status === 200 && update.body.record.version === linkedEnquiry.body.record.version + 1, 'edit persists and increments the version');
+    assert(update.status === 200 && update.body.record.version === linkedEnquiry.body.record.version + 1 && update.body.record.items[0].itemPartNo === 'ENQ-PART-UPDATED' && update.body.record.items[0].drawingFileId === fileId, 'edit persists Item / Part No., preserves its drawing attachment, and increments the version');
+    assert(update.body.record.customerName === edited.customerName && update.body.record.companyName === edited.companyName && update.body.record.phone === edited.phone && update.body.record.email === edited.email && update.body.record.gstin === edited.gstin && update.body.record.state === edited.state && update.body.record.address === edited.address,
+        'updated customer snapshot values remain editable and persist on the existing Enquiry');
+    const masterAfterUpdate = await testPool.query(
+        'SELECT company_name,contact_person,phone,email,gstin,address,state,version FROM customers WHERE id=$1',
+        [customerFixtureId]
+    );
+    assert(JSON.stringify(masterAfterUpdate.rows[0]) === JSON.stringify(masterBeforeSnapshot.rows[0]),
+        'editing and saving customer snapshot fields still leaves Customer Master unchanged');
+    const updatedItemPartNumber = await testPool.query(
+        'SELECT item_part_no FROM customer_enquiry_item_parts WHERE storage_key=$1 AND enquiry_id=$2 AND line_number=1',
+        ['projectRequests', createdId]
+    );
+    assert(updatedItemPartNumber.rows[0]?.item_part_no === 'ENQ-PART-UPDATED', 'edited Item / Part No. is synchronized to its dedicated PostgreSQL column');
     const stale = await api(`/api/enquiries/${encodeURIComponent(createdId)}`, tokenB, { method: 'PUT', body: JSON.stringify({ data: {...linkedData, engineeringNotes: 'Stale client B' }, version: linkedEnquiry.body.record.version }) });
     assert(stale.status === 409 && stale.body.current?.engineeringNotes === 'Saved by client A', 'concurrent stale edit is rejected with the current server copy');
 
@@ -339,12 +549,14 @@ try {
     tokenB = await login();
     const afterRestart = await api('/api/enquiries', tokenA);
     const persisted = afterRestart.body.records.find((record) => record.projectId === createdId);
-    assert(Boolean(persisted) && persisted.engineeringNotes === 'Saved by client A', 'confirmed edit survives Express restart and new login');
+    assert(Boolean(persisted) && persisted.engineeringNotes === 'Saved by client A' && persisted.customerId === customerFixtureId && persisted.customerName === 'Updated Enquiry Contact' && persisted.companyName === 'Updated Enquiry Client' && persisted.phone === '9123456789' && persisted.email === 'updated-snapshot@example.test' && persisted.gstin === '27ABCDE1234F1Z5' && persisted.state === 'Maharashtra' && persisted.address === 'Updated Plant Delivery Address', 'confirmed customer snapshot edit survives Express restart and new login');
 
     const removed = await api(`/api/enquiries/${encodeURIComponent(createdId)}`, tokenA, { method: 'DELETE', body: JSON.stringify({ version: persisted.version, reason: 'Isolated automated test cleanup' }) });
     assert(removed.status === 200 && removed.body.success, 'Admin delete is confirmed by PostgreSQL');
     const gone = await testPool.query("SELECT 1 FROM module_records WHERE storage_key='projectRequests' AND record_id=$1", [createdId]);
     assert(gone.rowCount === 0, 'deleted enquiry is absent from PostgreSQL');
+    const goneItemParts = await testPool.query('SELECT 1 FROM customer_enquiry_item_parts WHERE storage_key=$1 AND enquiry_id=$2', ['projectRequests', createdId]);
+    assert(goneItemParts.rowCount === 0, 'Enquiry item part-number rows follow the parent record retention lifecycle');
     const tombstone = await testPool.query('SELECT record_id,deleted_by,deleted_by_email,reason,audit_id,create_token FROM enquiry_tombstones WHERE record_id=$1', [createdId]);
     assert(tombstone.rowCount === 1 && tombstone.rows[0].audit_id && tombstone.rows[0].create_token === createToken, 'delete creates durable tombstone with actor, reason, audit link, and create token');
     const audit = await testPool.query("SELECT 1 FROM erp_audit_log WHERE module='projectRequests' AND record_id=$1 AND action='DELETE'", [createdId]);
@@ -364,6 +576,7 @@ try {
     if (restrictedEmployeeId) await testPool.query('DELETE FROM employees WHERE id=$1', [restrictedEmployeeId]);
     if (authorizedSessionHash) await testPool.query('DELETE FROM erp_sessions WHERE token_hash=$1', [authorizedSessionHash]);
     if (authorizedEmployeeId) await testPool.query('DELETE FROM employees WHERE id=$1', [authorizedEmployeeId]);
+    if (customerFixtureId) await testPool.query('DELETE FROM customers WHERE id=$1', [customerFixtureId]);
     if (orphanFileId) await testPool.query('DELETE FROM file_blobs WHERE id=$1', [orphanFileId]);
     console.log(`Enquiry PostgreSQL integration checks passed: ${passedCount} passed, 0 failed, 0 skipped.`);
 } catch (error) {
@@ -371,7 +584,7 @@ try {
     if (tokenA) {
         try {
             const list = await api('/api/enquiries', tokenA);
-            for (const id of [createdId].filter(Boolean)) {
+            for (const id of [createdId, ...optionalFieldEnquiryIds].filter(Boolean)) {
                 const record = list.body.records?.find((entry) => entry.projectId === id);
                 if (record) await api(`/api/enquiries/${encodeURIComponent(id)}`, tokenA, { method: 'DELETE', body: JSON.stringify({ version: record.version, reason: 'Isolated test failure cleanup' }) });
             }
@@ -400,6 +613,9 @@ try {
     }
     if (authorizedEmployeeId) {
         try { await testPool.query('DELETE FROM employees WHERE id=$1', [authorizedEmployeeId]); } catch { /* preserve original failure */ }
+    }
+    if (customerFixtureId) {
+        try { await testPool.query('DELETE FROM customers WHERE id=$1', [customerFixtureId]); } catch { /* preserve original failure */ }
     }
     if (orphanFileId) {
         try { await testPool.query('DELETE FROM file_blobs WHERE id=$1', [orphanFileId]); } catch { /* preserve original failure */ }

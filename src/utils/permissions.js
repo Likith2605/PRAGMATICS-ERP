@@ -1,5 +1,5 @@
 import { getCurrentUser, isAdmin } from './auth.js';
-import { STORE_MANAGER_PERMISSION_MATRIX, withStoreManagerPermissions } from '../../shared/storeRolePermissions.js';
+import { STORE_MANAGER_PERMISSION_MATRIX, withStoreManagerPermissions, withDeliveryChallanDepartmentPermissions } from '../../shared/storeRolePermissions.js';
 
 export { isAdmin };
 
@@ -199,7 +199,6 @@ export const ROLE_PERMISSIONS = {
   administrator: ['*'],
   production_manager: [
     'production.view',
-    'inventory.view',
     'inventory.item.lookup',
     'production.requirement.manage',
     'job_card.view',
@@ -231,7 +230,7 @@ export const ROLE_PERMISSIONS = {
   ],
   production_employee: [
     'production.view',
-    'inventory.view',
+    'production.requirement.manage',
     'purchase_request.create',
     'purchase_request.view',
     'inventory.item.lookup',
@@ -259,7 +258,7 @@ export const ROLE_PERMISSIONS = {
   ],
   store_manager: STORE_MANAGER_PERMISSION_MATRIX,
   store_incharge: [
-    'store.module', 'material_request.view', 'material_request.edit', 'material_request.submit', 'material_issue.view',
+    'store.module', 'delivery.view', 'delivery.create', 'material_request.view', 'material_request.edit', 'material_request.submit', 'material_issue.view',
     'material_issue.create', 'material_issue.confirm', 'material_return.view', 'material_return.create',
     'inventory.view', 'inventory.adjust', 'inventory.transaction.view', 'purchase_request.create',
     'purchase_request.view', 'store.audit.view', 'employee.view', 'project.view', 'ht_outsource.view',
@@ -270,6 +269,8 @@ export const ROLE_PERMISSIONS = {
   ],
   store_employee: [
     'store.module',
+    'delivery.view',
+    'delivery.create',
     'material_request.view',
     'material_request.edit',
     'material_request.submit',
@@ -301,20 +302,17 @@ export const ROLE_PERMISSIONS = {
   ],
   sales_manager: [
     'sales.enquiry',
-    'inventory.view',
     'sales.quotation',
     'inventory.item.lookup',
     'sales.customer_order',
     'sales_order.view',
     'invoice.view',
-    'delivery.view',
-    'delivery.create',
+    'delivery.status.view',
     'project.view',
     'tally.export'
   ],
   sales_employee: [
     'sales.enquiry',
-    'inventory.view',
     'purchase_request.create',
     'purchase_request.view',
     'sales.quotation',
@@ -322,14 +320,13 @@ export const ROLE_PERMISSIONS = {
     'sales.customer_order',
     'sales_order.view',
     'invoice.view',
-    'delivery.view',
-    'delivery.create',
+    'delivery.status.view',
     'project.view',
     'tally.export'
   ],
   sales_executive: [
-    'sales.enquiry', 'inventory.view', 'purchase_request.create', 'purchase_request.view', 'sales.quotation', 'inventory.item.lookup', 'sales.customer_order', 'sales_order.view',
-    'invoice.view', 'delivery.view', 'delivery.create', 'project.view', 'tally.export'
+    'sales.enquiry', 'purchase_request.create', 'purchase_request.view', 'sales.quotation', 'inventory.item.lookup', 'sales.customer_order', 'sales_order.view',
+    'invoice.view', 'delivery.status.view', 'project.view', 'tally.export'
   ],
   purchase_manager: [
     'purchase.reports.view',
@@ -347,6 +344,8 @@ export const ROLE_PERMISSIONS = {
     'indent.view',
     'indent.review',
     'indent.convert',
+    'project_requirement.view',
+    'project_requirement.indent.create',
     'receipt.view',
     'rejection.view',
     'debitnote.view',
@@ -374,6 +373,8 @@ export const ROLE_PERMISSIONS = {
     'indent.view',
     'indent.review',
     'indent.convert',
+    'project_requirement.view',
+    'project_requirement.indent.create',
     'receipt.view',
     'rejection.view',
     'debitnote.view',
@@ -396,7 +397,7 @@ export const getPermissionSet = () => {
   const permissions = Array.isArray(assignment?.permissions)
     ? assignment.permissions
     : (ROLE_PERMISSIONS[info.roleKey] || ROLE_PERMISSIONS[DEFAULT_EMPLOYEE_ROLE_BY_DEPT[info.employee?.department]] || []);
-  return withStoreManagerPermissions(info.roleKey, permissions);
+  return withDeliveryChallanDepartmentPermissions(info.roleKey, withStoreManagerPermissions(info.roleKey, permissions));
 };
 
 export const hasPermission = (permission) => {

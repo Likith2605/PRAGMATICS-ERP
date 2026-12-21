@@ -183,11 +183,11 @@ const readInvoiceValues = (config, row) => {
       party: row.customer_name,
       currency: row.currency || 'INR',
       total: numeric(row.grand_total),
-      paid: numeric(row.amount_received),
+      paid: 0,
       advanceAdjusted: numeric(row.advance_adjusted),
       advanceAdjustedINR: numeric(row.advance_adjusted_inr),
       totalINR: numeric(row.amount_inr),
-      paidINR: numeric(row.received_inr)
+      paidINR: 0
     };
   }
   const record = row.payload || {};
@@ -217,14 +217,16 @@ const updateInvoiceBalance = async (client, req, config, row, adjustment, adjust
   const afterAdjusted = roundMoney(before.advanceAdjusted + adjustment * direction);
   const afterAdjustedINR = roundMoney(before.advanceAdjustedINR + adjustmentINR * direction);
   if (afterAdjusted < -0.00005 || afterAdjustedINR < -0.00005) throw conflict('Invoice advance allocation is inconsistent; reload the invoice before changing it.');
-  const { due, status } = invoiceStatus(before.total, before.paid, afterAdjusted);
-  const dueINR = Math.max(0, roundMoney(before.totalINR - before.paidINR - afterAdjustedINR));
+  const { due, status } = invoiceStatus(before.total, config.invoiceTable === 'customer_invoices' ? 0 : before.paid, afterAdjusted);
+  const dueINR = Math.max(0, roundMoney(before.totalINR - (config.invoiceTable === 'customer_invoices' ? 0 : before.paidINR) - afterAdjustedINR));
   let updatedRow;
   if (config.invoiceTable === 'customer_invoices') {
     const payload = {
       ...row.payload,
+      receivedINR: undefined,
       invoiceDetails: {
         ...row.payload?.invoiceDetails,
+        amountReceived: undefined,
         advanceAdjusted: afterAdjusted,
         advanceAdjustedINR: afterAdjustedINR,
         balanceDue: due,

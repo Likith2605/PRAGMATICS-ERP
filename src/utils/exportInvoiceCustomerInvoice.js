@@ -11,6 +11,7 @@
 import { getCurrency, isForeignCurrency } from './currency.js';
 import { buildSalesOrderProjectOptions, findSalesOrderProjectOption } from './salesOrderProjectOptions.js';
 import { getInvoiceBillTo, getInvoiceShipTo } from './invoiceAddresses.js';
+import { formatCustomerPhone } from '../../shared/customerPhone.js';
 
 const text = (value) => String(value ?? '').trim();
 const keyOf = (value) => text(value).toUpperCase();
@@ -28,7 +29,7 @@ const addressText = (address) => {
     text(address?.name),
     text(address?.address),
     [text(address?.city), text(address?.state), text(address?.pinCode)].filter(Boolean).join(' '),
-    text(address?.contactNumber) ? `Ph: ${text(address.contactNumber)}` : '',
+    formatCustomerPhone(address) ? `Ph: ${formatCustomerPhone(address)}` : '',
     text(address?.gstNumber) ? `GSTIN: ${text(address.gstNumber)}` : ''
   ].filter(Boolean);
   return parts.length ? parts.join(', ') : '';
@@ -291,7 +292,7 @@ export const reapplyCustomerInvoiceConversion = ({
       ...(baseForm.buyer || {}),
       name: snapshot.customerName,
       address: snapshot.billToAddress,
-      contactNo: text(snapshot.billTo.contactNumber),
+      contactNo: formatCustomerPhone(snapshot.billTo),
       contactPerson: text(snapshot.billTo.name) === snapshot.customerName ? '' : text(snapshot.billTo.name)
     },
     shipToAddress: snapshot.shipToAddress,

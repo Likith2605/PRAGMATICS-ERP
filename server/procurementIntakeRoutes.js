@@ -1,7 +1,7 @@
 import express from 'express';
 import { createHash, randomUUID } from 'node:crypto';
 import { getPool } from './database.js';
-import { hasPermissionForRole } from './departmentAccess.js';
+import { hasPermissionForRole, normalizeDepartment } from './departmentAccess.js';
 import { requireAdmin, safeAuditValues } from './auth.js';
 import { reconcileDebitNoteNotifications } from './debitNoteNotifications.js';
 import { measurePurchaseOrder, reconcilePurchaseOrderProgress } from './purchaseOrderReconciliation.js';
@@ -9,6 +9,7 @@ import { postStockMovement } from './stockLedger.js';
 import { writeAudit } from './productionSupport.js';
 import { sendEmail } from './emailTransport.js';
 import { validateEmail } from '../shared/fieldValidation.js';
+import { applyProjectSupplySummary, getProjectSupplySummary } from './projectStoreSupply.js';
 
 const router = express.Router();
 const definitions = {
@@ -19,6 +20,9 @@ const definitions = {
 const bad = (message) => Object.assign(new Error(message), { status: 400 });
 const conflict = (message, current = null) => Object.assign(new Error(message), { status: 409, current });
 const isAdmin = (req) => req.user?.roleKey === 'admin' || req.user?.role === 'Administrator';
+const isStoreDepartment = (req) =>
+  !isAdmin(req) &&
+  normalizeDepartment(req.user?.activeDepartment || req.user?.department) === 'Store Department';
 const authorize = (req, permissions) => {
   if (!isAdmin(req) && !hasPermissionForRole(req.user?.roleKey, permissions, req.user?.rolePermissions)) {
     throw Object.assign(new Error(`Requires one of these permissions: ${permissions.join(', ')}.`), { status: 403 });
@@ -41,6 +45,60 @@ const withoutIndentDeliveryDate = (payload) => {
 };
 const sanitizePayload = (kind, payload) =>
   kind === 'purchaseIndent' ? withoutIndentDeliveryDate(payload) : payload;
+// Effective store/purchase type of a persisted indent. Legacy Project PO rows
+// that predate the purchase_type column are recognised from their source
+// references/type instead of rewriting their payload.
+const effectiveIndentPurchaseType = (row) => {
+  const stored = String(row?.purchase_type || row?.payload?.purchaseType || '').trim().toUpperCase();
+  if (stored) return stored;
+  if (String(row?.payload?.sourceType || '') === 'productionProjectRequirement') return 'PROJECT_PO';
+  if (row?.payload?.sourceConsumablesRequestId) return 'CONSUMABLES';
+  return 'REGULAR_PO';
+};
+const PROJECT_INDENT_SQL = `(
+  upper(COALESCE(purchase_indents.purchase_type, purchase_indents.payload->>'purchaseType', '')) = 'PROJECT_PO'
+  OR (
+    NULLIF(upper(trim(COALESCE(purchase_indents.purchase_type, ''))), '') IS NULL
+    AND NULLIF(upper(trim(COALESCE(purchase_indents.payload->>'purchaseType', ''))), '') IS NULL
+    AND (
+      purchase_indents.payload->>'sourceType' = 'productionProjectRequirement'
+      OR EXISTS (
+        SELECT 1 FROM production_requirements pr
+        WHERE pr.requirement_number = COALESCE(
+          NULLIF(btrim(purchase_indents.source_production_requirement_number), ''),
+          NULLIF(btrim(purchase_indents.payload->>'sourceProductionRequirementNumber'), ''),
+          NULLIF(btrim(purchase_indents.payload->>'requirementNumber'), '')
+        ) AND pr.purchase_type = 'PROJECT_PO'
+      )
+    )
+  )
+)`;
+const requestedPurchaseTypeScope = (req) => {
+  const raw = String(
+    req.query?.purchaseType || req.query?.purchase_type || req.query?.storeType || req.query?.store_type || ''
+  ).trim().toUpperCase();
+  if (!raw) return '';
+  if (['PROJECT_PO', 'PROJECT', 'PROJECTPO', 'PROJECT_STORE'].includes(raw)) return 'PROJECT_PO';
+  if (['REGULAR_PO', 'REGULAR', 'REGULARPO', 'REGULAR_STORE'].includes(raw)) return 'REGULAR_PO';
+  if (raw === 'CONSUMABLES' || raw === 'CONSUMABLES_STORE') return 'CONSUMABLES';
+  return raw;
+};
+const indentSourceRequirementNumber = (row) => String(
+  row?.source_production_requirement_number ||
+  row?.payload?.sourceProductionRequirementNumber ||
+  (['productionRequirement', 'productionProjectRequirement'].includes(String(row?.payload?.sourceType || ''))
+    ? row?.payload?.requirementNumber || ''
+    : '')
+).trim();
+const isProjectIndentRow = async (db, row) => {
+  const stored = String(row?.purchase_type || row?.payload?.purchaseType || '').trim().toUpperCase();
+  if (stored) return stored === 'PROJECT_PO';
+  if (String(row?.payload?.sourceType || '') === 'productionProjectRequirement') return true;
+  const sourceRef = indentSourceRequirementNumber(row);
+  if (!sourceRef || !db) return false;
+  const result = await db.query('SELECT purchase_type FROM production_requirements WHERE requirement_number=$1', [sourceRef]);
+  return String(result.rows[0]?.purchase_type || '').toUpperCase() === 'PROJECT_PO';
+};
 const validate = (kind, payload) => {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw bad(`${kind} data is required.`);
   const d = definition(kind); const id = idOf(d, payload);
@@ -49,6 +107,9 @@ const validate = (kind, payload) => {
   if (kind === 'purchaseIndent') {
     if (!Array.isArray(payload.items) || !payload.items.length) throw bad('A Purchase Indent must contain at least one material.');
     if (payload.items.some((item) => !String(item?.materialName || '').trim() || !(Number(item?.purchaseQty) > 0))) throw bad('Every Purchase Indent line must have a material name and positive purchase quantity.');
+    if (payload.purchaseType && !['REGULAR_PO', 'PROJECT_PO', 'CONSUMABLES'].includes(String(payload.purchaseType))) {
+      throw bad('Purchase Indent has an unsupported Purchase Type.');
+    }
   }
   if (kind === 'vendorEnquiry' && (!Array.isArray(payload.items) || !payload.items.length || !String(payload.prNumber || payload.indentNumber || '').trim())) throw bad('Vendor Enquiry must reference an indent or purchase request and contain material lines.');
   if (kind === 'vendorQuotation' && (!String(payload.enquiryNumber || '').trim() || !String(payload.vendorName || '').trim() || !Array.isArray(payload.items) || !payload.items.length)) throw bad('Vendor Quotation requires an enquiry, vendor and item lines.');
@@ -168,7 +229,7 @@ const existingIndentAllocationTotals = async (client, indentNumber, sourceItems,
   }
   return totals;
 };
-const enquiryItemFromAllocation = (source, allocatedQty) => {
+const enquiryItemFromAllocation = (source, allocatedQty, enquiryQty = allocatedQty) => {
   const sourcePayload = source.payload || {};
   const materialName = source.material_name || sourcePayload.materialName || sourcePayload.partName || '';
   const materialCode = source.material_code || sourcePayload.materialCode || sourcePayload.itemCode || '';
@@ -180,10 +241,11 @@ const enquiryItemFromAllocation = (source, allocatedQty) => {
     unit: source.unit || sourcePayload.unit || '',
     sourceLineNumber: Number(source.line_number),
     sourceRequiredQty,
+    enquiryQty,
     allocatedQty,
     purchaseQty: allocatedQty,
-    requiredQty: allocatedQty,
-    shortageQty: allocatedQty
+    requiredQty: enquiryQty,
+    shortageQty: enquiryQty
   };
 };
 const reserveProcurementNumber = async (client, kind) => {
@@ -198,32 +260,32 @@ const reserveProcurementNumber = async (client, kind) => {
   );
   return `${d.prefix}-${String(next).padStart(6, '0')}`;
 };
-const prepareAllocationGroups = (groups, sourceItems, existingTotals) => {
-  if (!Array.isArray(groups) || groups.length === 0 || groups.length > 100) throw bad('Allocate materials to at least one vendor.');
+const prepareVendorEnquiryGroups = (groups, sourceItems) => {
+  if (!Array.isArray(groups) || groups.length === 0 || groups.length > 100) throw bad('Select at least one vendor.');
+  if (!sourceItems.length) throw bad('The Purchase Indent has no material lines to enquire about.');
   const usedVendors = new Set();
-  const plannedTotals = new Array(sourceItems.length).fill(0);
   const prepared = groups.map((group) => {
     const vendor = group?.vendor || {};
     const vendorName = String(vendor.name || vendor.vendorName || '').trim();
     const vendorId = String(vendor.vendorId || vendor.vendorMasterId || vendor.seq || '').trim();
-    if (!vendorName) throw bad('Every allocated Vendor Enquiry requires a vendor name.');
+    if (!vendorName) throw bad('Every Vendor Enquiry requires a vendor name.');
     const vendorKey = vendorId ? `id:${vendorId.toLowerCase()}` : `name:${vendorName.toLowerCase()}`;
-    if (usedVendors.has(vendorKey)) throw bad(`Vendor ${vendorName} appears more than once in this allocation batch.`);
+    if (usedVendors.has(vendorKey)) throw bad(`Vendor ${vendorName} appears more than once in this enquiry batch.`);
     usedVendors.add(vendorKey);
-    if (!Array.isArray(group.allocations) || !group.allocations.length) throw bad(`Vendor ${vendorName} has no allocated materials.`);
+    const requestedLines = Array.isArray(group.allocations) ? group.allocations : sourceItems.map((source) => ({ sourceLineNumber: Number(source.line_number) }));
+    if (!requestedLines.length) throw bad(`Select at least one material for ${vendorName}.`);
     const seenLines = new Set();
-    const allocations = group.allocations.map((allocation) => {
-      const sourceLineNumber = Number(allocation?.sourceLineNumber);
-      const allocatedQty = Number(allocation?.allocatedQty);
-      if (!Number.isInteger(sourceLineNumber) || sourceLineNumber < 1 || sourceLineNumber > sourceItems.length) {
-        throw bad('Every material allocation must reference a valid Purchase Indent line.');
-      }
-      if (!Number.isFinite(allocatedQty) || allocatedQty <= 0) throw bad('Every material allocation quantity must be greater than zero.');
-      if (seenLines.has(sourceLineNumber)) throw bad(`Vendor ${vendorName} has duplicate allocations for Purchase Indent line ${sourceLineNumber}.`);
-      seenLines.add(sourceLineNumber);
-      plannedTotals[sourceLineNumber - 1] += allocatedQty;
+    const allocations = requestedLines.map((line) => {
+      const sourceLineNumber = Number(line?.sourceLineNumber || line?.indentLineNumber || 0);
       const source = sourceItems[sourceLineNumber - 1];
-      return { sourceLineNumber, allocatedQty, item: enquiryItemFromAllocation(source, allocatedQty) };
+      if (!source || Number(source.line_number) !== sourceLineNumber) throw bad(`Select a valid Purchase Indent line for ${vendorName}.`);
+      if (seenLines.has(sourceLineNumber)) throw bad(`Purchase Indent line ${sourceLineNumber} is selected more than once for ${vendorName}.`);
+      seenLines.add(sourceLineNumber);
+      const sourceRequiredQty = Number(source.required_qty);
+      const enquiryQty = Number(line.enquiryQty ?? line.enquiryQuantity ?? line.quantity ?? line.allocatedQty ?? sourceRequiredQty);
+      if (!Number.isFinite(sourceRequiredQty) || sourceRequiredQty <= 0) throw bad(`Purchase Indent line ${sourceLineNumber} must have a positive required quantity.`);
+      if (!Number.isFinite(enquiryQty) || enquiryQty <= 0) throw bad(`Enquiry quantity for Purchase Indent line ${sourceLineNumber} and ${vendorName} must be a positive number.`);
+      return { sourceLineNumber, allocatedQty: sourceRequiredQty, enquiryQty, item: enquiryItemFromAllocation(source, sourceRequiredQty, enquiryQty) };
     });
     return {
       vendor: {
@@ -240,22 +302,42 @@ const prepareAllocationGroups = (groups, sourceItems, existingTotals) => {
       validUntil: String(group.validUntil || '').trim()
     };
   });
-  let hasAllocations = false;
-  for (let index = 0; index < plannedTotals.length; index += 1) {
-    const requested = plannedTotals[index];
-    if (requested <= 0) continue;
-    hasAllocations = true;
-    const sourceQty = Number(sourceItems[index].required_qty);
-    const remaining = sourceQty - existingTotals[index];
-    if (existingTotals[index] > sourceQty + 0.00005) {
-      throw conflict(`Existing Vendor Enquiries already exceed Purchase Indent line ${index + 1}; reconcile the allocations before continuing.`);
+  return prepared;
+};
+const assertVendorMaterialPairsNotEnquired = async (client, indentNumber, groups) => {
+  const existing = await client.query(
+    `SELECT payload FROM vendor_enquiries
+     WHERE indent_number=$1 AND deleted_at IS NULL AND status <> 'Cancelled' FOR UPDATE`,
+    [indentNumber]
+  );
+  const covered = new Set();
+  const addCovered = (vendorId, vendorName, lineNumber) => {
+    const line = Number(lineNumber);
+    for (const identity of [vendorId, vendorName]) {
+      const normalized = String(identity || '').trim().toLowerCase();
+      if (normalized) covered.add(`${normalized}::${line}`);
     }
-    if (requested > remaining + 0.00005) {
-      throw conflict(`Allocation for Purchase Indent line ${index + 1} exceeds the remaining quantity (${Math.max(0, remaining)}).`);
+  };
+  for (const row of existing.rows) {
+    const entry = (Array.isArray(row.payload?.vendors) ? row.payload.vendors : [])[0] || {};
+    const vendorId = row.vendor_id || row.payload?.vendorId || entry.vendorId || entry.vendorMasterId || entry.seq;
+    const vendorName = row.vendor_name || row.payload?.vendorName || entry.name || entry.vendorName;
+    for (const item of Array.isArray(row.payload?.items) ? row.payload.items : []) {
+      addCovered(vendorId, vendorName, item.sourceLineNumber || item.indentLineNumber);
     }
   }
-  if (!hasAllocations) throw bad('Assign a positive quantity to at least one vendor before creating enquiries.');
-  return prepared;
+  for (const group of groups) {
+    const vendorId = group.vendor.vendorId || group.vendor.vendorMasterId || group.vendor.seq || '';
+    const vendorName = group.vendor.name || group.vendor.vendorName || '';
+    for (const allocation of group.allocations) {
+      const line = Number(allocation.sourceLineNumber);
+      const keys = [vendorId, vendorName].map((value) => `${String(value || '').trim().toLowerCase()}::${line}`);
+      if (keys.some((key) => covered.has(key))) {
+        throw conflict(`An active Vendor Enquiry already covers Purchase Indent line ${line} for ${vendorName}. Select an uncovered material or another vendor.`);
+      }
+      addCovered(vendorId, vendorName, line);
+    }
+  }
 };
 const validateVendorEnquiryQuotation = (enquiry, quote) => {
   const enquiryItems = Array.isArray(enquiry.payload?.items) ? enquiry.payload.items : [];
@@ -279,18 +361,22 @@ const validateVendorEnquiryQuotation = (enquiry, quote) => {
     const sourceLineNumber = enquiryLineForItem(item, index, enquiryItems);
     const quantity = Number(item.quotedQty ?? item.requiredQty);
     if (!sourceLineNumber || !Number.isFinite(quantity) || quantity <= 0) {
-      throw bad(`Vendor Quotation item ${index + 1} must match an allocated Vendor Enquiry material and have a positive quantity.`);
+      throw bad(`Vendor Quotation item ${index + 1} must match a selected Vendor Enquiry material and have a positive quantity.`);
     }
     if (seenLines.has(sourceLineNumber)) throw bad(`Vendor Quotation contains a duplicate material from Vendor Enquiry line ${sourceLineNumber}.`);
     seenLines.add(sourceLineNumber);
-    const allocatedQty = allocationQuantity(enquiryItems[sourceLineNumber - 1]);
-    if (quantity > allocatedQty + 0.00005) {
-      throw conflict(`Vendor Quotation line ${index + 1} exceeds the quantity allocated on Vendor Enquiry line ${sourceLineNumber}.`);
+    const enquiryQty = Number(enquiryItems[sourceLineNumber - 1]?.enquiryQty ?? enquiryItems[sourceLineNumber - 1]?.requiredQty);
+    if (Math.abs(quantity - enquiryQty) > 0.00005) {
+      throw conflict(`Vendor Quotation line ${index + 1} must use the ${enquiryQty} quantity requested from this vendor on enquiry line ${sourceLineNumber}.`);
     }
   }
 };
 const view = (row, d) => ({
   ...(d.table === 'purchase_indents' ? withoutIndentDeliveryDate(row.payload) : row.payload),
+  ...(d.table === 'purchase_indents' ? {
+    purchaseType: effectiveIndentPurchaseType(row),
+    sourceProductionRequirementNumber: row.source_production_requirement_number || row.payload.sourceProductionRequirementNumber || ''
+  } : {}),
   ...(d.table === 'vendor_quotations' ? {
     activeRevisionNumber: Number(row.active_revision_number || 0),
     submittedAt: row.created_at?.toISOString?.() || row.created_at || row.payload.createdAt || '',
@@ -356,6 +442,29 @@ const writeVendorQuotationNotification = (client, req, quotation, event, revisio
     ]
   );
 };
+const writeProjectPoPurchaseIndentApprovedNotification = (client, req, indent, row) => {
+  const indentNumber = String(indent.indentNumber || row?.indent_number || '').trim();
+  const projectId = String(indent.projectId || row?.project_id || '').trim() || '—';
+  const salesOrderNumber = String(indent.soNumber || row?.so_number || '').trim() || '—';
+  const customerName = String(indent.customer || indent.customerName || '').trim() || '—';
+  const approvalDate = String(indent.adminApprovedAt || '').trim() || '—';
+  const message = `Project Purchase Indent ${indentNumber} for Project ${projectId} has been approved by Admin. You can now proceed with Vendor Enquiry. Sales Order: ${salesOrderNumber}. Customer: ${customerName}. Approval Status: Approved by Admin. Approval Date: ${approvalDate}.`;
+  return client.query(
+    `INSERT INTO erp_notifications
+       (id, event_key, target_department, notification_type, title, message, reference_id, navigation_path, created_by)
+     VALUES ($1,$2,'Purchase Department','project_po_purchase_indent_approved',$3,$4,$5,$6,$7)
+     ON CONFLICT (event_key) DO NOTHING`,
+    [
+      randomUUID(),
+      `project-po-purchase-indent-approved:${indentNumber}`,
+      'Project PO Purchase Indent Approved – Vendor Enquiry Required',
+      message,
+      indentNumber,
+      `/store/project/purchase-indents?indent=${encodeURIComponent(indentNumber)}`,
+      String(req.user?.email || '')
+    ]
+  );
+};
 const writeQuotationRevisionEvent = (client, req, {
   quotationNumber,
   revisionNumber,
@@ -397,18 +506,27 @@ const linkProductionRequirementIndent = async (client, req, indent) => {
   );
   const current = result.rows[0];
   if (!current) throw conflict(`Production Requirement ${requirementNumber} is unavailable in PostgreSQL.`);
+  const purchaseType = String(current.purchase_type || current.payload?.purchaseType || 'REGULAR_PO');
+  if (purchaseType === 'PROJECT_PO') {
+    throw conflict(`Project PO requirement ${requirementNumber} must be converted through the Purchase Project Requirements workflow.`);
+  }
+  if (String(indent.purchaseType || purchaseType) !== purchaseType) {
+    throw conflict(`Purchase Indent type must match Production Requirement ${requirementNumber}.`);
+  }
   if (!['Shortage Identified', 'Purchase Required'].includes(String(current.status))) {
     throw conflict(`Production Requirement ${requirementNumber} must have an approved Store shortage review before raising an indent.`);
   }
 
   const currentPayload = current.payload || {};
   const lineRows = await client.query(
-    'SELECT payload FROM production_requirement_items WHERE requirement_number=$1 ORDER BY line_number',
+    `SELECT line_number,required_qty,available_qty,shortage_qty,unit,item_part_no,material_code,hsn_code,
+            material_description,payload
+       FROM production_requirement_items WHERE requirement_number=$1 ORDER BY line_number`,
     [requirementNumber]
   );
   const requirementLines = new Map(lineRows.rows.map((row) => {
     const line = row.payload?.payload || row.payload || {};
-    return [String(line.lineId || ''), line];
+    return [String(line.lineId || ''), { ...line, _sourceRow: row }];
   }).filter(([lineId]) => lineId));
   const reviewLines = currentPayload.storeReview?.lines || {};
   const existingIndents = await client.query(
@@ -436,6 +554,7 @@ const linkProductionRequirementIndent = async (client, req, indent) => {
   }
 
   const requestedLines = new Set();
+  const authoritativeIndentLines = [];
   for (const line of indent.items || []) {
     const lineId = String(line.lineId || '');
     const requirementLine = requirementLines.get(lineId);
@@ -449,8 +568,41 @@ const linkProductionRequirementIndent = async (client, req, indent) => {
     if ((indentedByLine.get(lineId) || 0) + requested > shortage + 0.00005) {
       throw conflict(`Purchase Indent quantity exceeds the remaining shortage for line ${lineId}.`);
     }
+    const stored = requirementLine._sourceRow;
+    const itemPartNo = String(stored.item_part_no || requirementLine.itemPartNo || requirementLine.itemCode || '').trim();
+    const materialCode = String(stored.material_code || requirementLine.itemCode || itemPartNo).trim();
+    const materialDescription = String(stored.material_description || requirementLine.materialDescription || requirementLine.description || requirementLine.itemName || '').trim();
+    const requiredQty = Number(stored.required_qty ?? requirementLine.quantity ?? requirementLine.requiredQty) || 0;
+    const availableQty = Number(reviewLines[lineId]?.availableQty ?? stored.available_qty) || 0;
+    authoritativeIndentLines.push({
+      ...requirementLine,
+      _sourceRow: undefined,
+      lineId,
+      itemPartNo,
+      sourceRequirementLineId: String(requirementLine.lineId || lineId),
+      sourceRequirementNumber: requirementNumber,
+      itemCode: materialCode,
+      materialCode,
+      materialDescription,
+      materialName: materialDescription || itemPartNo,
+      description: String(requirementLine.description || materialDescription).trim(),
+      hsnCode: String(stored.hsn_code ?? requirementLine.hsnCode ?? requirementLine.hsn_code ?? '').trim(),
+      specification: String(requirementLine.specification || requirementLine.gradeSpec || '').trim(),
+      gradeSpec: String(requirementLine.gradeSpec || requirementLine.specification || '').trim(),
+      size: String(requirementLine.size || '').trim(),
+      purpose: String(requirementLine.purpose || '').trim(),
+      unit: String(stored.unit || requirementLine.unit || line.unit || 'Nos'),
+      requiredQty,
+      orderedQty: requiredQty,
+      availableQty,
+      shortageQty: shortage,
+      purchaseQty: requested,
+      requiredDate: String(line.requiredDate || requirementLine.requiredDate || indent.requiredDate || ''),
+      source: 'Production Requirement Shortage'
+    });
   }
   if (!requestedLines.size) throw bad('A Production Requirement Purchase Indent must contain reviewed shortage lines.');
+  indent.items = authoritativeIndentLines;
 
   const now = new Date().toISOString();
   const nextPayload = {
@@ -646,9 +798,39 @@ router.post('/supplier-invoices', async (req, res) => {
       }
     }
     let linkedReceipt = null;
+    let linkedReceiptType = 'MATERIAL';
     if (receiptNumber) {
       const receiptResult = await client.query('SELECT * FROM material_receipts WHERE receipt_number=$1 AND deleted_at IS NULL FOR UPDATE', [receiptNumber]);
       linkedReceipt = receiptResult.rows[0] || null;
+      if (!linkedReceipt) {
+        const projectReceipt = await client.query(
+          `SELECT receipt_number,po_number,invoice_number,vendor_name,project_id,status
+             FROM project_store_receipts WHERE receipt_number=$1 FOR UPDATE`, [receiptNumber]
+        );
+        if (projectReceipt.rowCount) {
+          const row = projectReceipt.rows[0];
+          const lines = await client.query(
+            'SELECT item_code,material_name,unit,received_qty FROM project_store_receipt_lines WHERE receipt_number=$1 ORDER BY line_number',
+            [receiptNumber]
+          );
+          linkedReceipt = { ...row, payload: { projectId: row.project_id, items: lines.rows.map((line) => ({ materialCode: line.item_code, materialName: line.material_name, unit: line.unit, receivedQty: Number(line.received_qty) })) } };
+          linkedReceiptType = 'PROJECT_STORE';
+        } else {
+          const consumablesReceipt = await client.query(
+            `SELECT id,inward_number,po_number,invoice_number,vendor_name,qc_status
+               FROM consumables_inward_documents WHERE inward_number=$1 FOR UPDATE`, [receiptNumber]
+          );
+          if (consumablesReceipt.rowCount) {
+            const row = consumablesReceipt.rows[0];
+            const lines = await client.query(
+              'SELECT item_code,unit,received_qty FROM consumables_inward_lines WHERE inward_id=$1 ORDER BY line_number', [row.id]
+            );
+            linkedReceipt = { receipt_number: row.inward_number, po_number: row.po_number, invoice_number: row.invoice_number,
+              vendor_name: row.vendor_name, payload: { items: lines.rows.map((line) => ({ itemCode: line.item_code, unit: line.unit, receivedQty: Number(line.received_qty) })) } };
+            linkedReceiptType = 'CONSUMABLES_STORE';
+          }
+        }
+      }
       if (!linkedReceipt) throw conflict(`Material Receipt ${receiptNumber} is not present in PostgreSQL.`);
       if (linkedReceipt.po_number !== po) throw conflict(`Material Receipt ${receiptNumber} is not linked to Purchase Order ${po}.`);
       if (String(linkedReceipt.vendor_name).trim().toLowerCase() !== vendor.toLowerCase()) throw conflict(`Supplier Invoice vendor does not match Material Receipt ${receiptNumber}.`);
@@ -670,7 +852,7 @@ router.post('/supplier-invoices', async (req, res) => {
       const receiptItems = linkedReceipt.payload.items || [];
       const invoiceItems = existingInvoice?.payload?.payload?.items || record.payload.items || [];
       for (const invoiceLine of invoiceItems) {
-        const receiptLine = receiptItems.find((item) => String(item.materialCode || item.itemCode || '').toLowerCase() === String(invoiceLine.itemCode || invoiceLine.materialCode || '').toLowerCase() || String(item.materialName || item.itemName || '').toLowerCase() === String(invoiceLine.itemName || invoiceLine.materialName || '').toLowerCase());
+      const receiptLine = receiptItems.find((item) => String(item.materialCode || item.itemCode || '').toLowerCase() === String(invoiceLine.itemCode || invoiceLine.materialCode || '').toLowerCase() || String(item.materialName || item.itemName || '').toLowerCase() === String(invoiceLine.itemName || invoiceLine.materialName || '').toLowerCase());
         if (!receiptLine || Number(invoiceLine.quantity || 0) > Number(receiptLine.receivedQty || 0) + 1e-9) throw conflict(`Supplier Invoice quantity exceeds receipt quantity for ${invoiceLine.itemName || invoiceLine.materialName || 'an item'}.`);
       }
     }
@@ -715,16 +897,20 @@ router.post('/supplier-invoices', async (req, res) => {
         supplierInvoiceBy: req.user.name || req.user.email,
         history: [...(before.history || []), { action: 'Existing Supplier Invoice linked', details: `Bill ${billNumber} | PO ${po}`, at: new Date().toISOString() }]
       };
-      const receiptUpdate = await client.query(
-        'UPDATE material_receipts SET payload=$2::jsonb,version=version+1,updated_at=now(),updated_by=$3 WHERE receipt_number=$1 RETURNING *',
-        [receiptNumber, JSON.stringify(after), req.user.email]
-      );
-      await client.query(
-        `INSERT INTO material_receipt_audit(receipt_number,actor_id,actor_email,actor_role,action,before_values,after_values)
-         VALUES($1,$2,$3,$4,'SUPPLIER_INVOICE_LINK',$5::jsonb,$6::jsonb)`,
-        [receiptNumber, req.user?.id || null, req.user?.email || '', req.user?.role || req.user?.roleKey || '',
-          JSON.stringify(safeAuditValues(before)), JSON.stringify(safeAuditValues(after))]
-      );
+      const receiptUpdate = linkedReceiptType === 'MATERIAL'
+        ? await client.query(
+          'UPDATE material_receipts SET payload=$2::jsonb,version=version+1,updated_at=now(),updated_by=$3 WHERE receipt_number=$1 RETURNING *',
+          [receiptNumber, JSON.stringify(after), req.user.email]
+        )
+        : { rows: [{ payload: linkedReceipt.payload, version: 1 }] };
+      if (linkedReceiptType === 'MATERIAL') {
+        await client.query(
+          `INSERT INTO material_receipt_audit(receipt_number,actor_id,actor_email,actor_role,action,before_values,after_values)
+           VALUES($1,$2,$3,$4,'SUPPLIER_INVOICE_LINK',$5::jsonb,$6::jsonb)`,
+          [receiptNumber, req.user?.id || null, req.user?.email || '', req.user?.role || req.user?.roleKey || '',
+            JSON.stringify(safeAuditValues(before)), JSON.stringify(safeAuditValues(after))]
+        );
+      }
       const reconciled = po ? await reconcilePurchaseOrderProgress(client, req, po, `Supplier Invoice ${linkedNumber} linked`) : null;
       await reconcileDebitNoteNotifications(client, { receiptNumber, actorEmail: req.user.email });
       await client.query('COMMIT');
@@ -740,7 +926,7 @@ router.post('/supplier-invoices', async (req, res) => {
     const inserted = await client.query('INSERT INTO supplier_invoices(invoice_number,po_number,receipt_number,vendor_name,status,payload,create_token,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$8) RETURNING *', [number, po || null, receiptNumber || null, vendor, status, JSON.stringify({ ...settledRecord, version: 1 }), token, req.user.email]);
     await supplierInvoiceAudit(client, req, number, 'CREATE', null, settledRecord);
     let confirmedReceipt = null;
-    if (linkedReceipt) {
+    if (linkedReceipt && linkedReceiptType === 'MATERIAL') {
       const before = linkedReceipt.payload;
       const after = { ...before, supplierInvoiceNumber: number, supplierInvoiceAt: new Date().toISOString(), supplierInvoiceBy: req.user.name || req.user.email, history: [...(before.history || []), { action: 'Recorded as Supplier Invoice', details: `Bill ${number} | PO ${po}`, at: new Date().toISOString() }] };
       const updatedReceipt = await client.query('UPDATE material_receipts SET payload=$2::jsonb,version=version+1,updated_at=now(),updated_by=$3 WHERE receipt_number=$1 RETURNING *', [receiptNumber, JSON.stringify(after), req.user.email]);
@@ -824,6 +1010,13 @@ const validatePurchaseOrderSnapshot = (value, quote) => {
   if (!payload || !details || String(value.reference || '') !== String(details.poNumber || '')) throw bad('Purchase Order number is missing or inconsistent.');
   if (String(details.quotationRef || '') !== String(quote.quotation_number)) throw bad('Purchase Order quotation reference does not match the accepted Vendor Quotation.');
   if (String(details.enquiryRef || '') !== String(quote.enquiry_number)) throw bad('Purchase Order Vendor Enquiry reference does not match the accepted Vendor Quotation.');
+  const storeDestination = String(details.storeDestination || 'REGULAR_STORE').toUpperCase();
+  if (!['REGULAR_STORE', 'PROJECT_STORE', 'CONSUMABLES_STORE'].includes(storeDestination)) {
+    throw bad('Purchase Order Store Destination must be Regular Store, Project Store or Consumables Store.');
+  }
+  if (storeDestination !== 'CONSUMABLES_STORE' && !String(details.projectRef || '').trim()) {
+    throw bad('Project ID is required for Regular Store and Project Store Purchase Orders.');
+  }
   if (String(value.vendor || '').trim().toLowerCase() !== String(quote.vendor_name || '').trim().toLowerCase()) throw bad('Purchase Order vendor must match the accepted quotation.');
   const quotedItems = Array.isArray(quote.payload.items) ? quote.payload.items : [];
   const poItems = Array.isArray(payload.items) ? payload.items : [];
@@ -1397,6 +1590,12 @@ router.post('/purchase-orders/from-quotation', async (req, res) => {
       const result = await client.query('SELECT * FROM purchase_indents WHERE indent_number=$1 AND deleted_at IS NULL FOR UPDATE', [indentNumber]);
       indent = result.rows[0];
       if (!indent) throw conflict('The referenced Purchase Indent is unavailable in PostgreSQL.');
+      const indentPurchaseType = effectiveIndentPurchaseType(indent);
+      const expectedDestination = indentPurchaseType === 'PROJECT_PO' ? 'PROJECT_STORE'
+        : indentPurchaseType === 'CONSUMABLES' ? 'CONSUMABLES_STORE' : 'REGULAR_STORE';
+      if (String(data.payload.poDetails.storeDestination || 'REGULAR_STORE').toUpperCase() !== expectedDestination) {
+        throw bad(`Purchase Order Store Destination must match the ${indentPurchaseType} source Purchase Indent.`);
+      }
       if (indent.status === 'Cancelled') throw conflict(`Purchase Indent ${indentNumber} is Cancelled and cannot be converted.`);
       if (!indent.payload.adminApprovedAt) throw conflict(`Purchase Indent ${indentNumber} requires Admin approval before conversion.`);
     }
@@ -1483,9 +1682,24 @@ const writeRecord = async (client, req, kind, d, id, payload, token, existing = 
   const status = String(payload.status || 'Draft');
   const common = [id, String(payload.soNumber || ''), String(payload.projectId || ''), status, JSON.stringify(payload), token || null, req.user.email];
   if (kind === 'purchaseIndent') {
+    const sourceProductionRequirementNumber = String(
+      payload.sourceProductionRequirementNumber ||
+      (['productionRequirement', 'productionProjectRequirement'].includes(String(payload.sourceType || ''))
+        ? payload.requirementNumber || ''
+        : '')
+    ).trim() || null;
+    const indentPurchaseType = (() => {
+      const explicit = String(payload.purchaseType || '').trim().toUpperCase();
+      if (explicit) return explicit;
+      if (String(payload.sourceType || '') === 'productionProjectRequirement') return 'PROJECT_PO';
+      if (payload.sourceConsumablesRequestId) return 'CONSUMABLES';
+      return 'REGULAR_PO';
+    })();
     const row = await client.query(
-      `INSERT INTO purchase_indents(indent_number,so_number,project_id,status,payload,create_token,created_by,updated_by)
-       VALUES($1,$2,$3,$4,$5::jsonb,$6,$7,$7) RETURNING *`, common);
+      `INSERT INTO purchase_indents(indent_number,so_number,project_id,status,purchase_type,
+         source_production_requirement_number,payload,create_token,created_by,updated_by)
+       VALUES($1,$2,$3,$4,$8,$9,$5::jsonb,$6,$7,$7) RETURNING *`,
+      [...common, indentPurchaseType, sourceProductionRequirementNumber]);
     return row.rows[0];
   }
   if (kind === 'vendorEnquiry') {
@@ -1504,9 +1718,9 @@ const writeRecord = async (client, req, kind, d, id, payload, token, existing = 
 const writeVendorEnquiryItems = async (client, enquiryNumber, indentNumber, allocations) => {
   for (const allocation of allocations) {
     await client.query(
-      `INSERT INTO vendor_enquiry_items(enquiry_number,indent_number,source_line_number,allocated_qty,payload)
-       VALUES($1,$2,$3,$4,$5::jsonb)`,
-      [enquiryNumber, indentNumber, allocation.sourceLineNumber, allocation.allocatedQty, JSON.stringify(allocation.item)]
+      `INSERT INTO vendor_enquiry_items(enquiry_number,indent_number,source_line_number,allocated_qty,enquiry_qty,payload)
+       VALUES($1,$2,$3,$4,$5,$6::jsonb)`,
+      [enquiryNumber, indentNumber, allocation.sourceLineNumber, allocation.allocatedQty, allocation.enquiryQty ?? allocation.allocatedQty, JSON.stringify(allocation.item)]
     );
   }
 };
@@ -2168,7 +2382,7 @@ router.post('/vendor-enquiries/:number/follow-ups', async (req, res) => {
       throw bad('A follow-up enquiry must use a different vendor.');
     }
     const sourceRows = await client.query(
-      `SELECT source_line_number,allocated_qty,payload
+      `SELECT source_line_number,allocated_qty,enquiry_qty,payload
        FROM vendor_enquiry_items WHERE enquiry_number=$1 ORDER BY source_line_number FOR UPDATE`,
       [parentEnquiryNumber]
     );
@@ -2176,7 +2390,8 @@ router.post('/vendor-enquiries/:number/follow-ups', async (req, res) => {
       ...row.payload,
       sourceLineNumber: Number(row.source_line_number),
       allocatedQty: Number(row.allocated_qty),
-      requiredQty: Number(row.allocated_qty)
+      enquiryQty: Number(row.enquiry_qty),
+      requiredQty: Number(row.enquiry_qty)
     }));
     const allowedLines = new Map();
     const quoteItems = Array.isArray(quotation.payload?.items) ? quotation.payload.items : [];
@@ -2184,9 +2399,9 @@ router.post('/vendor-enquiries/:number/follow-ups', async (req, res) => {
       const enquiryLine = enquiryLineForItem(line, index, sourceItems);
       if (!enquiryLine) return;
       const sourceItem = sourceItems[enquiryLine - 1];
-      const qty = Number(line.quotedQty ?? line.requiredQty ?? sourceItem.allocatedQty);
+      const qty = Number(line.quotedQty ?? line.requiredQty ?? sourceItem.enquiryQty);
       if (sourceItem && Number.isFinite(qty) && qty > 0) {
-        allowedLines.set(Number(sourceItem.sourceLineNumber), Math.min(qty, Number(sourceItem.allocatedQty)));
+        allowedLines.set(Number(sourceItem.sourceLineNumber), Math.min(qty, Number(sourceItem.enquiryQty)));
       }
     });
     const normalized = [];
@@ -2314,14 +2529,257 @@ router.post('/vendor-enquiries/:number/follow-ups', async (req, res) => {
 
 router.get('/:kind', async (req, res) => {
   const d = definition(req.params.kind); authorize(req, d.permissions);
-  const result = await getPool().query(`SELECT * FROM ${d.table} WHERE deleted_at IS NULL ORDER BY updated_at DESC, ${d.id}`);
-  res.json({ records: result.rows.map((row) => view(row, d)) });
+  const scope = requestedPurchaseTypeScope(req);
+  let storeIndentFilter = '';
+  if (d.table === 'purchase_indents') {
+    if (scope === 'PROJECT_PO') storeIndentFilter = ` AND ${PROJECT_INDENT_SQL}`;
+    else if (scope === 'CONSUMABLES') storeIndentFilter = ` AND upper(COALESCE(purchase_type,payload->>'purchaseType','')) = 'CONSUMABLES'`;
+    else if (scope === 'REGULAR_PO') storeIndentFilter = ` AND NOT ${PROJECT_INDENT_SQL}`;
+    else if (isStoreDepartment(req)) storeIndentFilter = ` AND NOT ${PROJECT_INDENT_SQL}`;
+  }
+  const result = await getPool().query(
+    `SELECT * FROM ${d.table} WHERE deleted_at IS NULL${storeIndentFilter} ORDER BY updated_at DESC, ${d.id}`
+  );
+  let records = result.rows.map((row) => view(row, d));
+  if (d.table === 'vendor_enquiries' && records.length) {
+    const batches = await getPool().query(
+      `SELECT enquiry_number,batch_token FROM vendor_enquiry_batch_records
+       WHERE enquiry_number = ANY($1::text[])`,
+      [records.map((record) => record.enquiryNumber)]
+    );
+    const batchByEnquiry = new Map(batches.rows.map((row) => [row.enquiry_number, row.batch_token]));
+    records = records.map((record) => ({ ...record, enquiryBatchToken: batchByEnquiry.get(record.enquiryNumber) || '' }));
+  }
+  res.json({ records });
 });
 router.get('/:kind/:id', async (req, res) => {
   const d = definition(req.params.kind); authorize(req, d.permissions);
   const row = await readRecord(getPool(), d, req.params.id);
   if (!row || row.deleted_at) return res.status(404).json({ error: 'Procurement record not found.' });
+  if (d.table === 'purchase_indents') {
+    const scope = requestedPurchaseTypeScope(req);
+    const isProject = await isProjectIndentRow(getPool(), row);
+    if (scope === 'PROJECT_PO' && !isProject) return res.status(404).json({ error: 'Procurement record not found.' });
+    if (scope === 'REGULAR_PO' && isProject) return res.status(404).json({ error: 'Procurement record not found.' });
+    if (!scope && isStoreDepartment(req) && isProject) {
+      return res.status(404).json({ error: 'Procurement record not found.' });
+    }
+  }
   res.json({ record: view(row, d) });
+});
+router.post('/purchase-indents/from-project-requirement/:requirementNumber', async (req, res) => {
+  authorize(req, ['project_requirement.indent.create']);
+  const requirementNumber = String(req.params.requirementNumber || '').trim();
+  if (!/^[A-Za-z0-9._/-]{1,100}$/.test(requirementNumber)) throw bad('A valid Production Requirement number is required.');
+  const token = String(req.body?.createToken || '');
+  if (!/^[A-Za-z0-9._:-]{8,120}$/.test(token)) throw bad('A valid idempotency token is required.');
+  const requestedLines = req.body?.items;
+  if (!Array.isArray(requestedLines) || !requestedLines.length) throw bad('Review and select at least one item for the Purchase Indent.');
+  const requestHash = createHash('sha256').update(canonical({ requirementNumber, items: requestedLines })).digest('hex');
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`procurement-create-token:${token}`]);
+    const retry = await client.query('SELECT * FROM purchase_indents WHERE create_token=$1 FOR UPDATE', [token]);
+    if (retry.rowCount) {
+      if (retry.rows[0].deleted_at) throw conflict('Deleted record cannot be restored by retry.');
+      if (retry.rows[0].payload?.projectRequirementCreateHash !== requestHash) {
+        throw conflict('This idempotency token was already used for different Project PO data.');
+      }
+      await client.query('COMMIT');
+      return res.json({ record: view(retry.rows[0], definitions.purchaseIndent), duplicate: true });
+    }
+
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`project-requirement-indent:${requirementNumber}`]);
+    const requirementResult = await client.query(
+      'SELECT * FROM production_requirements WHERE requirement_number=$1 AND deleted_at IS NULL FOR UPDATE',
+      [requirementNumber]
+    );
+    const requirement = requirementResult.rows[0];
+    if (!requirement) throw conflict(`Production Requirement ${requirementNumber} is unavailable.`);
+    if (String(requirement.purchase_type || requirement.payload?.purchaseType || '') !== 'PROJECT_PO') {
+      throw conflict(`Production Requirement ${requirementNumber} is not a Project PO requirement.`);
+    }
+    if (['Draft', 'Cancelled'].includes(String(requirement.status))) {
+      throw conflict(`Production Requirement ${requirementNumber} has not been submitted to Purchase.`);
+    }
+
+    const existing = await client.query(
+      'SELECT indent_number FROM purchase_indents WHERE source_production_requirement_number=$1 FOR UPDATE',
+      [requirementNumber]
+    );
+    if (existing.rowCount) throw conflict(`Project PO requirement ${requirementNumber} already has Purchase Indent ${existing.rows[0].indent_number}.`);
+
+    const sourceRows = await client.query(
+      `SELECT id,line_number,material_code,material_name,required_qty,unit,item_part_no,hsn_code,
+              material_description,payload
+         FROM production_requirement_items
+        WHERE requirement_number=$1
+        ORDER BY line_number
+        FOR UPDATE`,
+      [requirementNumber]
+    );
+    if (!sourceRows.rowCount) throw bad(`Production Requirement ${requirementNumber} has no item lines.`);
+    const projectSupply = await getProjectSupplySummary(
+      client,
+      requirement.project_id,
+      sourceRows.rows.map((row) =>
+        String(row.material_code || row.payload?.itemCode || row.payload?.itemPartNo || '').trim()
+      )
+    );
+    const sourceById = new Map(sourceRows.rows.map((row) => [String(row.id), row]));
+    const sourceByStableLineId = new Map(sourceRows.rows.map((row) => [
+      String(row.payload?.lineId || row.payload?.line_id || ''), row
+    ]).filter(([lineId]) => lineId));
+    const seen = new Set();
+    const indentItems = [];
+    for (const selection of requestedLines) {
+      const sourceRequirementLineId = String(selection?.sourceRequirementLineId || '').trim();
+      const sourceStableLineId = String(selection?.sourceRequirementStableLineId || '').trim();
+      const source = sourceById.get(sourceRequirementLineId);
+      const purchaseQty = Number(selection?.purchaseQty);
+      const sourcePayload = source?.payload && typeof source.payload === 'object' ? source.payload : {};
+      const stableLineId = String(sourcePayload.lineId || sourcePayload.line_id || '').trim();
+      if (!source || !sourceStableLineId || stableLineId !== sourceStableLineId ||
+          sourceByStableLineId.get(sourceStableLineId)?.id !== source.id || seen.has(sourceRequirementLineId)) {
+        throw bad('Every selected item must retain its exact Production Requirement line identity.');
+      }
+      seen.add(sourceRequirementLineId);
+      const lineNumber = Number(source.line_number);
+      if (!Number.isFinite(purchaseQty) || purchaseQty < 0 || purchaseQty > Number(source.required_qty)) {
+        throw bad(`Purchase quantity for requirement line ${lineNumber} must be between zero and its requested quantity.`);
+      }
+      if (purchaseQty === 0) continue;
+      const itemPartNo = String(source.item_part_no || sourcePayload.itemPartNo || '').trim();
+      const code = String(source.material_code || sourcePayload.itemCode || itemPartNo).trim();
+      const computed = applyProjectSupplySummary(projectSupply.get(code), Number(source.required_qty));
+      if (Math.abs(purchaseQty - computed.purchaseQty) > 0.00005) {
+        throw bad(
+          `Purchase quantity for requirement line ${lineNumber} must be ${computed.purchaseQty} after Project Store stock and pending supply.`
+        );
+      }
+      const hsnCode = String(source.hsn_code ?? sourcePayload.hsnCode ?? sourcePayload.hsn_code ?? '').trim();
+      const materialDescription = String(
+        source.material_description ?? sourcePayload.materialDescription ?? sourcePayload.description ?? ''
+      ).trim();
+      const materialCode = String(source.material_code || sourcePayload.itemCode || itemPartNo).trim();
+      const materialName = materialDescription || itemPartNo || String(source.material_name || '').trim();
+      indentItems.push({
+        ...sourcePayload,
+        lineId: String(sourcePayload.lineId || `PR:${requirementNumber}:${lineNumber}`),
+        sourceLineNumber: lineNumber,
+        sourceRequirementLineId,
+        sourceRequirementStableLineId: stableLineId,
+        sourceRequirementNumber: requirementNumber,
+        itemPartNo,
+        hsnCode,
+        materialDescription,
+        materialCode,
+        itemCode: materialCode,
+        materialName,
+        description: materialDescription,
+        specification: String(sourcePayload.specification || sourcePayload.gradeSpec || '').trim(),
+        gradeSpec: String(sourcePayload.gradeSpec || sourcePayload.specification || '').trim(),
+        size: String(sourcePayload.size || '').trim(),
+        purpose: String(sourcePayload.purpose || '').trim(),
+        unit: String(source.unit || sourcePayload.unit || 'Nos').trim() || 'Nos',
+        requiredQty: Number(source.required_qty),
+        orderedQty: Number(source.required_qty),
+        purchaseQty,
+        requiredDate: String(requirement.payload?.requiredDate || '').trim()
+      });
+    }
+    if (!indentItems.length) throw bad('At least one Project PO line must have a positive Purchase quantity.');
+
+    const indentNumber = await reserveProcurementNumber(client, 'purchaseIndent');
+    const attachments = Array.isArray(requirement.payload?.attachments) ? requirement.payload.attachments : [];
+    const createdAt = new Date().toISOString();
+    const payload = {
+      indentNumber,
+      soNumber: String(requirement.so_number || ''),
+      projectId: String(requirement.project_id || ''),
+      customer: String(requirement.customer || ''),
+      requiredDate: String(requirement.payload?.requiredDate || ''),
+      reason: `Project PO from Production Item Requirement ${requirementNumber}`,
+      remarks: '',
+      status: 'Submitted',
+      sourceType: 'productionProjectRequirement',
+      purchaseType: 'PROJECT_PO',
+      requirementNumber,
+      productionRequirementNumber: requirementNumber,
+      sourceProductionRequirementNumber: requirementNumber,
+      projectName: String(requirement.payload?.projectName || ''),
+      attachments,
+      sourceRequirementAttachments: attachments,
+      projectRequirementCreateHash: requestHash,
+      items: indentItems,
+      createdBy: String(req.user?.name || req.user?.email || ''),
+      createdByDept: String(req.user?.activeDepartment || req.user?.department || 'Purchase Department'),
+      createdAt,
+      submittedAt: createdAt,
+      history: [
+        { action: 'Indent created from Project PO requirement', details: `Requirement ${requirementNumber}`, user: String(req.user?.email || ''), at: createdAt },
+        { action: 'Indent submitted for Admin approval', details: `Project ${String(requirement.project_id || '')}`, user: String(req.user?.email || ''), at: createdAt }
+      ]
+    };
+    validate('purchaseIndent', payload);
+    const row = await writeRecord(
+      client, req, 'purchaseIndent', definitions.purchaseIndent, indentNumber, payload, token
+    );
+    await syncPurchaseIndentItems(client, indentNumber, payload.items);
+    await audit(client, req, 'purchaseIndent', indentNumber, 'CREATE_FROM_PROJECT_REQUIREMENT', null, payload);
+    await client.query(
+      `INSERT INTO erp_notifications
+         (id,event_key,target_department,notification_type,title,message,reference_id,navigation_path,created_by)
+       VALUES($1,$2,'Admin','purchase_indent_pending_approval','Project PO Purchase Indent Awaiting Approval',
+         $3,$4,$5,$6)
+       ON CONFLICT(event_key) DO NOTHING`,
+      [
+        randomUUID(),
+        `project-purchase-indent-submitted:${requirementNumber}`,
+        `Purchase Indent ${indentNumber} was created from Project PO Requirement ${requirementNumber} for Project ${String(requirement.project_id || '')}. Admin approval is required before Vendor Enquiry.`,
+        requirementNumber,
+        `/store/project/purchase-indents?indent=${encodeURIComponent(indentNumber)}`,
+        String(req.user?.email || '')
+      ]
+    );
+
+    const requirementPayload = {
+      ...(requirement.payload || {}),
+      indentNumbers: Array.from(new Set([...(requirement.payload?.indentNumbers || []), indentNumber])),
+      projectPurchaseWorkflow: {
+        ...(requirement.payload?.projectPurchaseWorkflow || {}),
+        status: 'Indent Created',
+        indentNumber,
+        createdAt: payload.createdAt,
+        createdBy: String(req.user?.email || '')
+      },
+      history: [
+        ...(requirement.payload?.history || []),
+        { action: 'Project PO Purchase Indent created', details: `Indent ${indentNumber}`, user: String(req.user?.email || ''), at: payload.createdAt }
+      ]
+    };
+    await client.query(
+      `UPDATE production_requirements
+          SET payload=$2::jsonb,version=version+1,updated_at=now(),updated_by=$3
+        WHERE requirement_number=$1`,
+      [requirementNumber, JSON.stringify(requirementPayload), String(req.user?.email || '')]
+    );
+    await writeAudit(client, req, {
+      table: 'erp_audit_log',
+      idColumn: 'record_id',
+      id: requirementNumber,
+      action: 'PROJECT_PO_INDENT_CREATED',
+      before: requirement.payload,
+      after: requirementPayload,
+      module: 'production_requirements'
+    });
+    await client.query('COMMIT');
+    res.status(201).json({ record: view(row, definitions.purchaseIndent), duplicate: false });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally { client.release(); }
 });
 router.post('/vendor-enquiries/from-indent', async (req, res) => {
   authorize(req, definitions.vendorEnquiry.writePermissions);
@@ -2329,9 +2787,9 @@ router.post('/vendor-enquiries/from-indent', async (req, res) => {
   const indentNumber = String(data?.indentNumber || '').trim();
   const batchToken = String(req.body?.createToken || '');
   if (!indentNumber) throw bad('A Purchase Indent reference is required.');
-  if (!/^[A-Za-z0-9._:-]{8,120}$/.test(batchToken)) throw bad('A valid allocation batch idempotency token is required.');
-  if (!Array.isArray(data?.groups) || !data.groups.length) throw bad('Allocate materials to at least one vendor.');
-  if (Buffer.byteLength(JSON.stringify(data)) > 8 * 1024 * 1024) throw Object.assign(new Error('Allocation batch exceeds the 8 MB limit.'), { status: 413 });
+  if (!/^[A-Za-z0-9._:-]{8,120}$/.test(batchToken)) throw bad('A valid Vendor Enquiry batch idempotency token is required.');
+  if (!Array.isArray(data?.groups) || !data.groups.length) throw bad('Select at least one vendor.');
+  if (Buffer.byteLength(JSON.stringify(data)) > 8 * 1024 * 1024) throw Object.assign(new Error('Vendor Enquiry batch exceeds the 8 MB limit.'), { status: 413 });
   const requestHash = createHash('sha256').update(canonical(data)).digest('hex');
   const client = await getPool().connect();
   try {
@@ -2339,14 +2797,14 @@ router.post('/vendor-enquiries/from-indent', async (req, res) => {
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`vendor-enquiry-batch:${batchToken}`]);
     const retry = await client.query('SELECT * FROM vendor_enquiry_batches WHERE batch_token=$1 FOR UPDATE', [batchToken]);
     if (retry.rowCount) {
-      if (retry.rows[0].request_hash !== requestHash) throw conflict('This allocation batch token was already used for different data.');
+      if (retry.rows[0].request_hash !== requestHash) throw conflict('This Vendor Enquiry batch token was already used for different data.');
       const saved = await client.query(
         `SELECT enquiry.* FROM vendor_enquiry_batch_records batch
          JOIN vendor_enquiries enquiry ON enquiry.enquiry_number=batch.enquiry_number
          WHERE batch.batch_token=$1 ORDER BY batch.position FOR UPDATE OF enquiry`,
         [batchToken]
       );
-      if (!saved.rowCount || saved.rows.some((row) => row.deleted_at)) throw conflict('The Vendor Enquiry allocation batch can no longer be replayed.');
+      if (!saved.rowCount || saved.rows.some((row) => row.deleted_at)) throw conflict('The Vendor Enquiry batch can no longer be replayed.');
       await client.query('COMMIT');
       return res.json({ records: saved.rows.map((row) => view(row, definitions.vendorEnquiry)), duplicate: true });
     }
@@ -2357,8 +2815,8 @@ router.post('/vendor-enquiries/from-indent', async (req, res) => {
     if (!indent.payload.adminApprovedAt && !indent.payload.repurchaseFor) throw conflict('Purchase Indent must be Admin-approved before Vendor Enquiry.');
     if (indent.payload.sourceType === 'storeDirect') throw conflict('Historical direct indents cannot start new Vendor Enquiries.');
     const sourceItems = await loadPurchaseIndentItems(client, indent);
-    const existingTotals = await existingIndentAllocationTotals(client, indentNumber, sourceItems);
-    const groups = prepareAllocationGroups(data.groups, sourceItems, existingTotals);
+    const groups = prepareVendorEnquiryGroups(data.groups, sourceItems);
+    await assertVendorMaterialPairsNotEnquired(client, indentNumber, groups);
     await client.query(
       'INSERT INTO vendor_enquiry_batches(batch_token,indent_number,request_hash,created_by) VALUES($1,$2,$3,$4)',
       [batchToken, indentNumber, requestHash, req.user.email]
@@ -2377,6 +2835,13 @@ router.post('/vendor-enquiries/from-indent', async (req, res) => {
         soNumber: String(indent.payload.soNumber || ''),
         projectId: String(indent.payload.projectId || ''),
         projectName: String(indent.payload.projectName || ''),
+        purchaseType: effectiveIndentPurchaseType(indent),
+        productionRequirementNumber: String(
+          indent.payload.sourceProductionRequirementNumber ||
+          indent.source_production_requirement_number ||
+          indent.payload.requirementNumber ||
+          ''
+        ),
         customer: String(indent.payload.customer || indent.payload.customerName || ''),
         requiredDate: String(indent.payload.requiredDate || ''),
         sourceType: 'Purchase Indent',
@@ -2410,6 +2875,10 @@ router.post('/vendor-enquiries/from-indent', async (req, res) => {
 router.post('/:kind', async (req, res) => {
   const kind = req.params.kind; const d = definition(kind); authorize(req, d.writePermissions || d.permissions);
   const payload = sanitizePayload(kind, req.body?.data); const id = validate(kind, payload); const token = String(req.body?.createToken || '');
+  if (kind === 'purchaseIndent' &&
+      (payload.purchaseType === 'PROJECT_PO' || payload.sourceType === 'productionProjectRequirement' || payload.sourceProductionRequirementNumber)) {
+    throw Object.assign(new Error('Project PO Indents must be created from the Purchase Project Requirements section.'), { status: 403 });
+  }
   if (!/^[A-Za-z0-9._:-]{8,120}$/.test(token)) throw bad('A valid idempotency token is required.');
   const client = await getPool().connect();
   try {
@@ -2435,6 +2904,32 @@ router.post('/:kind', async (req, res) => {
         if (duplicate.rowCount) throw conflict(`This source already has Purchase Indent ${duplicate.rows[0].indent_number}.`);
       }
     }
+    let consumablesRequestLink = null;
+    if (kind === 'purchaseIndent' && payload.sourceConsumablesRequestId) {
+      if (String(payload.purchaseType || '').toUpperCase() !== 'CONSUMABLES') throw bad('A Consumables Purchase Request can only be linked to a Consumables Purchase Indent.');
+      const requestId = String(payload.sourceConsumablesRequestId);
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`consumables-request:${requestId}`]);
+      const requestResult = await client.query('SELECT * FROM consumables_purchase_requests WHERE id=$1 FOR UPDATE', [requestId]);
+      const request = requestResult.rows[0];
+      if (!request || !['APPROVED', 'SENT_TO_PURCHASE', 'PARTIALLY_ORDERED', 'ORDERED', 'PARTIALLY_RECEIVED'].includes(String(request.status).toUpperCase())) throw conflict('The linked Consumables Purchase Request must be approved and open for procurement.');
+      const requestLines = await client.query('SELECT id,item_code,quantity FROM consumables_purchase_request_items WHERE request_id=$1', [requestId]);
+      const sourceLines = new Map(requestLines.rows.map(line => [line.id, line]));
+      const seenRequestLines = new Set();
+      for (const line of payload.items) {
+        const requestLineId = String(line.consumablesRequestItemId || '');
+        const sourceLine = sourceLines.get(requestLineId);
+        const itemCode = String(line.itemCode || line.materialCode || '');
+        const quantity = Number(line.purchaseQty);
+        if (!sourceLine || sourceLine.item_code !== itemCode || !Number.isFinite(quantity) || quantity <= 0) {
+          throw bad('Every linked Consumables Indent line must carry its matching request item ID, inventory item code and positive purchase quantity.');
+        }
+        if (seenRequestLines.has(requestLineId)) throw bad(`Duplicate Consumables Purchase Request line ${requestLineId} in the Indent.`);
+        seenRequestLines.add(requestLineId);
+        const prior = await client.query(`SELECT COALESCE(SUM(CASE WHEN COALESCE(line->>'purchaseQty','') ~ '^[0-9]+([.][0-9]+)?$' THEN (line->>'purchaseQty')::numeric ELSE 0 END),0)::numeric allocated FROM purchase_indents pi CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(pi.payload->'items')='array' THEN pi.payload->'items' ELSE '[]'::jsonb END) line WHERE pi.deleted_at IS NULL AND upper(COALESCE(pi.status,'')) NOT IN ('CANCELLED','CANCELED','REJECTED','DELETED') AND pi.payload->>'sourceConsumablesRequestId'=$1 AND line->>'consumablesRequestItemId'=$2`, [requestId, requestLineId]);
+        if (Number(prior.rows[0]?.allocated || 0) + quantity > Number(sourceLine.quantity) + 0.00005) throw conflict(`Indent quantity exceeds the remaining quantity on Consumables request line ${requestLineId}.`);
+      }
+      consumablesRequestLink = request;
+    }
     if (await readRecord(client, d, id, true)) throw conflict(`${d.key} already exists or is protected by deletion.`);
     let indentAllocation = null;
     if (kind === 'vendorEnquiry' && payload.indentNumber) {
@@ -2446,35 +2941,34 @@ router.post('/:kind', async (req, res) => {
       if (indent.payload.sourceType === 'storeDirect') throw conflict('Historical direct indents cannot start new Vendor Enquiries.');
       const vendors = Array.isArray(payload.vendors) ? payload.vendors : [];
       if (vendors.length !== 1 || !String(vendors[0]?.name || vendors[0]?.vendorName || '').trim()) {
-        throw bad('Purchase Indent enquiries must contain one vendor. Use vendor-wise allocation for multiple vendors.');
+        throw bad('Each Purchase Indent Vendor Enquiry must contain exactly one named vendor.');
       }
       const sourceItems = await loadPurchaseIndentItems(client, indent);
-      const existingTotals = await existingIndentAllocationTotals(client, indentNumber, sourceItems);
       const seenLines = new Set();
       const allocations = (payload.items || []).map((item, index) => {
         const sourceLineNumber = sourceLineForItem(item, index, sourceItems);
-        const allocatedQty = allocationQuantity(item);
-        if (!sourceLineNumber || allocatedQty <= 0) throw bad('Every Purchase Indent enquiry item must match a source line and have a positive allocated quantity.');
-        if (seenLines.has(sourceLineNumber)) throw bad(`Duplicate allocation for Purchase Indent line ${sourceLineNumber}.`);
+        if (!sourceLineNumber) throw bad('Every Purchase Indent enquiry item must match a source line.');
+        if (seenLines.has(sourceLineNumber)) throw bad(`Duplicate Purchase Indent line ${sourceLineNumber} in the enquiry.`);
         seenLines.add(sourceLineNumber);
+        const source = sourceItems[sourceLineNumber - 1];
+        const allocatedQty = Number(source.required_qty);
+        const enquiryQty = Number(item.enquiryQty ?? item.enquiryQuantity ?? item.quantity ?? item.requiredQty ?? item.allocatedQty);
+        if (!Number.isFinite(allocatedQty) || allocatedQty <= 0) {
+          throw bad(`Purchase Indent line ${sourceLineNumber} must have a positive required quantity.`);
+        }
+        if (!Number.isFinite(enquiryQty) || enquiryQty <= 0) {
+          throw bad(`Enquiry quantity for Purchase Indent line ${sourceLineNumber} must be a positive number.`);
+        }
         return {
           sourceLineNumber,
           allocatedQty,
-          item: enquiryItemFromAllocation(sourceItems[sourceLineNumber - 1], allocatedQty)
+          enquiryQty,
+          item: enquiryItemFromAllocation(source, allocatedQty, enquiryQty)
         };
       });
-      const plannedTotals = new Array(sourceItems.length).fill(0);
-      for (const allocation of allocations) plannedTotals[allocation.sourceLineNumber - 1] += allocation.allocatedQty;
-      for (let index = 0; index < plannedTotals.length; index += 1) {
-        const sourceQty = Number(sourceItems[index].required_qty);
-        if (existingTotals[index] > sourceQty + 0.00005) {
-          throw conflict(`Existing Vendor Enquiries already exceed Purchase Indent line ${index + 1}; reconcile the allocations before continuing.`);
-        }
-        if (plannedTotals[index] > sourceQty - existingTotals[index] + 0.00005) {
-          throw conflict(`Allocation for Purchase Indent line ${index + 1} exceeds the remaining quantity.`);
-        }
-      }
-      if (!allocations.length) throw bad('Assign a positive quantity to at least one vendor before creating an enquiry.');
+      if (!allocations.length) throw bad('Include at least one Purchase Indent item in the enquiry.');
+      await assertVendorMaterialPairsNotEnquired(client, indentNumber, [{ vendor: vendors[0], allocations }]);
+      payload.items = allocations.map((allocation) => allocation.item);
       indentAllocation = { indentNumber, allocations };
     }
     if (kind === 'vendorEnquiry' && payload.prNumber) {
@@ -2497,6 +2991,7 @@ router.post('/:kind', async (req, res) => {
       await client.query('UPDATE vendor_enquiries SET status=$2,payload=$3::jsonb,version=version+1,updated_at=now(),updated_by=$4 WHERE enquiry_number=$1', [enquiry.enquiry_number, nextEnquiry.status, JSON.stringify(nextEnquiry), req.user.email]);
       await audit(client, req, 'vendorEnquiry', enquiry.enquiry_number, 'QUOTATION_RECEIVED', enquiry.payload, nextEnquiry);
     }
+    if (kind === 'purchaseIndent') await linkProductionRequirementIndent(client, req, payload);
     const row = await writeRecord(client, req, kind, d, id, payload, token);
     if (kind === 'vendorQuotation') {
       const submittedAt = row.status === 'Received' ? new Date().toISOString() : null;
@@ -2521,7 +3016,11 @@ router.post('/:kind', async (req, res) => {
     await audit(client, req, kind, id, 'CREATE', null, payload);
     if (kind === 'purchaseIndent') {
       await syncPurchaseIndentItems(client, id, payload.items);
-      await linkProductionRequirementIndent(client, req, payload);
+      if (consumablesRequestLink) {
+        const nextPayload = { ...(consumablesRequestLink.payload || {}), indentNumbers: [...new Set([...(consumablesRequestLink.payload?.indentNumbers || []), id])], status: 'SENT_TO_PURCHASE', updatedAt: new Date().toISOString() };
+        await client.query("UPDATE consumables_purchase_requests SET status='SENT_TO_PURCHASE',payload=$2::jsonb,updated_at=now() WHERE id=$1", [consumablesRequestLink.id, JSON.stringify(nextPayload)]);
+        await client.query(`INSERT INTO consumables_audit(id,reference,action,actor_id,actor_name,department,after_values) VALUES($1,$2,'PURCHASE_INDENT_LINKED',$3,$4,$5,$6::jsonb)`, [randomUUID(), consumablesRequestLink.request_number, req.user?.id || req.user?.email || '', req.user?.username || req.user?.email || '', req.user?.department || '', JSON.stringify({ indentNumber: id, consumablesPurchaseRequestId: consumablesRequestLink.id })]);
+      }
     }
     await client.query('COMMIT'); res.status(201).json({ record: view(row, d), duplicate: false });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
@@ -2534,9 +3033,52 @@ router.put('/:kind/:id', async (req, res) => {
   try {
     await client.query('BEGIN'); const old = await readRecord(client, d, req.params.id, true);
     if (!old || old.deleted_at) throw Object.assign(new Error('Procurement record not found.'), { status: 404 });
+    if (kind === 'purchaseIndent' && isStoreDepartment(req) &&
+        effectiveIndentPurchaseType(old) === 'PROJECT_PO') {
+      throw Object.assign(new Error('Project PO Purchase Indents are handled by Purchase, not Store.'), { status: 403 });
+    }
     if (Number(old.version) !== version) throw conflict('Record changed in PostgreSQL. Reload before editing.', view(old, d));
     const merged = { ...old.payload, ...patch, [d.key]: req.params.id, updatedAt: new Date().toISOString() };
     delete merged.version; delete merged.recordVersion;
+    // Every saved indent keeps its explicit store type; changing it after
+    // creation would mix Project Store and Regular Store records.
+    if (kind === 'purchaseIndent') {
+      const existingPurchaseType = effectiveIndentPurchaseType(old);
+      const requestedPurchaseType = String(merged.purchaseType || '').trim().toUpperCase();
+      if (requestedPurchaseType && requestedPurchaseType !== existingPurchaseType) {
+        throw conflict('Purchase Indent Purchase Type cannot be changed after creation.');
+      }
+      merged.purchaseType = existingPurchaseType;
+    }
+    if (kind === 'purchaseIndent' &&
+        ['productionRequirement', 'productionProjectRequirement'].includes(String(old.payload.sourceType || ''))) {
+      const priorItems = Array.isArray(old.payload.items) ? old.payload.items : [];
+      const editedItems = Array.isArray(merged.items) ? merged.items : [];
+      const identityOf = (item) => String(item?.sourceRequirementLineId || '').trim();
+      const priorIds = priorItems.map(identityOf);
+      const editedIds = editedItems.map(identityOf);
+      if (priorIds.some((id) => !id) || editedIds.length !== priorIds.length ||
+          editedIds.some((id) => !id || !priorIds.includes(id)) || new Set(editedIds).size !== editedIds.length ||
+          new Set(priorIds).size !== priorIds.length) {
+        throw conflict('Purchase Indent lines created from a Production Requirement must retain the same source requirement lines.');
+      }
+      const priorBySourceId = new Map(priorItems.map((item) => [identityOf(item), item]));
+      const sourceFields = [
+        'lineId', 'sourceRequirementLineId', 'sourceRequirementStableLineId', 'sourceRequirementNumber', 'sourceLineNumber',
+        'itemPartNo', 'itemCode', 'materialCode', 'materialName', 'materialDescription', 'description',
+        'unit', 'requiredQty', 'orderedQty', 'availableQty', 'availableStock', 'shortageQty',
+        'hsnCode', 'size', 'specification', 'gradeSpec', 'purpose'
+      ];
+      merged.items = editedItems.map((item) => {
+        const restored = { ...item };
+        const sourceItem = priorBySourceId.get(identityOf(item));
+        for (const field of sourceFields) {
+          if (sourceItem[field] !== undefined) restored[field] = sourceItem[field];
+          else delete restored[field];
+        }
+        return restored;
+      });
+    }
     let quotationDecision = null;
     if (kind === 'vendorQuotation' && merged.status !== old.status &&
         ['Accepted', 'Approved', 'Rejected'].includes(String(merged.status))) {
@@ -2618,34 +3160,26 @@ router.put('/:kind/:id', async (req, res) => {
         const indent = await readRecord(client, definitions.purchaseIndent, indentNumber, true);
         if (!indent || indent.deleted_at) throw conflict('Referenced Purchase Indent does not exist in PostgreSQL.');
         const sourceItems = await loadPurchaseIndentItems(client, indent);
-        const existingTotals = await existingIndentAllocationTotals(client, indentNumber, sourceItems, req.params.id);
-        const plannedTotals = new Array(sourceItems.length).fill(0);
         const seenLines = new Set();
         const allocations = (merged.items || []).map((item, index) => {
           const sourceLineNumber = sourceLineForItem(item, index, sourceItems);
-          const allocatedQty = allocationQuantity(item);
-          if (!sourceLineNumber || allocatedQty <= 0) {
-            throw bad(`Every edited Purchase Indent enquiry item must match a source line and have a positive allocated quantity.`);
-          }
-          if (seenLines.has(sourceLineNumber)) throw bad(`Duplicate allocation for Purchase Indent line ${sourceLineNumber}.`);
+          if (!sourceLineNumber) throw bad('Every edited Purchase Indent enquiry item must match a source line.');
+          if (seenLines.has(sourceLineNumber)) throw bad(`Duplicate Purchase Indent line ${sourceLineNumber} in the enquiry.`);
           seenLines.add(sourceLineNumber);
-          plannedTotals[sourceLineNumber - 1] += allocatedQty;
+          const source = sourceItems[sourceLineNumber - 1];
+          const allocatedQty = Number(source.required_qty);
+          const enquiryQty = Number(item.enquiryQty ?? item.enquiryQuantity ?? item.quantity ?? item.requiredQty ?? item.allocatedQty);
+          if (!Number.isFinite(allocatedQty) || allocatedQty <= 0) throw bad(`Purchase Indent line ${sourceLineNumber} must have a positive required quantity.`);
+          if (!Number.isFinite(enquiryQty) || enquiryQty <= 0) throw bad(`Enquiry quantity for Purchase Indent line ${sourceLineNumber} must be a positive number.`);
           return {
             sourceLineNumber,
             allocatedQty,
-            item: enquiryItemFromAllocation(sourceItems[sourceLineNumber - 1], allocatedQty)
+            enquiryQty,
+            item: enquiryItemFromAllocation(source, allocatedQty, enquiryQty)
           };
         });
-        if (!allocations.length) throw bad('Assign a positive quantity to at least one vendor before saving the enquiry.');
-        for (let index = 0; index < plannedTotals.length; index += 1) {
-          const sourceQty = Number(sourceItems[index].required_qty);
-          if (existingTotals[index] > sourceQty + 0.00005) {
-            throw conflict(`Existing Vendor Enquiries already exceed Purchase Indent line ${index + 1}; reconcile the allocations before continuing.`);
-          }
-          if (plannedTotals[index] > sourceQty - existingTotals[index] + 0.00005) {
-            throw conflict(`Allocation for Purchase Indent line ${index + 1} exceeds the remaining quantity.`);
-          }
-        }
+        if (!allocations.length) throw bad('Include at least one Purchase Indent item in the enquiry.');
+        merged.items = allocations.map((allocation) => allocation.item);
         updatedEnquiryAllocations = allocations;
       }
     }
@@ -2659,6 +3193,32 @@ router.put('/:kind/:id', async (req, res) => {
       if (linkedPO.rowCount) throw conflict('A Vendor Enquiry linked to a Purchase Order cannot be cancelled.');
     }
     if (kind === 'purchaseIndent' && merged.adminApprovedAt !== old.payload.adminApprovedAt && !isAdmin(req)) throw Object.assign(new Error('Only an Admin can approve a Purchase Indent.'), { status: 403 });
+    if (kind === 'purchaseIndent' && effectiveIndentPurchaseType(old) === 'PROJECT_PO') {
+      const oldSourceRef = indentSourceRequirementNumber(old);
+      const mergedSourceRef = String(
+        merged.sourceProductionRequirementNumber ||
+        merged.productionRequirementNumber ||
+        merged.requirementNumber ||
+        ''
+      ).trim();
+      const sourceChanged = ['sourceProductionRequirementNumber', 'productionRequirementNumber', 'requirementNumber']
+        .some((field) => {
+          const before = String(old.payload?.[field] || '').trim();
+          const after = String(merged[field] || '').trim();
+          return before ? after !== before : Boolean(after) && after !== oldSourceRef;
+        });
+      if (
+        String(merged.purchaseType || effectiveIndentPurchaseType(old)).trim().toUpperCase() !== effectiveIndentPurchaseType(old) ||
+        !oldSourceRef ||
+        mergedSourceRef !== oldSourceRef ||
+        sourceChanged ||
+        String(merged.sourceType || 'productionProjectRequirement') !== String(old.payload.sourceType || 'productionProjectRequirement') ||
+        String(merged.projectId || '') !== String(old.project_id || '') ||
+        String(merged.soNumber || '') !== String(old.so_number || '')
+      ) {
+        throw conflict('Project PO Purchase Indent source, Project, Sales Order, and Purchase Type cannot be changed.');
+      }
+    }
     if (kind === 'purchaseIndent' && merged.status !== old.status) {
       const permittedTransitions = {
         Submitted: { from: ['Draft'], permission: 'indent.submit' },
@@ -2701,15 +3261,15 @@ router.put('/:kind/:id', async (req, res) => {
       if (problems.length) throw bad(`Quotation cannot be accepted: ${problems.join(' ')}`);
       if (['PO Created', 'Ordered'].includes(old.status)) throw conflict('A quotation already converted to a Purchase Order cannot be re-approved.');
     }
-    const columns = kind === 'purchaseIndent'
-      ? ['so_number=$2', 'project_id=$3']
-      : kind === 'vendorEnquiry' ? ['indent_number=$2', 'pr_number=$3'] : ['enquiry_number=$2', 'vendor_id=$3', 'vendor_name=$4'];
+    const mergedPurchaseType = kind === 'purchaseIndent'
+      ? (String(merged.purchaseType || '').trim().toUpperCase() || null)
+      : null;
     const params = kind === 'purchaseIndent'
-      ? [req.params.id, String(merged.soNumber || ''), String(merged.projectId || ''), String(merged.status || ''), JSON.stringify(merged), req.user.email]
+      ? [req.params.id, String(merged.soNumber || ''), String(merged.projectId || ''), String(merged.status || ''), JSON.stringify(merged), req.user.email, mergedPurchaseType]
       : kind === 'vendorEnquiry'
         ? [req.params.id, String(merged.indentNumber || ''), String(merged.prNumber || ''), String(merged.status || ''), JSON.stringify(merged), req.user.email]
         : [req.params.id, String(merged.enquiryNumber || ''), String(merged.vendorId || ''), String(merged.vendorName || ''), String(merged.status || ''), JSON.stringify(merged), req.user.email];
-    const sets = kind === 'purchaseIndent' ? 'so_number=$2,project_id=$3,status=$4,payload=$5::jsonb,version=version+1,updated_at=now(),updated_by=$6'
+    const sets = kind === 'purchaseIndent' ? 'so_number=$2,project_id=$3,status=$4,payload=$5::jsonb,version=version+1,updated_at=now(),updated_by=$6,purchase_type=COALESCE($7,purchase_type)'
       : kind === 'vendorEnquiry' ? 'indent_number=$2,pr_number=$3,status=$4,payload=$5::jsonb,version=version+1,updated_at=now(),updated_by=$6'
         : 'enquiry_number=$2,vendor_id=$3,vendor_name=$4,status=$5,payload=$6::jsonb,version=version+1,updated_at=now(),updated_by=$7';
     const result = await client.query(`UPDATE ${d.table} SET ${sets} WHERE ${d.id}=$1 RETURNING *`, params);
@@ -2719,32 +3279,11 @@ router.put('/:kind/:id', async (req, res) => {
     }
     await audit(client, req, kind, req.params.id, 'UPDATE', old.payload, merged,
       quotationDecision === 'rejected' ? merged.rejectionReason : '');
-    if (kind === 'vendorQuotation' && quotationDecision === 'approved') {
-      const alternatives = await client.query("SELECT * FROM vendor_quotations WHERE enquiry_number=$1 AND quotation_number<>$2 AND deleted_at IS NULL AND status='Received' FOR UPDATE", [old.enquiry_number, req.params.id]);
-      for (const alternative of alternatives.rows) {
-        const rejectedAt = new Date().toISOString();
-        const alternativeRevision = Number(alternative.active_revision_number || 0);
-        const rejectionReason = `Another Vendor Quotation (${req.params.id}) was approved.`;
-        const after = {
-          ...alternative.payload,
-          status: 'Rejected',
-          rejectedBy: String(req.user?.name || req.user?.email || 'Administrator'),
-          rejectedAt,
-          rejectedDate: rejectedAt.slice(0, 10),
-          rejectionReason,
-          updatedAt: rejectedAt
-        };
-        await client.query("UPDATE vendor_quotations SET status='Rejected',payload=$2::jsonb,version=version+1,updated_at=now(),updated_by=$3 WHERE quotation_number=$1", [alternative.quotation_number, JSON.stringify(after), req.user.email]);
-        await audit(client, req, kind, alternative.quotation_number, 'REJECTED_ON_ALTERNATE_ACCEPTANCE', alternative.payload, after);
-        await writeQuotationRevisionEvent(client, req, {
-          quotationNumber: alternative.quotation_number,
-          revisionNumber: alternativeRevision,
-          eventType: 'REJECTED',
-          reason: rejectionReason,
-          eventKey: `vendor-quotation-revision-rejected:${alternative.quotation_number}:${alternativeRevision}`
-        });
-        await writeVendorQuotationNotification(client, req, { ...after, activeRevisionNumber: alternativeRevision }, 'rejected', alternativeRevision);
-      }
+    if (kind === 'purchaseIndent' &&
+        !String(old.payload?.adminApprovedAt || '').trim() &&
+        String(merged.adminApprovedAt || '').trim() &&
+        effectiveIndentPurchaseType(old) === 'PROJECT_PO') {
+      await writeProjectPoPurchaseIndentApprovedNotification(client, req, merged, result.rows[0]);
     }
     if (kind === 'vendorQuotation' && quotationDecision) {
       const revisionNumber = Number(old.active_revision_number || 0);

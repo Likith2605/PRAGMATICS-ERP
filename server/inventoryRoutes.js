@@ -1,7 +1,7 @@
 import express from 'express';
 import { getPool } from './database.js';
 import { safeAuditValues } from './auth.js';
-import { postStockMovement } from './stockLedger.js';
+import { postStockMovement, reconcileLowStockAlert } from './stockLedger.js';
 import { hasPermissionForRole } from './departmentAccess.js';
 
 const router = express.Router();
@@ -16,6 +16,13 @@ const normalizeAvailabilityText = (value) => text(value)
   .replace(/\s+/g, ' ')
   .replace(/(\d)\s+(mm|cm|km|kg|mg|ml|m|g|l)\b/g, '$1$2');
 const dateText = (value) => value instanceof Date ? value.toISOString().slice(0, 10) : String(value || '').slice(0, 10);
+const reconcileInventoryLowStock = async (client, req, itemCode) => {
+  const result = await client.query(
+    'SELECT * FROM inventory_items WHERE item_code=$1 AND deleted_at IS NULL FOR UPDATE',
+    [itemCode]
+  );
+  if (result.rowCount) await reconcileLowStockAlert(client, req, result.rows[0]);
+};
 const isAdmin = (req) => req.user?.roleKey === 'admin' || req.user?.role === 'Administrator';
 const allowRead = (req, res, next) => {
   if (isAdmin(req) || hasPermissionForRole(req.user?.roleKey, ['store.module', 'inventory.view', 'inventory.transaction.view', 'inventory.adjust'], req.user?.rolePermissions)) return next();
@@ -292,6 +299,7 @@ router.post('/items', allowWrite, async (req, res) => {
        VALUES($1,$2,$3) ON CONFLICT(item_code,location) DO NOTHING`,
       [itemCode, text(after.location) || 'Unassigned', num(saved.rows[0].current_qty)]
     );
+    await reconcileLowStockAlert(client, req, saved.rows[0]);
     await audit(client, req, itemCode, current.rowCount ? 'MASTER_UPDATE' : 'MASTER_CREATE', current.rows[0] || null, saved.rows[0], text(req.body?.reason));
     await client.query('COMMIT');
     res.status(current.rowCount ? 200 : 201).json({ record: saved.rows[0] });
@@ -459,6 +467,7 @@ router.post('/transfers', allowWrite, async (req, res) => {
       batchMetadata: data.batchMetadata || data,
       reason: text(data.reason, `Transfer to ${text(data.toLocation)}`), payload: { ...data, direction: 'IN' }
     });
+    await reconcileInventoryLowStock(client, req, itemCode);
 
     await client.query('COMMIT');
     res.status(out.duplicate && into.duplicate ? 200 : 201).json({ out, into, duplicate: out.duplicate && into.duplicate });
@@ -680,6 +689,9 @@ router.post('/transfer-documents/:transferNumber/approve', requireInventoryAdjus
         reason: `Transfer from ${transfer.from_location} to ${transfer.to_location}`,
         payload: { transferNumber: transfer.transfer_number, location: transfer.to_location, direction: 'IN' }
       });
+    }
+    for (const itemCode of new Set(lines.rows.map((line) => line.item_code))) {
+      await reconcileInventoryLowStock(client, req, itemCode);
     }
     const saved = await client.query(
       `UPDATE stock_transfers SET status='Completed',version=version+1,resolution_key=$2,

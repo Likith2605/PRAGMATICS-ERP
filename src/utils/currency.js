@@ -2,20 +2,55 @@ import { numberToWords } from './numberToWords.js';
 
 export const DEFAULT_CURRENCY = 'INR';
 
-export const CURRENCIES = [
-  { code: 'INR', symbol: '₹', label: 'INR — Indian Rupee', locale: 'en-IN', word: 'Rupees', subWord: 'Paise' },
-  { code: 'USD', symbol: '$', label: 'USD — US Dollar', locale: 'en-US', word: 'Dollars', subWord: 'Cents' },
-  { code: 'EUR', symbol: '€', label: 'EUR — Euro', locale: 'en-DE', word: 'Euros', subWord: 'Cents' },
-  { code: 'GBP', symbol: '£', label: 'GBP — Pound Sterling', locale: 'en-GB', word: 'Pounds', subWord: 'Pence' },
-  { code: 'AED', symbol: 'AED', label: 'AED — UAE Dirham', locale: 'en-AE', word: 'Dirhams', subWord: 'Fils' },
-  { code: 'AUD', symbol: 'A$', label: 'AUD — Australian Dollar', locale: 'en-AU', word: 'Dollars', subWord: 'Cents' },
-  { code: 'SGD', symbol: 'S$', label: 'SGD — Singapore Dollar', locale: 'en-SG', word: 'Dollars', subWord: 'Cents' }
-];
+const currencyWords = {
+  INR: ['Rupees', 'Paise'],
+  USD: ['Dollars', 'Cents'],
+  EUR: ['Euros', 'Cents'],
+  GBP: ['Pounds', 'Pence'],
+  AED: ['Dirhams', 'Fils'],
+  JPY: ['Yen', 'Sen'],
+  AUD: ['Dollars', 'Cents'],
+  SGD: ['Dollars', 'Cents']
+};
+const preferredLocales = {
+  INR: 'en-IN', USD: 'en-US', EUR: 'en-DE', GBP: 'en-GB',
+  AED: 'en-AE', JPY: 'ja-JP', AUD: 'en-AU', SGD: 'en-SG'
+};
+const unsupportedCurrencyCodes = new Set(['XYZ']);
+const supportedCurrencyCodes = new Set([
+  ...(typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('currency') : []),
+  ...Object.keys(currencyWords)
+]);
+for (const code of unsupportedCurrencyCodes) supportedCurrencyCodes.delete(code);
+const currencyNames = typeof Intl.DisplayNames === 'function'
+  ? new Intl.DisplayNames(['en'], { type: 'currency' })
+  : null;
+
+export const CURRENCIES = [...supportedCurrencyCodes].sort().map((code) => {
+  const locale = preferredLocales[code] || 'en';
+  const formatter = new Intl.NumberFormat(locale, { style: 'currency', currency: code });
+  const symbol = formatter.formatToParts(0).find((part) => part.type === 'currency')?.value || code;
+  const [word, subWord] = currencyWords[code] || [code, 'subunits'];
+  return {
+    code,
+    symbol,
+    label: `${code} — ${currencyNames?.of(code) || code}`,
+    locale,
+    word,
+    subWord,
+    fractionDigits: formatter.resolvedOptions().maximumFractionDigits
+  };
+});
 
 export const getCurrency = (code) => {
   const normalized = String(code || DEFAULT_CURRENCY).trim().toUpperCase();
-  return CURRENCIES.find((currency) => currency.code === normalized) || CURRENCIES[0];
+  return CURRENCIES.find((currency) => currency.code === normalized) ||
+    CURRENCIES.find((currency) => currency.code === DEFAULT_CURRENCY) ||
+    CURRENCIES[0];
 };
+
+export const isSupportedCurrencyCode = (code) =>
+  CURRENCIES.some((currency) => currency.code === String(code || '').trim().toUpperCase());
 
 export const isForeignCurrency = (code) =>
   String(code || DEFAULT_CURRENCY).trim().toUpperCase() !== DEFAULT_CURRENCY;
@@ -28,8 +63,8 @@ export const money = (value, code = DEFAULT_CURRENCY) => {
     return new Intl.NumberFormat(currency.locale, {
       style: 'currency',
       currency: currency.code,
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2
+      minimumFractionDigits: currency.fractionDigits,
+      maximumFractionDigits: currency.fractionDigits
     }).format(amount);
   } catch {
     return `${currency.symbol} ${amount.toFixed(2)}`;
@@ -42,8 +77,8 @@ export const moneyPlain = (value, code = DEFAULT_CURRENCY) => {
   const amount = Number.isFinite(parsed) ? parsed : 0;
   try {
     return new Intl.NumberFormat(currency.locale, {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2
+      minimumFractionDigits: currency.fractionDigits,
+      maximumFractionDigits: currency.fractionDigits
     }).format(amount);
   } catch {
     return amount.toFixed(2);

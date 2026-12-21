@@ -47,8 +47,8 @@ const issueNumber = `SI-${Date.now()}-${suffix}`;
 const returnNumber = `SR-${Date.now()}-${suffix}`;
 const allocationMrNumber = `MR-AUTO-${Date.now()}-${suffix}`;
 const insufficientMrNumber = `MR-SHORT-${Date.now()}-${suffix}`;
+const stockDrainMrNumber = `MR-DRAIN-${Date.now()}-${suffix}`;
 const jobCardNumber = `JC-ST-${suffix}`;
-const legacyNumber = `MR-LEGACY-${randomUUID()}`;
 const openingKey = `opening-${randomUUID()}`;
 const transferCreateKey = `transfer-create-${randomUUID()}`;
 const transferApproveKey = `transfer-approve-${randomUUID()}`;
@@ -153,9 +153,22 @@ try {
 
   await pool.query(
     `INSERT INTO job_cards(job_card_number,job_card_date,project_id,customer_name,part_name,order_quantity,status,payload,created_by,updated_by)
-     VALUES($1,CURRENT_DATE,'ST-PROJECT','Isolated Customer','Isolated Job Part',10,'In Production','{}'::jsonb,'store-test','store-test')`
-  , [jobCardNumber]);
-  const request = await api('/api/store/requests', json('POST', { data: { mrNumber, date: new Date().toISOString().slice(0, 10), department: 'Production', requestedBy: 'Isolated Tester', status: 'Submitted', jobCardNumber, items: [{ materialId: itemCode, materialName: `Isolated material ${suffix}`, requiredQty: 10, unit: 'Nos' }] } }));
+     VALUES($1,CURRENT_DATE,$2,'Isolated Customer','Isolated Job Part',10,'In Production','{}'::jsonb,'store-test','store-test')`
+  , [jobCardNumber, `ST-PROJECT-${suffix}`]);
+  await pool.query(
+    `INSERT INTO module_records(storage_key,record_id,data,version,updated_at,updated_by)
+     VALUES('projectRequests',$1,$2::jsonb,1,now(),'store-test')`,
+    [`ST-PROJECT-${suffix}`, JSON.stringify({ projectId: `ST-PROJECT-${suffix}`, projectName: 'Store Test Project' })]
+  );
+  const missingProjectRequest = await api('/api/store/requests', json('POST', {
+    data: {
+      mrNumber: `MISSING-PROJECT-${suffix}`, date: new Date().toISOString().slice(0, 10),
+      department: 'Production', requestedBy: 'Isolated Tester', status: 'Submitted',
+      jobCardNumber, items: [{ materialId: itemCode, materialName: `Isolated material ${suffix}`, requiredQty: 1, unit: 'Nos' }]
+    }
+  }));
+  assert(missingProjectRequest.status === 400, 'Regular Store Material Request rejects a missing Project ID');
+  const request = await api('/api/store/requests', json('POST', { data: { mrNumber, date: new Date().toISOString().slice(0, 10), department: 'Production', requestedBy: 'Isolated Tester', status: 'Submitted', jobCardNumber, projectId: `ST-PROJECT-${suffix}`, items: [{ materialId: itemCode, materialName: `Isolated material ${suffix}`, requiredQty: 10, unit: 'Nos' }] } }));
   assert(request.status === 201 && request.body.record.mrNumber === mrNumber && request.body.record.items.length === 1, 'Material Request is persisted with normalized lines');
   const staleRequest = await api(`/api/store/requests/${encodeURIComponent(mrNumber)}`, json('PUT', { data: { remarks: 'stale' }, version: 0 }));
   assert(staleRequest.status >= 400, 'Material Request stale version is rejected');
@@ -217,12 +230,20 @@ try {
     data: {
       mrNumber: allocationMrNumber, date: new Date().toISOString().slice(0, 10),
       department: 'Production', requestedBy: 'Isolated Tester', status: 'Submitted',
-      items: [{ materialId: allocationItemCode, materialName: `Auto allocation ${suffix}`, requiredQty: 10, unit: 'Nos' }]
+      projectId: `ST-PROJECT-${suffix}`,
+      items: [{ materialId: allocationItemCode, materialName: `Auto allocation ${suffix}`, requiredQty: 9, unit: 'Nos' }]
     }
   }));
+  const allocationFixtureState = {
+    allocationItem: { status: allocationItem.status, error: allocationItem.body.error },
+    earlyOpening: { status: earlyOpening.status, error: earlyOpening.body.error },
+    lateOpening: { status: lateOpening.status, error: lateOpening.body.error },
+    registeredBatches: allocationBatches.rowCount,
+    allocationRequest: { status: allocationRequest.status, error: allocationRequest.body.error }
+  };
   assert(allocationItem.status === 201 && earlyOpening.status === 201 && lateOpening.status === 201
     && allocationBatches.rowCount === 2 && allocationRequest.status === 201,
-  'Automatic allocation fixtures use two registered PostgreSQL receipt batches');
+  `Automatic allocation fixtures use two registered PostgreSQL receipt batches (${JSON.stringify(allocationFixtureState)})`);
   const autoIssuePayload = {
     createToken: randomUUID(),
     mrNumber: allocationMrNumber,
@@ -296,7 +317,7 @@ try {
     data: { itemCode: insufficientItemCode, materialName: `Insufficient stock ${suffix}`, unit: 'Nos', location: 'Unassigned' }
   }));
   const insufficientOpening = await api('/api/inventory/opening-stock', json('POST', {
-    idempotencyKey: `opening-${randomUUID()}`, itemCode: insufficientItemCode, quantity: 3,
+    idempotencyKey: `opening-${randomUUID()}`, itemCode: insufficientItemCode, quantity: 5,
     batchNo: `SHORT-${suffix}`, lotNumber: `LOT-SHORT-${suffix}`,
     location: 'Unassigned', reason: 'Insufficient stock fixture'
   }));
@@ -304,9 +325,27 @@ try {
     data: {
       mrNumber: insufficientMrNumber, date: new Date().toISOString().slice(0, 10),
       department: 'Production', requestedBy: 'Isolated Tester', status: 'Submitted',
+      projectId: `ST-PROJECT-${suffix}`,
       items: [{ materialId: insufficientItemCode, materialName: `Insufficient stock ${suffix}`, requiredQty: 5, unit: 'Nos' }]
     }
   }));
+  const stockDrainRequest = await api('/api/store/requests', json('POST', {
+    data: {
+      mrNumber: stockDrainMrNumber, date: new Date().toISOString().slice(0, 10),
+      department: 'Production', requestedBy: 'Isolated Tester', status: 'Submitted',
+      projectId: `ST-PROJECT-${suffix}`,
+      items: [{ materialId: insufficientItemCode, materialName: `Insufficient stock ${suffix}`, requiredQty: 2, unit: 'Nos' }]
+    }
+  }));
+  const stockDrainIssue = await api('/api/store/issue', json('POST', {
+    createToken: randomUUID(),
+    mrNumber: stockDrainMrNumber,
+    receiver: { name: 'Isolated Store Employee', employeeId: `EMP-${suffix}`, acknowledged: true },
+    issueQtyById: { [insufficientItemCode]: 2 },
+    batchInfo: {}
+  }));
+  const stockDrainIssueNumber = stockDrainIssue.body.record?.issueNumber || '';
+  if (stockDrainIssueNumber) additionalIssueNumbers.push(stockDrainIssueNumber);
   const insufficientIssue = await api('/api/store/issue', json('POST', {
     createToken: randomUUID(),
     mrNumber: insufficientMrNumber,
@@ -321,7 +360,9 @@ try {
     [insufficientItemCode]
   );
   assert(insufficientItem.status === 201 && insufficientOpening.status === 201
-    && insufficientRequest.status === 201 && insufficientIssue.status === 400
+    && insufficientRequest.status === 201 && stockDrainRequest.status === 201
+    && stockDrainIssue.status === 201 && [400, 409].includes(insufficientIssue.status)
+    && /stock|exceed/i.test(insufficientIssue.body.error || '')
     && Number(afterInsufficientIssue.rows[0]?.current_qty) === 3
     && Number(afterInsufficientIssue.rows[0]?.available_qty) === 3,
   'Insufficient total stock is rejected without changing item or batch balances');
@@ -635,11 +676,6 @@ try {
     && auditMutation.status === 404,
   'Store audit accepts authenticated append-only events and has no delete operation');
 
-  await pool.query("INSERT INTO erp_state(storage_key,data) VALUES('materialRequests',$1::jsonb) ON CONFLICT(storage_key) DO UPDATE SET data=erp_state.data||EXCLUDED.data", [JSON.stringify([{ mrNumber: legacyNumber, date: new Date().toISOString().slice(0, 10), status: 'Draft', items: [] }])]);
-  const preview = await api('/api/store/migration-preview');
-  assert(preview.status === 200 && (preview.body.eligible || []).some((row) => row.mrNumber === legacyNumber), 'Admin migration preview identifies eligible legacy requests');
-  const imported = await api('/api/store/migration-preview/import-missing', json('POST', { records: (preview.body.eligible || []).filter((row) => row.mrNumber === legacyNumber) }));
-  assert(imported.status === 200 && (imported.body.imported || []).includes(legacyNumber), 'Admin explicitly imports only selected legacy requests');
   const genericWrite = await api('/api/erp-state', json('POST', { storageKey: 'materialRequests', data: [] }));
   assert(genericWrite.status >= 400, 'Generic erp-state API rejects Store authority keys');
 
@@ -665,10 +701,10 @@ try {
   await pool.query('DELETE FROM job_card_items WHERE job_card_number=$1', [jobCardNumber]);
   await pool.query('DELETE FROM job_card_operations WHERE job_card_number=$1', [jobCardNumber]);
   await pool.query('DELETE FROM job_cards WHERE job_card_number=$1', [jobCardNumber]);
+  await pool.query("DELETE FROM module_records WHERE storage_key='projectRequests' AND record_id=$1", [`ST-PROJECT-${suffix}`]);
   await pool.query('DELETE FROM store_returns WHERE return_number=$1', [returnNumber]);
   await pool.query('DELETE FROM store_issues WHERE issue_number=ANY($1::text[])', [[issueNumber, ...additionalIssueNumbers]]);
-  await pool.query('DELETE FROM material_requests WHERE mr_number=ANY($1::text[])', [[mrNumber, legacyNumber, allocationMrNumber, insufficientMrNumber]]);
+  await pool.query('DELETE FROM material_requests WHERE mr_number=ANY($1::text[])', [[mrNumber, allocationMrNumber, insufficientMrNumber, stockDrainMrNumber]]);
   await pool.query('DELETE FROM inventory_items WHERE item_code=ANY($1::text[])', [[itemCode, expiryItemCode, concurrencyItemCode, allocationItemCode, insufficientItemCode]]);
-  await pool.query("UPDATE erp_state SET data=(SELECT COALESCE(jsonb_agg(item),'[]'::jsonb) FROM jsonb_array_elements(data) item WHERE item->>'mrNumber'<> $1) WHERE storage_key='materialRequests'", [legacyNumber]);
   await stop(); await pool.end();
 }

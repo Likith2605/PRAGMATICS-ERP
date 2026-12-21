@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS delivery_challans_dispatch_request_uq;

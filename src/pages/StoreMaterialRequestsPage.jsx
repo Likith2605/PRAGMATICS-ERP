@@ -703,6 +703,9 @@ const StoreMaterialRequestsPage = () => {
   const handleSave = async () => {
     if (!editMr) return;
     setFormError('');
+    if (!String(form.projectId || editMr.projectId || '').trim()) {
+      return setFormError('Project ID is required for a Regular Store Material Request.');
+    }
     if (!String(form.partName || '').trim()) return setFormError('Part Name is required.');
     if (lines.length === 0) return setFormError('At least one material line is required.');
     try {
@@ -1368,8 +1371,8 @@ const EditView = ({
           <input type="text" className="form-input" value={form.drawingNumber} onChange={(e) => setFormField('drawingNumber', e.target.value)} />
         </label>
         <label>
-          <div className="field-label">Project ID</div>
-          <input type="text" className="form-input" value={form.projectId} onChange={(e) => setFormField('projectId', e.target.value)} />
+          <div className="field-label">Project ID *</div>
+          <input type="text" className="form-input" required value={form.projectId} onChange={(e) => setFormField('projectId', e.target.value)} />
         </label>
         <label>
           <div className="field-label">Project Name</div>

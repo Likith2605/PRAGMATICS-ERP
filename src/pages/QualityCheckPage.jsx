@@ -150,7 +150,7 @@ const QualityCheckPage = () => {
           </div>
           <div className="header-actions">
             <NotificationsPanel />
-            <button className="button-secondary" onClick={() => setInspectReceipt(null)}>← Back</button>
+            <button className="button-secondary" onClick={() => setInspectReceipt(null)}>��� Back</button>
           </div>
         </div>
 
@@ -219,12 +219,12 @@ const QualityCheckPage = () => {
           <div>
             <h1 className="page-title">Quality Check {qc.qcNumber}</h1>
             <p className="page-description">
-              PO {qc.poNumber} · Receipt {qc.receiptNumber || '—'} · SO {qc.soNumber || '—'}
+              PO {qc.poNumber} ,%V% Receipt {qc.receiptNumber || '���'} ,%V% SO {qc.soNumber || '���'}
             </p>
           </div>
           <div className="header-actions">
             <NotificationsPanel />
-            <button className="button-secondary" onClick={() => { setOpenQC(null); setTick((t) => t + 1); }}>← Back</button>
+            <button className="button-secondary" onClick={() => { setOpenQC(null); setTick((t) => t + 1); }}>��� Back</button>
           </div>
         </div>
 
@@ -241,12 +241,12 @@ const QualityCheckPage = () => {
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '12px' }}>
             <div><strong>PO:</strong> {qc.poNumber}</div>
-            <div><strong>Receipt:</strong> {qc.receiptNumber || '—'}</div>
-            <div><strong>Sales Order:</strong> {qc.soNumber || '—'}</div>
-            <div><strong>Vendor:</strong> {qc.vendor || '—'}</div>
-            <div><strong>Delivered By:</strong> {qc.deliveredBy || '—'}</div>
-            <div><strong>Contact:</strong> {qc.contactNumber || '—'}</div>
-            <div><strong>Transporter:</strong> {qc.transporter || '—'}</div>
+            <div><strong>Receipt:</strong> {qc.receiptNumber || '���'}</div>
+            <div><strong>Sales Order:</strong> {qc.soNumber || '���'}</div>
+            <div><strong>Vendor:</strong> {qc.vendor || '���'}</div>
+            <div><strong>Delivered By:</strong> {qc.deliveredBy || '���'}</div>
+            <div><strong>Contact:</strong> {qc.contactNumber || '���'}</div>
+            <div><strong>Transporter:</strong> {qc.transporter || '���'}</div>
             <div><strong>Inspector:</strong> {qc.inspector}</div>
             <div><strong>Inspection Date:</strong> {qc.inspectionDate}</div>
             <div><strong>Inventory Posted:</strong> {posted ? 'Yes' : 'No'}</div>
@@ -292,20 +292,20 @@ const QualityCheckPage = () => {
                     <td>
                       {it.batchNumber || it.lotNumber ? (
                         <>
-                          {it.batchNumber || '—'}
+                          {it.batchNumber || '���'}
                           {it.lotNumber ? <div className="muted-text" style={{ fontSize: '11px' }}>Lot {it.lotNumber}</div> : null}
                         </>
                       ) : (
-                        '—'
+                        '���'
                       )}
                     </td>
                     <td>{it.unit}</td>
                     <td>{num(it.receivedQty)}</td>
                     <td style={{ color: '#166534', fontWeight: 700 }}>{num(it.acceptedQty)}</td>
                     <td style={{ color: num(it.rejectedQty) > 0 ? '#b91c1c' : 'inherit', fontWeight: 700 }}>{num(it.rejectedQty)}</td>
-                    <td>{it.parameters || '—'}</td>
+                    <td>{it.parameters || '���'}</td>
                     <td><span className={badgeClass(it.result)}>{it.result}</span></td>
-                    <td>{it.rejectionReason || '—'}</td>
+                    <td>{it.rejectionReason || '���'}</td>
                   </tr>
                 ))}
               </tbody>
@@ -319,7 +319,7 @@ const QualityCheckPage = () => {
               disabled={reportBusy === qc.qcNumber}
               onClick={() => handleReportAction(qc)}
             >
-              <Download size={14} aria-hidden="true" /> {reportBusy === qc.qcNumber ? 'Preparing report…' : 'Download Report'}
+              <Download size={14} aria-hidden="true" /> {reportBusy === qc.qcNumber ? 'Preparing report���' : 'Download Report'}
             </button>
             {qc.receiptNumber && (
               <button className="button-secondary" onClick={() => navigate('/material-receipts', { state: { openReceipt: qc.receiptNumber } })}>
@@ -368,9 +368,9 @@ const QualityCheckPage = () => {
                         </button>
                       </td>
                       <td>{d.debitNoteDate}</td>
-                      <td>{d.rejectionNumber || '—'}</td>
+                      <td>{d.rejectionNumber || '���'}</td>
                       <td>{num(d.totalDebitQty)}</td>
-                      <td><strong>₹{num(d.grandTotal).toFixed(2)}</strong></td>
+                      <td><strong>��c%{num(d.grandTotal).toFixed(2)}</strong></td>
                       <td><span className={badgeClass(d.status)}>{d.status}</span></td>
                     </tr>
                   ))}
@@ -391,7 +391,7 @@ const QualityCheckPage = () => {
               <thead><tr><th>Date / Time</th><th>User</th><th>Department</th><th>Action</th><th>Details</th></tr></thead>
               <tbody>
                 {(qc.history || []).slice().reverse().map((h, idx) => (
-                  <tr key={idx}><td>{h.at}</td><td>{h.name}</td><td>{h.dept}</td><td>{h.action}</td><td>{h.details || '—'}</td></tr>
+                  <tr key={idx}><td>{h.at}</td><td>{h.name}</td><td>{h.dept}</td><td>{h.action}</td><td>{h.details || '���'}</td></tr>
                 ))}
               </tbody>
             </table>
@@ -406,10 +406,21 @@ const QualityCheckPage = () => {
       <div className="page-header">
         <div>
           <h1 className="page-title">Quality Check</h1>
+          <p className="page-description">Project Store · Quality Inspection Register</p>
         </div>
         <div className="header-actions">
           <NotificationsPanel />
         </div>
+      </div>
+
+      {/* Full-width search bar below page heading and description */}
+      <div className="full-width-search-bar">
+        <RecordSearchBar
+          value={queueSearch}
+          onChange={setQueueSearch}
+          placeholder="Search Project ID, Receipt No, PO No, SO No, Vendor, Invoice No..."
+          label="Search material receipts and inspections"
+        />
       </div>
 
       <div className="tab-nav">
@@ -449,9 +460,9 @@ const QualityCheckPage = () => {
                       <tr key={r.receiptNumber}>
                         <td><strong>{r.receiptNumber}</strong></td>
                         <td>{r.receiptDate}</td>
-                        <td>{r.projectId || '—'}</td>
+                        <td>{r.projectId || '���'}</td>
                         <td>{r.poNumber}</td>
-                        <td>{r.soNumber || '—'}</td>
+                        <td>{r.soNumber || '���'}</td>
                         <td>{r.vendor}</td>
                         <td>{r.invoiceNumber}</td>
                         <td>{r.items?.length || 0}</td>
@@ -495,8 +506,8 @@ const QualityCheckPage = () => {
                         <tr key={q.qcNumber}>
                           <td><strong>{q.qcNumber}</strong></td>
                           <td>{q.inspectionDate}</td>
-                          <td>{q.receiptNumber || '—'}</td>
-                          <td>{q.projectId || '—'}</td>
+                          <td>{q.receiptNumber || '���'}</td>
+                          <td>{q.projectId || '���'}</td>
                           <td>{q.poNumber}</td>
                           <td>{q.inspector}</td>
                           <td style={{ color: '#166534', fontWeight: 700 }}>{accepted}</td>
@@ -685,7 +696,7 @@ const InspectionForm = ({ receiptNumber = '', receiptRecord = null, serverQC = n
   };
 
   const readImageText = async (image) => {
-    setOcrProgress('Starting local English OCR…');
+    setOcrProgress('Starting local English OCR���');
     setUploadError('');
     try {
       const worker = await createWorker('eng', 1, {
@@ -768,15 +779,15 @@ const InspectionForm = ({ receiptNumber = '', receiptRecord = null, serverQC = n
           </div>
           <div className="field-group">
             <label>Sales Order</label>
-            <input value={receipt.soNumber || '—'} readOnly />
+            <input value={receipt.soNumber || '���'} readOnly />
           </div>
           <div className="field-group">
             <label>Delivered By</label>
             <input
               value={
                 receipt?.deliveredBy
-                  ? `${receipt.deliveredBy}${receipt.contactNumber ? ` · ${receipt.contactNumber}` : ''}${receipt.transporter ? ` (${receipt.transporter})` : ''}`
-                  : '—'
+                  ? `${receipt.deliveredBy}${receipt.contactNumber ? ` ,%V% ${receipt.contactNumber}` : ''}${receipt.transporter ? ` (${receipt.transporter})` : ''}`
+                  : '���'
               }
               readOnly
             />
@@ -804,12 +815,12 @@ const InspectionForm = ({ receiptNumber = '', receiptRecord = null, serverQC = n
           {!totalsBalanced && (
             <p role="alert" style={{ margin: '6px 0 0', fontSize: '13px', fontWeight: 700, color: '#b91c1c' }}>
               Accepted + Rejected must equal Received
-              {undecidedLine ? ` — check "${undecidedLine.materialName}"` : ''}.
+              {undecidedLine ? ` ��� check "${undecidedLine.materialName}"` : ''}.
             </p>
           )}
           {totalsBalanced && (
             <p style={{ margin: '6px 0 0', fontSize: '13px', color: '#64748b' }}>
-              Accepted = Received − Rejected (updates automatically).
+              Accepted = Received ��� Rejected (updates automatically).
             </p>
           )}
         </div>
@@ -883,7 +894,7 @@ const InspectionForm = ({ receiptNumber = '', receiptRecord = null, serverQC = n
         <div className="form-section" style={{ marginTop: '16px' }}>
           <div className="section-heading">
             <h3>Inspection images / test certificate</h3>
-            <span className="muted-text">{uploadingImages ? 'Uploading to PostgreSQL…' : `${inspectionImages.length} attachment(s)`}</span>
+            <span className="muted-text">{uploadingImages ? 'Uploading to PostgreSQL���' : `${inspectionImages.length} attachment(s)`}</span>
           </div>
           <div className="section-grid">
             <div className="field-group">
@@ -976,7 +987,7 @@ const InspectionForm = ({ receiptNumber = '', receiptRecord = null, serverQC = n
 
       <div className="form-actions">
         <button type="submit" className="button-primary" disabled={uploadingImages || Boolean(ocrProgress)}>
-          {uploadingImages ? 'Uploading attachments…' : existing ? 'Update Inspection' : 'Save Inspection'}
+          {uploadingImages ? 'Uploading attachments���' : existing ? 'Update Inspection' : 'Save Inspection'}
         </button>
       </div>
     </form>

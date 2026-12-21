@@ -41,8 +41,75 @@ const addVyavasthaFooter = (pdf) => {
   }
 };
 
+const addCustomerPOTablePages = (pdf, canvas, sheet) => {
+  const table = sheet.querySelector('.doc-items-table');
+  const tableRows = Array.from(table?.querySelectorAll('tr') || []);
+  const tableHead = table?.querySelector('thead');
+  if (!tableRows.length || !tableHead) return false;
+
+  const sheetBounds = sheet.getBoundingClientRect();
+  const scale = canvas.width / sheetBounds.width;
+  const rowEnds = tableRows.map((row) => Math.min(
+    canvas.height,
+    Math.ceil((row.getBoundingClientRect().bottom - sheetBounds.top) * scale)
+  ));
+  const headBounds = tableHead.getBoundingClientRect();
+  const headTop = Math.max(0, Math.floor((headBounds.top - sheetBounds.top) * scale));
+  const headBottom = Math.min(canvas.height, Math.ceil((headBounds.bottom - sheetBounds.top) * scale));
+  const repeatedHeadHeight = Math.max(1, headBottom - headTop);
+  const pageWidth = pdf.internal.pageSize.getWidth();
+  const usablePageHeight = pdf.internal.pageSize.getHeight() - 8;
+  const pageCapacity = usablePageHeight * canvas.width / pageWidth;
+  const segments = [];
+  let start = 0;
+  let rowIndex = 0;
+
+  while (rowIndex < rowEnds.length) {
+    const repeatedHeader = segments.length > 0;
+    const contentCapacity = pageCapacity - (repeatedHeader ? repeatedHeadHeight : 0);
+    const target = Math.min(canvas.height, start + contentCapacity);
+    let endIndex = rowIndex;
+    while (endIndex < rowEnds.length && rowEnds[endIndex] <= target) endIndex += 1;
+    const splitTallRow = endIndex === rowIndex;
+    if (splitTallRow) endIndex += 1;
+    const end = splitTallRow ? target : Math.min(canvas.height, rowEnds[endIndex - 1]);
+    segments.push({ start, end, repeatedHeader });
+    start = end;
+    if (!splitTallRow) rowIndex = endIndex;
+  }
+
+  const finalSegment = segments[segments.length - 1];
+  const trailingHeight = canvas.height - finalSegment.end;
+  const finalUsedHeight = finalSegment.end - finalSegment.start + (finalSegment.repeatedHeader ? repeatedHeadHeight : 0);
+  if (finalUsedHeight + trailingHeight <= pageCapacity) {
+    finalSegment.end = canvas.height;
+  } else if (trailingHeight > 0) {
+    segments.push({ start: finalSegment.end, end: canvas.height, repeatedHeader: false });
+  }
+
+  const addCrop = (top, bottom, y = 0) => {
+    const cropHeight = Math.max(1, Math.ceil(bottom - top));
+    const pageCanvas = document.createElement('canvas');
+    pageCanvas.width = canvas.width;
+    pageCanvas.height = cropHeight;
+    const context = pageCanvas.getContext('2d');
+    context.drawImage(canvas, 0, top, canvas.width, cropHeight, 0, 0, canvas.width, cropHeight);
+    const heightMm = cropHeight * pageWidth / canvas.width;
+    pdf.addImage(pageCanvas.toDataURL('image/png'), 'PNG', 0, y, pageWidth, heightMm);
+    return heightMm;
+  };
+
+  segments.forEach((segment, index) => {
+    if (index > 0) pdf.addPage();
+    let y = 0;
+    if (segment.repeatedHeader) y += addCrop(headTop, headBottom);
+    addCrop(segment.start, segment.end, y);
+  });
+  return true;
+};
+
 export const generateQuotationPDF = async (payload, options = {}) => {
-  const docElement = document.querySelector('.quotation-doc-sheet');
+  const docElement = document.querySelector('.customer-po-print-sheet') || document.querySelector('.quotation-doc-sheet');
   
   if (!docElement) {
     alert("Could not find the document view on the screen to generate PDF.");
@@ -66,22 +133,27 @@ export const generateQuotationPDF = async (payload, options = {}) => {
     const imgData = canvas.toDataURL('image/png');
     
     // A4 dimensions in mm
-    const pdf = new jsPDF('p', 'mm', 'a4');
+    const layout = payload.quotationDetails?.templateSnapshot?.layout || {};
+    const orientation = layout.orientation === 'landscape' ? 'l' : 'p';
+    const pageSize = ['A3', 'A4', 'Letter'].includes(layout.pageSize) ? layout.pageSize.toLowerCase() : 'a4';
+    const pdf = new jsPDF(orientation, 'mm', pageSize);
     const pdfWidth = pdf.internal.pageSize.getWidth();
     const pageHeight = pdf.internal.pageSize.getHeight();
     const pdfHeight = (canvas.height * pdfWidth) / canvas.width;
 
-    let heightLeft = pdfHeight;
-    let position = 0;
-    
-    pdf.addImage(imgData, 'PNG', 0, position, pdfWidth, pdfHeight);
-    heightLeft -= pageHeight;
-    
-    while (heightLeft > 0) {
-      position = heightLeft - pdfHeight;
-      pdf.addPage();
+    const paginatedCustomerPO = docElement.classList.contains('customer-po-print-sheet')
+      && addCustomerPOTablePages(pdf, canvas, docElement);
+    if (!paginatedCustomerPO) {
+      let heightLeft = pdfHeight;
+      let position = 0;
       pdf.addImage(imgData, 'PNG', 0, position, pdfWidth, pdfHeight);
       heightLeft -= pageHeight;
+      while (heightLeft > 0) {
+        position = heightLeft - pdfHeight;
+        pdf.addPage();
+        pdf.addImage(imgData, 'PNG', 0, position, pdfWidth, pdfHeight);
+        heightLeft -= pageHeight;
+      }
     }
 
     addVyavasthaFooter(pdf);
@@ -99,6 +171,154 @@ export const generateQuotationPDF = async (payload, options = {}) => {
   } catch (error) {
     console.error("Error generating PDF via html2canvas:", error);
     alert("Error generating PDF. Check console for details.");
+  }
+};
+
+const TRANSACTION_PDF_WIDTH_PX = ((210 - 20) / 25.4) * 96;
+const TRANSACTION_PDF_CONTENT_HEIGHT_PX = ((297 - 22) / 25.4) * 96;
+
+const createTransactionPDFPage = (source, header, table, summary, startIndex, includeSummary) => {
+  const page = document.createElement('div');
+  page.className = 'quotation-doc-sheet transaction-document transaction-document-export-page';
+  if (source.classList.contains('customer-invoice-document')) {
+    page.classList.add('customer-invoice-document', 'invoice-pdf-capture');
+  }
+  if (source.classList.contains('has-lot')) page.classList.add('has-lot');
+  page.style.width = `${TRANSACTION_PDF_WIDTH_PX}px`;
+
+  page.appendChild(header.cloneNode(true));
+
+  const pageTable = table.cloneNode(false);
+  const colgroup = table.querySelector('colgroup');
+  const thead = table.querySelector('thead');
+  const tfoot = table.querySelector('tfoot');
+  if (colgroup) pageTable.appendChild(colgroup.cloneNode(true));
+  if (startIndex < table.tBodies[0].rows.length && thead) pageTable.appendChild(thead.cloneNode(true));
+
+  const tbody = document.createElement('tbody');
+  pageTable.appendChild(tbody);
+  if (includeSummary && tfoot) pageTable.appendChild(tfoot.cloneNode(true));
+  if (startIndex < table.tBodies[0].rows.length || includeSummary) page.appendChild(pageTable);
+  if (includeSummary) page.appendChild(summary.cloneNode(true));
+
+  return { page, tbody, rows: Array.from(table.tBodies[0].rows) };
+};
+
+const fillTransactionPDFPage = (page, startIndex, maxHeight) => {
+  let endIndex = startIndex;
+  for (const row of page.rows.slice(startIndex)) {
+    const clone = row.cloneNode(true);
+    page.tbody.appendChild(clone);
+    if (page.page.getBoundingClientRect().height > maxHeight) {
+      page.tbody.removeChild(clone);
+      break;
+    }
+    endIndex += 1;
+  }
+  return endIndex;
+};
+
+export const generateTransactionDocumentPDF = async ({ element, documentTitle }) => {
+  if (!element) throw new Error('Could not find the Delivery Challan or Tax Invoice document to export.');
+
+  const header = element.querySelector('.transaction-document-header');
+  const table = element.querySelector('.transaction-document-table');
+  const summary = element.querySelector('.transaction-document-summary');
+  if (!header || !table || !summary || !table.tBodies[0]) {
+    throw new Error('The transaction document is missing printable content.');
+  }
+
+  const host = document.createElement('div');
+  host.style.position = 'fixed';
+  host.style.top = '0';
+  host.style.left = '-10000px';
+  host.style.width = `${TRANSACTION_PDF_WIDTH_PX}px`;
+  host.style.zIndex = '-1';
+  host.style.pointerEvents = 'none';
+  host.style.backgroundColor = '#ffffff';
+  document.body.appendChild(host);
+
+  try {
+    if (document.fonts?.ready) await document.fonts.ready;
+    await Promise.all(Array.from(element.querySelectorAll('img')).map((image) => {
+      if (image.complete) return Promise.resolve();
+      return new Promise((resolve) => {
+        image.addEventListener('load', resolve, { once: true });
+        image.addEventListener('error', resolve, { once: true });
+      });
+    }));
+
+    const rows = table.tBodies[0].rows;
+    const pages = [];
+    let nextRow = 0;
+    do {
+      const withSummary = createTransactionPDFPage(element, header, table, summary, nextRow, true);
+      host.appendChild(withSummary.page);
+      const summaryFits = withSummary.page.getBoundingClientRect().height <= TRANSACTION_PDF_CONTENT_HEIGHT_PX;
+      if (summaryFits) {
+        const endIndex = fillTransactionPDFPage(withSummary, nextRow, TRANSACTION_PDF_CONTENT_HEIGHT_PX);
+        if (endIndex === rows.length) {
+          pages.push(withSummary.page);
+          nextRow = endIndex;
+          break;
+        }
+      }
+      withSummary.page.remove();
+
+      const withoutSummary = createTransactionPDFPage(element, header, table, summary, nextRow, false);
+      host.appendChild(withoutSummary.page);
+      const endIndex = fillTransactionPDFPage(withoutSummary, nextRow, TRANSACTION_PDF_CONTENT_HEIGHT_PX);
+      if (endIndex === nextRow) {
+        withoutSummary.page.remove();
+        if (nextRow === rows.length) {
+          throw new Error('The totals and sign-off section is too large to fit on an A4 page.');
+        }
+        throw new Error('A document row is too large to fit on an A4 page.');
+      }
+      pages.push(withoutSummary.page);
+      nextRow = endIndex;
+    } while (nextRow < rows.length || pages.length === 0);
+
+    if (nextRow < rows.length) {
+      throw new Error('Could not paginate all document items.');
+    }
+
+    if (!pages.length || !pages[pages.length - 1].querySelector('.transaction-document-summary')) {
+      const summaryPage = createTransactionPDFPage(element, header, table, summary, nextRow, true);
+      host.appendChild(summaryPage.page);
+      if (summaryPage.page.getBoundingClientRect().height > TRANSACTION_PDF_CONTENT_HEIGHT_PX) {
+        summaryPage.page.remove();
+        throw new Error('The totals and sign-off section is too large to fit on an A4 page.');
+      }
+      pages.push(summaryPage.page);
+    }
+
+    const pdf = new jsPDF('p', 'mm', 'a4');
+    const pageHeight = pdf.internal.pageSize.getHeight();
+    for (let index = 0; index < pages.length; index += 1) {
+      if (index > 0) pdf.addPage();
+      const canvas = await html2canvas(pages[index], {
+        scale: 2,
+        useCORS: true,
+        logging: false,
+        backgroundColor: '#ffffff',
+        width: TRANSACTION_PDF_WIDTH_PX,
+        windowWidth: TRANSACTION_PDF_WIDTH_PX
+      });
+      const imageHeight = (canvas.height * 190) / canvas.width;
+      if (imageHeight > 275) throw new Error('The document page exceeds the printable A4 area.');
+      pdf.addImage(canvas.toDataURL('image/jpeg', 0.96), 'JPEG', 10, 10, 190, imageHeight);
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(7);
+      pdf.setTextColor(71, 85, 105);
+      pdf.text(ERP_REPORT_FOOTER, 10, pageHeight - 5);
+      pdf.text(`Page ${index + 1} of ${pages.length}`, 200, pageHeight - 5, { align: 'right' });
+    }
+
+    const safeTitle = String(documentTitle || 'Transaction Document').replace(/[<>:"/\\|?*\x00-\x1f]/g, '-');
+    pdf.save(`${safeTitle}.pdf`);
+  } finally {
+    host.remove();
   }
 };
 

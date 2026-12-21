@@ -1,0 +1,1236 @@
+.app-shell .consumables-store-page {
+  gap: 16px;
+  color: var(--erp-text);
+}
+
+.app-shell .consumables-store-page .page-header {
+  margin-bottom: 2px;
+}
+
+.app-shell .consumables-store-page .consumables-section {
+  padding: 20px;
+  background: var(--erp-surface);
+  border: 1px solid var(--erp-border);
+  border-radius: 10px;
+  box-shadow: 0 1px 2px rgba(16, 41, 68, .035);
+}
+
+.app-shell .consumables-store-page .consumables-section-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.app-shell .consumables-store-page .consumables-section-header h2 {
+  margin: 0;
+  color: var(--erp-navy);
+  font-size: 16px;
+  font-weight: 500;
+}
+
+.app-shell .consumables-store-page .consumables-section-header p {
+  margin: 5px 0 0;
+  color: var(--erp-muted);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.app-shell .consumables-store-page .consumables-count {
+  padding: 4px 9px;
+  border: 1px solid var(--erp-border);
+  border-radius: 999px;
+  color: var(--erp-navy);
+  background: #f8fafb;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.app-shell .consumables-store-page .consumables-filterbar {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 12px;
+}
+
+.app-shell .consumables-store-page .consumables-filterbar input {
+  width: min(100%, 360px);
+  min-height: 38px;
+}
+
+.app-shell .consumables-store-page .consumables-summary-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 22px;
+  padding: 12px 16px;
+  border: 1px solid var(--erp-border);
+  border-radius: 8px;
+  color: var(--erp-muted);
+  background: #fff;
+  font-size: 12.5px;
+}
+
+.app-shell .consumables-store-page .consumables-summary-strip strong {
+  color: var(--erp-navy);
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+
+.app-shell .consumables-store-page .consumables-dashboard-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.app-shell .consumables-store-page .consumables-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  align-items: end;
+  gap: 14px 18px;
+}
+
+.app-shell .consumables-store-page .consumables-form > label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  color: var(--erp-text);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.app-shell .consumables-store-page .consumables-form input,
+.app-shell .consumables-store-page .consumables-form select,
+.app-shell .consumables-store-page .consumables-form textarea {
+  width: 100%;
+  min-height: 38px;
+  box-sizing: border-box;
+}
+
+.app-shell .consumables-store-page .consumables-form-wide,
+.app-shell .consumables-store-page .consumables-form-actions {
+  grid-column: 1 / -1;
+}
+
+.app-shell .consumables-store-page .consumables-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.app-shell .consumables-store-page .consumables-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.app-shell .consumables-store-page .table-responsive {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--erp-border);
+  border-radius: 8px;
+  background: #fff;
+}
+
+.app-shell .consumables-store-page table {
+  width: 100%;
+  min-width: 720px;
+  border-collapse: collapse;
+  color: var(--erp-text);
+  background: #fff;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.app-shell .consumables-store-page table th {
+  padding: 9px 11px;
+  color: var(--erp-navy);
+  background: var(--erp-table-head);
+  border-bottom: 1px solid var(--erp-border);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.app-shell .consumables-store-page table td {
+  padding: 9px 11px;
+  border-bottom: 1px solid #e5ebef;
+  vertical-align: middle;
+}
+
+.app-shell .consumables-store-page table tbody tr:nth-child(even) {
+  background: #fafcfd;
+}
+
+.app-shell .consumables-store-page table tbody tr:hover {
+  background: var(--erp-hover);
+}
+
+.app-shell .consumables-store-page table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.app-shell .consumables-store-page .consumables-cell-meta {
+  display: block;
+  margin-top: 2px;
+  color: var(--erp-muted);
+  font-size: 11px;
+}
+
+.app-shell .consumables-store-page .consumables-empty-state {
+  padding: 28px 18px;
+  border: 1px dashed var(--erp-border);
+  border-radius: 8px;
+  color: var(--erp-muted);
+  background: #fbfdfe;
+  text-align: center;
+  font-size: 12.5px;
+}
+
+.app-shell .consumables-store-page .consumables-success {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border: 1px solid #bbf7d0;
+  border-radius: 7px;
+  color: #166534;
+  background: #f0fdf4;
+  font-size: 12.5px;
+}
+
+.app-shell .consumables-store-page .status-badge {
+  border-radius: 5px;
+  font-weight: 500;
+}
+
+/* --- Inventory (design refresh) --- */
+.app-shell .consumables-store-page .consumables-inventory-summary-grid {
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+  margin: 2px 0 4px;
+}
+
+.app-shell .consumables-store-page .store-summary-card {
+  min-height: 92px;
+  padding: 15px 16px;
+  border: 1px solid var(--erp-border);
+  border-top: 3px solid var(--erp-teal);
+  border-radius: 9px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(16, 41, 68, .035);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.app-shell .consumables-store-page .store-summary-card span {
+  color: var(--erp-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.app-shell .consumables-store-page .store-summary-card strong {
+  color: var(--erp-navy);
+  font-size: 23px;
+  font-weight: 500;
+}
+
+.app-shell .consumables-store-page .inventory-section-header {
+  margin-bottom: 0;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--erp-border);
+}
+
+.app-shell .consumables-store-page .inventory-toolbar {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px 24px;
+  flex-wrap: wrap;
+  padding: 16px 0 18px;
+  margin-bottom: 4px;
+}
+
+.app-shell .consumables-store-page .inventory-toolbar-left,
+.app-shell .consumables-store-page .inventory-toolbar-right {
+  display: flex;
+  align-items: flex-end;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.app-shell .consumables-store-page .inventory-toolbar-right {
+  margin-left: auto;
+}
+
+.app-shell .consumables-store-page .inventory-filter-label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--erp-text);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.app-shell .consumables-store-page .inventory-search-input,
+.app-shell .consumables-store-page .inventory-filter-select {
+  min-height: 38px;
+  padding: 7px 10px;
+  border: 1px solid #c7d3dc;
+  border-radius: 7px;
+  color: var(--erp-text);
+  background: #fff;
+  font: inherit;
+  box-sizing: border-box;
+}
+
+.app-shell .consumables-store-page .inventory-search-input {
+  width: min(340px, 72vw);
+}
+
+.app-shell .consumables-store-page .inventory-filter-select {
+  min-width: 160px;
+}
+
+.app-shell .consumables-store-page .inventory-search-input:focus,
+.app-shell .consumables-store-page .inventory-filter-select:focus {
+  border-color: var(--erp-teal);
+  box-shadow: 0 0 0 2px rgba(8, 126, 139, .13);
+  outline: none;
+}
+
+.app-shell .consumables-store-page .inventory-table th,
+.app-shell .consumables-store-page .inventory-table td {
+  white-space: nowrap;
+}
+
+.app-shell .consumables-store-page .inventory-table td:nth-child(2) {
+  white-space: normal;
+  min-width: 180px;
+}
+
+.app-shell .consumables-store-page .inventory-code {
+  font-weight: 500;
+  color: var(--erp-navy);
+}
+
+.app-shell .consumables-store-page .inventory-item-name {
+  color: var(--erp-text);
+  font-size: 12.5px;
+}
+
+.app-shell .consumables-store-page .inventory-qty {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.app-shell .consumables-store-page .inventory-stock-pill {
+  display: inline-block;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.app-shell .consumables-store-page .inventory-stock-pill.is-in {
+  color: #1a6b3a;
+  background: #e8f5ee;
+  border: 1px solid #bfe3cd;
+}
+
+.app-shell .consumables-store-page .inventory-stock-pill.is-low {
+  color: #9a5b00;
+  background: #fff8e6;
+  border: 1px solid #f2dea8;
+}
+
+.app-shell .consumables-store-page .inventory-stock-pill.is-out {
+  color: #a13a2a;
+  background: #fdecea;
+  border: 1px solid #f2cfc9;
+}
+
+.app-shell .consumables-store-page .inventory-empty-state {
+  padding: 36px 20px;
+  border: 1px dashed #cfdbe3;
+  border-radius: 8px;
+  background: #fbfcfd;
+  text-align: center;
+}
+
+.app-shell .consumables-store-page .inventory-empty-title {
+  margin: 0;
+  color: var(--erp-navy);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.app-shell .consumables-store-page .inventory-empty-text {
+  margin: 6px 0 0;
+  color: var(--erp-muted);
+  font-size: 12.5px;
+}
+
+@media (max-width: 900px) {
+  .app-shell .consumables-store-page .inventory-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .app-shell .consumables-store-page .inventory-toolbar-right {
+    margin-left: 0;
+  }
+  .app-shell .consumables-store-page .inventory-search-input {
+    width: 100%;
+  }
+}
+
+@media (max-width: 900px) {
+  .app-shell .consumables-store-page .consumables-section {
+    padding: 16px;
+  }
+
+  .app-shell .consumables-store-page .consumables-form {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .app-shell .consumables-store-page .consumables-dashboard-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .app-shell .consumables-store-page .consumables-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .app-shell .consumables-store-page .consumables-section-header {
+    flex-direction: column;
+  }
+}
+
+/* --- Consumables Purchase Requests (listing, form, document) --- */
+.app-shell .consumables-store-page .cpr-raise-button {
+  white-space: nowrap;
+  text-decoration: none;
+}
+
+.app-shell .consumables-store-page .cpr-filter-toggle-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  padding: 14px 0 12px;
+  border-top: 1px solid var(--erp-border);
+}
+
+.app-shell .consumables-store-page .cpr-search-label {
+  flex: 1 1 280px;
+}
+
+.app-shell .consumables-store-page .cpr-search-label .inventory-search-input {
+  width: min(420px, 100%);
+}
+
+.app-shell .consumables-store-page .cpr-filter-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.app-shell .consumables-store-page .cpr-request-filters {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  padding: 14px 16px;
+  margin-bottom: 12px;
+  border: 1px solid var(--erp-border);
+  border-radius: 8px;
+  background: #f8fafb;
+}
+
+.app-shell .consumables-store-page .cpr-filter-panel-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-left: auto;
+}
+
+.app-shell .consumables-store-page .cpr-request-table td {
+  vertical-align: top;
+}
+
+.app-shell .consumables-store-page .cpr-qty-line {
+  display: block;
+  white-space: nowrap;
+}
+
+.app-shell .consumables-store-page .cpr-reason-cell {
+  display: block;
+  max-width: 230px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app-shell .consumables-store-page .cpr-workflow-actions {
+  margin-top: 6px;
+}
+
+.app-shell .consumables-store-page .cpr-status-pill {
+  display: inline-block;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.app-shell .consumables-store-page .cpr-status-pill.is-draft {
+  color: #475569;
+  background: #eef2f7;
+  border: 1px solid #cbd5e1;
+}
+
+.app-shell .consumables-store-page .cpr-status-pill.is-pending {
+  color: #9a5b00;
+  background: #fff8e6;
+  border: 1px solid #f2dea8;
+}
+
+.app-shell .consumables-store-page .cpr-status-pill.is-approved,
+.app-shell .consumables-store-page .cpr-status-pill.is-completed {
+  color: #1a6b3a;
+  background: #e8f5ee;
+  border: 1px solid #bfe3cd;
+}
+
+.app-shell .consumables-store-page .cpr-status-pill.is-rejected,
+.app-shell .consumables-store-page .cpr-status-pill.is-cancelled {
+  color: #a13a2a;
+  background: #fdecea;
+  border: 1px solid #f2cfc9;
+}
+
+.app-shell .consumables-store-page .cpr-status-pill.is-ordered {
+  color: #123f7b;
+  background: #e5edf9;
+  border: 1px solid #bfd3ee;
+}
+
+.app-shell .consumables-store-page .cpr-status-pill.is-progress {
+  color: #0f766e;
+  background: #e6f4f1;
+  border: 1px solid #bfe0d8;
+}
+
+/* Raise / edit form */
+.app-shell .consumables-store-page .cpr-form-subsection {
+  margin-top: 18px;
+}
+
+.app-shell .consumables-store-page .cpr-form-subsection > h3 {
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--erp-border);
+  border-radius: 6px;
+  color: var(--erp-navy);
+  background: var(--erp-table-head);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.app-shell .consumables-store-page .cpr-lines-table {
+  margin-bottom: 10px;
+}
+
+.app-shell .consumables-store-page .cpr-lines-table input,
+.app-shell .consumables-store-page .cpr-lines-table select {
+  width: 100%;
+  min-height: 36px;
+  box-sizing: border-box;
+}
+
+.app-shell .consumables-store-page .cpr-lines-table td {
+  min-width: 120px;
+}
+
+.app-shell .consumables-store-page .cpr-lines-table td:first-child {
+  min-width: 210px;
+}
+
+.app-shell .consumables-store-page .cpr-file-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.app-shell .consumables-store-page .cpr-file-list > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--erp-border);
+  border-radius: 6px;
+  background: #f8fafb;
+  font-size: 12px;
+}
+
+.app-shell .consumables-store-page .cpr-form-actions {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--erp-border);
+}
+
+/* Requisition document */
+.app-shell .consumables-store-page .cpr-doc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.app-shell .consumables-store-page .cpr-document {
+  padding: 28px 30px;
+  border: 1px solid var(--erp-border);
+  border-radius: 10px;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(16, 41, 68, .06);
+  color: var(--erp-text);
+}
+
+.app-shell .consumables-store-page .cpr-doc-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  padding-bottom: 16px;
+  border-bottom: 2px solid var(--erp-navy);
+}
+
+.app-shell .consumables-store-page .cpr-doc-logo {
+  height: 54px;
+  max-width: 150px;
+  object-fit: contain;
+}
+
+.app-shell .consumables-store-page .cpr-doc-company h2 {
+  margin: 0;
+  color: var(--erp-navy);
+  font-size: 20px;
+  font-weight: 700;
+}
+
+.app-shell .consumables-store-page .cpr-doc-company p {
+  margin: 3px 0 0;
+  color: var(--erp-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.app-shell .consumables-store-page .cpr-doc-title {
+  margin-left: auto;
+  text-align: right;
+}
+
+.app-shell .consumables-store-page .cpr-doc-title h3 {
+  margin: 0 0 8px;
+  color: var(--erp-navy);
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: .02em;
+  text-transform: uppercase;
+}
+
+.app-shell .consumables-store-page .cpr-doc-meta {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin: 16px 0;
+}
+
+.app-shell .consumables-store-page .cpr-doc-meta > div {
+  padding: 9px 11px;
+  border: 1px solid var(--erp-border);
+  border-radius: 7px;
+  background: #f8fafb;
+}
+
+.app-shell .consumables-store-page .cpr-doc-meta span {
+  display: block;
+  margin-bottom: 3px;
+  color: var(--erp-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+}
+
+.app-shell .consumables-store-page .cpr-doc-meta strong {
+  color: var(--erp-navy);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.app-shell .consumables-store-page .cpr-doc-meta-compact {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.app-shell .consumables-store-page .cpr-doc-blocks {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 24px;
+  margin-top: 18px;
+}
+
+.app-shell .consumables-store-page .cpr-doc-blocks h4,
+.app-shell .consumables-store-page .cpr-doc-approval > h4 {
+  margin: 0 0 6px;
+  color: var(--erp-navy);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.app-shell .consumables-store-page .cpr-doc-blocks p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+
+.app-shell .consumables-store-page .cpr-doc-attachments {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.app-shell .consumables-store-page .cpr-doc-attachments li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+}
+
+.app-shell .consumables-store-page .cpr-doc-approval {
+  margin-top: 20px;
+  padding-top: 14px;
+  border-top: 1px solid var(--erp-border);
+}
+
+.app-shell .consumables-store-page .cpr-history-table {
+  margin-top: 12px;
+  min-width: 0;
+}
+
+.app-shell .consumables-store-page .cpr-doc-signatures {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 28px;
+  margin-top: 36px;
+}
+
+.app-shell .consumables-store-page .cpr-doc-signatures > div {
+  padding-top: 8px;
+  border-top: 1px solid #94a3b8;
+}
+
+.app-shell .consumables-store-page .cpr-doc-signatures span {
+  display: block;
+  margin-bottom: 3px;
+  color: var(--erp-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+}
+
+.app-shell .consumables-store-page .cpr-doc-signatures strong {
+  color: var(--erp-navy);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+@media (max-width: 900px) {
+  .app-shell .consumables-store-page .cpr-doc-meta,
+  .app-shell .consumables-store-page .cpr-doc-meta-compact {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .app-shell .consumables-store-page .cpr-doc-blocks {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .app-shell .consumables-store-page .cpr-doc-meta,
+  .app-shell .consumables-store-page .cpr-doc-meta-compact,
+  .app-shell .consumables-store-page .cpr-doc-signatures {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .app-shell .consumables-store-page .cpr-document {
+    padding: 18px;
+  }
+
+  .app-shell .consumables-store-page .cpr-doc-header {
+    flex-wrap: wrap;
+  }
+
+  .app-shell .consumables-store-page .cpr-doc-title {
+    margin-left: 0;
+    text-align: left;
+  }
+}
+
+.app-shell .consumables-store-page .consumables-cell-meta {
+  display: block;
+  margin-top: 3px;
+  color: var(--erp-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.app-shell .consumables-store-page .consumables-row-actions,
+.app-shell .consumables-store-page .consumables-doc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.app-shell .consumables-store-page .consumables-count {
+  color: var(--erp-muted);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.app-shell .consumables-store-page .consumables-field-hint {
+  display: block;
+  margin-top: 5px;
+  color: var(--erp-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.app-shell .consumables-store-page .consumables-field-error {
+  display: block;
+  margin-top: 5px;
+  color: #b91c1c;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.app-shell .consumables-store-page .consumables-empty-hint {
+  margin: 0;
+  padding: 18px;
+  border: 1px dashed var(--erp-border);
+  border-radius: 12px;
+  background: #f8fafc;
+  color: var(--erp-muted);
+  font-size: 13px;
+  text-align: center;
+}
+
+.app-shell .consumables-store-page .consumables-success {
+  margin: 12px 0;
+  padding: 12px 14px;
+  border: 1px solid #a7f3d0;
+  border-radius: 10px;
+  background: #ecfdf5;
+  color: #047857;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.app-shell .consumables-store-page .consumables-doc-list {
+  display: grid;
+  gap: 8px;
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.app-shell .consumables-store-page .consumables-doc-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--erp-border);
+  border-radius: 10px;
+  background: #f8fafc;
+  font-size: 12.5px;
+}
+
+.app-shell .consumables-store-page .consumables-doc-list-actions {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.app-shell .consumables-store-page .consumables-result-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin: 16px 0;
+}
+
+.app-shell .consumables-store-page .consumables-result-summary > div {
+  padding: 12px 14px;
+  border: 1px solid var(--erp-border);
+  border-radius: 12px;
+  background: #f8fafc;
+}
+
+.app-shell .consumables-store-page .consumables-result-summary span {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--erp-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+}
+
+.app-shell .consumables-store-page .consumables-result-summary strong {
+  color: var(--erp-navy);
+  font-size: 13px;
+  word-break: break-word;
+}
+
+.app-shell .consumables-store-page .consumables-form-actions {
+  margin-top: 8px;
+}
+
+.app-shell .consumables-store-page .consumables-lines-table input {
+  width: 120px;
+  min-width: 96px;
+}
+
+.app-shell .consumables-store-page .consumables-po-field input[list] {
+  font-weight: 600;
+}
+
+.app-shell .consumables-store-page .consumables-doc-backdrop {
+  z-index: 1000;
+  padding: 20px;
+}
+
+.app-shell .consumables-store-page .consumables-doc-modal {
+  display: flex;
+  flex-direction: column;
+  width: min(1080px, 100%);
+  max-height: calc(100vh - 40px);
+  overflow: hidden;
+  border: 1px solid #e2e8f0;
+  border-radius: 18px;
+  background: #fff;
+  box-shadow: 0 25px 70px rgba(15, 23, 42, 0.28);
+}
+
+.app-shell .consumables-store-page .consumables-doc-modal-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px;
+  border-bottom: 1px solid #e2e8f0;
+  background: #fff;
+}
+
+.app-shell .consumables-store-page .consumables-doc-modal-head h3 {
+  margin: 0 0 2px;
+  color: var(--erp-navy);
+  font-size: 16px;
+}
+
+.app-shell .consumables-store-page .consumables-doc-modal-head p {
+  margin: 0;
+  color: var(--erp-muted);
+  font-size: 12px;
+}
+
+.app-shell .consumables-store-page .consumables-doc-modal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.app-shell .consumables-store-page .consumables-doc-modal-body {
+  overflow-y: auto;
+  padding: 20px;
+  background: #eef2f7;
+}
+
+.app-shell .consumables-store-page .consumables-print-sheet {
+  max-width: 920px;
+  margin: 0 auto;
+  padding: 28px;
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.12);
+  color: #0f172a;
+}
+
+.app-shell .consumables-store-page .consumables-document-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  padding-bottom: 16px;
+  border-bottom: 2px solid #0f172a;
+}
+
+.app-shell .consumables-store-page .consumables-document-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.app-shell .consumables-store-page .consumables-document-brand img {
+  width: 52px;
+  height: 52px;
+  object-fit: contain;
+}
+
+.app-shell .consumables-store-page .consumables-document-eyebrow {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--erp-muted);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+}
+
+.app-shell .consumables-store-page .consumables-document-brand h2 {
+  margin: 0 0 2px;
+  color: var(--erp-navy);
+  font-size: 20px;
+}
+
+.app-shell .consumables-store-page .consumables-document-brand p {
+  margin: 0;
+  color: #475569;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.app-shell .consumables-store-page .consumables-document-meta {
+  display: grid;
+  gap: 6px;
+  min-width: 190px;
+  text-align: right;
+}
+
+.app-shell .consumables-store-page .consumables-document-meta span,
+.app-shell .consumables-store-page .consumables-document-info-grid span,
+.app-shell .consumables-store-page .consumables-document-remarks span,
+.app-shell .consumables-store-page .consumables-document-attachments > span,
+.app-shell .consumables-store-page .consumables-document-footer span {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--erp-muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .05em;
+  text-transform: uppercase;
+}
+
+.app-shell .consumables-store-page .consumables-document-meta strong {
+  color: var(--erp-navy);
+  font-size: 14px;
+}
+
+.app-shell .consumables-store-page .consumables-document-info-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px 16px;
+  margin: 18px 0;
+  padding: 14px 16px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #f8fafc;
+}
+
+.app-shell .consumables-store-page .consumables-document-info-grid strong {
+  color: #0f172a;
+  font-size: 12.5px;
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.app-shell .consumables-store-page .consumables-document-table-wrap {
+  overflow-x: auto;
+}
+
+.app-shell .consumables-store-page .consumables-document-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.app-shell .consumables-store-page .consumables-document-table th {
+  padding: 9px 10px;
+  border-bottom: 1px solid #cbd5e1;
+  background: #0f172a;
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: .03em;
+  text-align: left;
+  text-transform: uppercase;
+}
+
+.app-shell .consumables-store-page .consumables-document-table td {
+  padding: 9px 10px;
+  border-bottom: 1px solid #e2e8f0;
+  vertical-align: top;
+}
+
+.app-shell .consumables-store-page .consumables-document-empty {
+  padding: 18px !important;
+  color: var(--erp-muted);
+  text-align: center;
+}
+
+.app-shell .consumables-store-page .consumables-document-remarks,
+.app-shell .consumables-store-page .consumables-document-attachments {
+  margin-top: 16px;
+  padding: 12px 14px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+}
+
+.app-shell .consumables-store-page .consumables-document-remarks p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.app-shell .consumables-store-page .consumables-document-attachments ul {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.app-shell .consumables-store-page .consumables-document-footer {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 18px;
+  margin-top: 34px;
+}
+
+.app-shell .consumables-store-page .consumables-document-footer > div {
+  padding-top: 8px;
+  border-top: 1px solid #94a3b8;
+}
+
+.app-shell .consumables-store-page .consumables-document-footer strong {
+  color: var(--erp-navy);
+  font-size: 12.5px;
+}
+
+@media (max-width: 900px) {
+  .app-shell .consumables-store-page .consumables-result-summary,
+  .app-shell .consumables-store-page .consumables-document-info-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .app-shell .consumables-store-page .consumables-result-summary,
+  .app-shell .consumables-store-page .consumables-document-info-grid,
+  .app-shell .consumables-store-page .consumables-document-footer {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .app-shell .consumables-store-page .consumables-doc-modal-body {
+    padding: 12px;
+  }
+
+  .app-shell .consumables-store-page .consumables-print-sheet {
+    padding: 16px;
+  }
+
+  .app-shell .consumables-store-page .consumables-document-meta {
+    text-align: left;
+  }
+}
+
+@media print {
+  body * {
+    visibility: hidden;
+  }
+
+  .app-shell .consumables-store-page .cpr-document,
+  .app-shell .consumables-store-page .cpr-document *,
+  .app-shell .consumables-store-page .consumables-print-sheet,
+  .app-shell .consumables-store-page .consumables-print-sheet * {
+    visibility: visible;
+  }
+
+  .app-shell .consumables-store-page .cpr-document,
+  .app-shell .consumables-store-page .consumables-print-sheet {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    max-height: none;
+    overflow: visible;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    background: #fff;
+  }
+
+  .app-shell .consumables-store-page .consumables-doc-backdrop {
+    position: absolute !important;
+    inset: 0 !important;
+    display: block !important;
+    padding: 0 !important;
+    background: #fff !important;
+  }
+
+  .app-shell .consumables-store-page .consumables-doc-modal {
+    width: 100% !important;
+    max-height: none !important;
+    overflow: visible !important;
+    padding: 0 !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+  }
+
+  .app-shell .consumables-store-page .consumables-doc-modal-body {
+    max-height: none !important;
+    overflow: visible !important;
+    padding: 0 !important;
+    background: #fff !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+}
+
+@page {
+  margin: 12mm;
+}

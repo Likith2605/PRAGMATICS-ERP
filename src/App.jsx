@@ -1,11 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate, useLocation, useParams } from 'react-router-dom';
 import Sidebar from './components/Sidebar.jsx';
 import Header from './components/Header.jsx';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
 import LoginPage, { getStoredAuth } from './pages/LoginPage.jsx';
-import { hasAnyPermission, hasPermission } from './utils/permissions.js';
-import { authHeaders, setStoredAuth } from './utils/auth.js';
+import { hasAnyPermission, hasPermission, normalizeDepartment } from './utils/permissions.js';
+import { authHeaders, setStoredAuth, isAdmin } from './utils/auth.js';
 import { homePathFor } from './utils/roleNavigation.js';
 import DashboardPage from './pages/DashboardPage.jsx';
 import SalesDashboardPage from './pages/SalesDashboardPage.jsx';
@@ -20,6 +20,12 @@ import ExportInvoicePage from './pages/ExportInvoicePage.jsx';
 import CustomerPurchaseOrderPage from './pages/CustomerPurchaseOrderPage.jsx';
 import InventoryPage from './pages/InventoryPage.jsx';
 import StoreInventoryPage from './pages/StoreInventoryPage.jsx';
+import ConsumablesStorePage from './pages/ConsumablesStorePage.jsx';
+import StoreDashboardPage from './pages/StoreDashboardPage.jsx';
+import ProjectStorePage from './pages/ProjectStorePage.jsx';
+import ConsumablesStoreDashboardPage from './pages/ConsumablesStoreDashboardPage.jsx';
+import ConsumablesStoreReportsPage from './pages/ConsumablesStoreReportsPage.jsx';
+import ConsumablesStoreInwardPage from './pages/ConsumablesStoreInwardPage.jsx';
 import EmployeeMasterPage from './pages/EmployeeMasterPage.jsx';
 import MachineMasterPage from './pages/MachineMasterPage.jsx';
 import ProductionMaterialRequestsPage from './pages/ProductionMaterialRequestsPage.jsx';
@@ -43,6 +49,7 @@ import HTOutsourcePage from './pages/HTOutsourcePage.jsx';
 import StoreItemRequirementsPage from './pages/StoreItemRequirementsPage.jsx';
 import ProductionItemRequirementsPage from './pages/ProductionItemRequirementsPage.jsx';
 import PurchaseIndentsPage from './pages/PurchaseIndentsPage.jsx';
+import ProjectPurchaseRequirementsPage from './pages/ProjectPurchaseRequirementsPage.jsx';
 import MaterialReceiptsPage from './pages/MaterialReceiptsPage.jsx';
 import VendorSupplierRecordPage from './pages/VendorSupplierRecordPage.jsx';
 import QualityCheckPage from './pages/QualityCheckPage.jsx';
@@ -137,7 +144,7 @@ const DepartmentSelection = ({ auth, onSelect }) => (
       <h1>Choose a department</h1>
       <p>Welcome, {auth.username || auth.name || auth.email}. Select the department you are working in.</p>
       <div className="department-selection-options">
-        {(auth.assignments || []).map((assignment) => (
+        {(Array.isArray(auth.assignments) ? auth.assignments : []).filter((assignment) => assignment && typeof assignment.department === 'string' && assignment.department.trim()).map((assignment) => (
           <button key={assignment.department} type="button" className="department-selection-option" onClick={() => onSelect(assignment.department)}>
             <strong>{assignment.department}</strong>
             <span>{assignment.role}</span>
@@ -149,6 +156,7 @@ const DepartmentSelection = ({ auth, onSelect }) => (
 );
 
 const HomeRoute = ({ auth }) => {
+  if (!auth) return <Navigate to="/" replace />;
   const home = homePathFor(auth);
   if (home === '/') return <DashboardPage />;
   if (home === '/access-denied') return <AccessDeniedHome />;
@@ -159,6 +167,42 @@ const Guard = ({ perm, children }) => {
   const allowed = hasAnyPermission(perm);
   if (allowed) return children;
   return <Navigate to={homePathFor(getStoredAuth())} replace />;
+};
+
+const StoreTypeGuard = ({ perm, children }) => {
+  if (hasPermission('store.module') && hasAnyPermission(perm)) return children;
+  return <Navigate to={homePathFor(getStoredAuth())} replace />;
+};
+
+const ProjectStoreRoute = () => {
+  const { section } = useParams();
+  const hasProjectStoreAccess = isAdmin() || hasPermission('store.module');
+  const hasProductionIssueAccess = section === 'material-issues' && hasPermission('material_issue.view');
+  if (hasProjectStoreAccess || hasProductionIssueAccess) return <ProjectStorePage />;
+  return <Navigate to={homePathFor(getStoredAuth())} replace />;
+};
+
+const ProjectPurchaseIndentsRoute = () => {
+  if (isAdmin() || hasAnyPermission(['indent.view', 'indent.create', 'indent.review', 'indent.additional', 'project_requirement.view', 'project_requirement.indent.create'])) {
+    return <PurchaseIndentsPage purchaseTypeScope="PROJECT_PO" />;
+  }
+  return <Navigate to={homePathFor(getStoredAuth())} replace />;
+};
+
+const ConsumablesStoreSectionRoute = () => {
+  const location = useLocation();
+  const activeSection = location.pathname
+    .replace(/^\/store\/consumables\/?/, '')
+    .replace(/\/$/, '')
+    .replace(/\//g, '-');
+  return <ConsumablesStorePage section={activeSection} />;
+};
+
+const DeliveryChallanDepartmentGuard = ({ children }) => {
+  const auth = getStoredAuth();
+  const department = normalizeDepartment(auth?.activeDepartment || auth?.department || '');
+  if (isAdmin() || department === 'Store Department') return children;
+  return <Navigate to={homePathFor(auth)} replace />;
 };
 
 const RouteErrorBoundary = ({ children }) => {
@@ -187,6 +231,7 @@ function App() {
   const [erpReady, setErpReady] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [masterDataError, setMasterDataError] = useState('');
+  const [startupError, setStartupError] = useState('');
   const reportMasterDataLoadError = (label, error) => {
     if (error?.status === 403) return;
     setMasterDataError(`${label}: ${error?.message || 'Request failed.'}`);
@@ -298,13 +343,18 @@ function App() {
             }
           }
           setAuth(verified);
-          await syncERPState();
-          await pullRecordsFromServer();
+          await syncERPState(); // sync reports transport failures through SyncStatusBar
+          try { await pullRecordsFromServer(); }
+          catch (error) { reportMasterDataLoadError('ERP records could not be refreshed from PostgreSQL', error); }
           stopMirror = startERPStateMirror();
           startRecordsSync();
-        } catch {
-          localStorage.removeItem('erp_auth');
-          setAuth(null);
+          setStartupError('');
+        } catch (error) {
+          console.error('ERP startup initialization failed:', error);
+          setStartupError(`ERP initialization could not be completed: ${error?.message || 'Unknown error'}`);
+          // Keep a verified session and show a recoverable page-level error.
+          if (verifiedSession) setAuth({ ...verifiedSession.user, token: saved.token, expiresAt: saved.expiresAt });
+          else { localStorage.removeItem('erp_auth'); setAuth(null); }
         }
       } else {
         if (saved?.token) localStorage.removeItem('erp_auth');
@@ -312,7 +362,10 @@ function App() {
         clearProductionAuthorityCaches();
         setAuth(null);
       }
+      // Always ensure erpReady progresses so the UI isn't stuck loading
       if (!disposed) setErpReady(true);
+      // If auth ended up null after initialization, force login page
+      if (!auth?.isLoggedIn) setAuth(getStoredAuth());
     };
 
     initializeERP();
@@ -348,7 +401,12 @@ function App() {
 
   const handleLoginSuccess = async (authData) => {
     await reconcileBusinessDataResetEpoch(authData.resetEpoch);
-    const nextAuth = { ...authData, activeDepartment: authData.assignments?.length === 1 ? authData.assignments[0].department : '' };
+    // Preserve activeDepartment from authData if explicitly set; only derive from assignments when not specified
+    const nextAuth = {
+      ...authData,
+      activeDepartment:
+        authData.activeDepartment !== undefined ? authData.activeDepartment : Array.isArray(authData.assignments) && authData.assignments.length === 1 ? authData.assignments[0]?.department || '' : ''
+    };
     setStoredAuth(nextAuth);
     clearMasterCaches();
     clearProductionAuthorityCaches();
@@ -369,7 +427,8 @@ function App() {
       reportMasterDataLoadError('Unit and category masters could not be loaded from PostgreSQL', error);
     }
     setAuth(nextAuth);
-    if (nextAuth.assignments?.length > 1) return;
+    // Always proceed with sync; department selection (if needed) happens
+    // after auth is established and the user is routed to their dashboard.
     await syncERPState();
     await pullRecordsFromServer();
     startERPStateMirror();
@@ -439,23 +498,48 @@ function App() {
   if (!auth || !auth.isLoggedIn) {
     return (
       <>
+        {startupError && <div role="alert" className="form-error">{startupError}</div>}
         <LoginPage onLoginSuccess={handleLoginSuccess} />
         <SyncStatusBar />
       </>
     );
   }
 
-  if (auth.roleKey !== 'admin' && Array.isArray(auth.assignments) && auth.assignments.length > 1 && !auth.activeDepartment) {
+if (
+    auth &&
+    auth.roleKey !== 'admin' &&
+    Array.isArray(auth.assignments) &&
+    auth.assignments.length > 1 &&
+    !auth.activeDepartment
+  ) {
     return <DepartmentSelection auth={auth} onSelect={handleDepartmentSelect} />;
+  }
+
+  // If auth is missing critical properties, redirect to login
+  if (
+    !auth.roleKey ||
+    (Array.isArray(auth.assignments) && auth.assignments.length === 0) ||
+    (auth.assignments?.length > 0 && !auth.assignments.some((a) => a?.department))
+  ) {
+    localStorage.removeItem('erp_auth');
+    setAuth(null);
+    return (
+      <>
+        <LoginPage onLoginSuccess={handleLoginSuccess} />
+        <SyncStatusBar />
+      </>
+    );
   }
 
   return (
     <BrowserRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+      <ErrorBoundary>
       <div className="app-shell">
         <Sidebar onLogout={handleLogout} mobileOpen={mobileNavOpen} onMobileClose={() => setMobileNavOpen(false)} />
         {mobileNavOpen && <button type="button" className="mobile-sidebar-backdrop" aria-label="Close navigation" onClick={() => setMobileNavOpen(false)} />}
         <div className="page-area">
           {masterDataError && <div role="alert" className="form-error">{masterDataError}</div>}
+          {startupError && <div role="alert" className="form-error">{startupError}</div>}
           <Header auth={auth} onDepartmentChange={handleDepartmentChange} onLogout={handleLogout} onMenuToggle={() => setMobileNavOpen((open) => !open)} />
           <main className="main-content">
             <RouteErrorBoundary>
@@ -471,7 +555,44 @@ function App() {
               <Route path="/production/job-cards/:number" element={<Guard perm="production.view"><ProductionPage /></Guard>} />
               <Route path="/production" element={<Guard perm="production.view"><ProductionPage /></Guard>} />
               <Route path="/inventory" element={<Guard perm="inventory.view"><InventoryPage /></Guard>} />
+              <Route path="/inventory/consumables/*" element={<Guard perm="inventory.view"><ConsumablesStorePage /></Guard>} />
               <Route path="/store" element={<Navigate to="/inventory" replace />} />
+              <Route path="/store/regular" element={<Navigate to="/store/regular/dashboard" replace />} />
+              <Route path="/store/regular/dashboard" element={<StoreTypeGuard perm="store.module"><StoreDashboardPage /></StoreTypeGuard>} />
+              <Route path="/store/regular/inventory" element={<StoreTypeGuard perm="inventory.view"><StoreInventoryPage view="items" /></StoreTypeGuard>} />
+              <Route path="/store/regular/item-requirements" element={<StoreTypeGuard perm="store.module"><StoreItemRequirementsPage /></StoreTypeGuard>} />
+              <Route path="/store/regular/purchase-indents" element={<StoreTypeGuard perm={['indent.view', 'indent.create', 'indent.review', 'indent.additional']}><PurchaseIndentsPage /></StoreTypeGuard>} />
+              <Route path="/store/regular/material-receipts" element={<StoreTypeGuard perm={['receipt.view', 'receipt.create']}><MaterialReceiptsPage /></StoreTypeGuard>} />
+              <Route path="/store/regular/quality-inspection" element={<StoreTypeGuard perm={['production.qc.view', 'production.qc.manage', 'receipt.create']}><QualityCheckPage /></StoreTypeGuard>} />
+              <Route path="/store/regular/delivery-challans" element={<StoreTypeGuard perm="delivery.view"><DeliveryChallanDepartmentGuard><DeliveryChallanPage /></DeliveryChallanDepartmentGuard></StoreTypeGuard>} />
+              <Route path="/store/delivery-challans" element={<StoreTypeGuard perm="delivery.view"><DeliveryChallanDepartmentGuard><DeliveryChallanPage /></DeliveryChallanDepartmentGuard></StoreTypeGuard>} />
+              <Route path="/store/regular/vendor-supplier-record" element={<StoreTypeGuard perm={['receipt.view', 'receipt.create']}><VendorSupplierRecordPage /></StoreTypeGuard>} />
+              <Route path="/store/regular/debit-notes" element={hasPermission('store.module') && hasAnyPermission(['debitnote.view', 'debitnote.admin_approve']) ? <DebitNotesPage /> : <Navigate to={homePathFor(getStoredAuth())} replace />} />
+              <Route path="/store/regular/issues" element={<StoreTypeGuard perm="material_issue.view"><StoreIssuesPage /></StoreTypeGuard>} />
+              <Route path="/store/regular/ht-outsource" element={<StoreTypeGuard perm={['ht_outsource.view', 'material_request.create', 'purchase.order', 'store.module']}><HTOutsourcePage /></StoreTypeGuard>} />
+              <Route path="/store/regular/material-returns" element={<StoreTypeGuard perm="material_return.view"><MaterialReturnsPage /></StoreTypeGuard>} />
+              <Route path="/store/regular/transactions" element={<StoreTypeGuard perm="inventory.transaction.view"><InventoryTransactionsPage /></StoreTypeGuard>} />
+              <Route path="/store/regular/stock-reports" element={<StoreTypeGuard perm={['inventory.view', 'reports.view']}><StoreInventoryPage view="stock" /></StoreTypeGuard>} />
+              <Route path="/store/regular/inventory-workflows" element={<StoreTypeGuard perm={['inventory.view', 'inventory.transaction.view', 'inventory.adjust', 'store.module']}><StoreInventoryWorkflowsPage /></StoreTypeGuard>} />
+              <Route path="/store/regular/expiry" element={<StoreTypeGuard perm="inventory.adjust"><ShelfLifePage /></StoreTypeGuard>} />
+              <Route path="/store/regular/workflow" element={<StoreTypeGuard perm={['store.module', 'purchase.order', 'production.view', 'sales_order.view', 'indent.view']}><WorkflowDashboardPage /></StoreTypeGuard>} />
+              <Route path="/store/project" element={<Navigate to="/store/project/dashboard" replace />} />
+              <Route path="/store/project/purchase-indents" element={<ProjectPurchaseIndentsRoute />} />
+              <Route path="/store/project/:section" element={<ProjectStoreRoute />} />
+              <Route path="/store/consumables" element={<Navigate to="/store/consumables/dashboard" replace />} />
+              <Route path="/store/consumables/dashboard" element={<StoreTypeGuard perm="store.module"><ConsumablesStoreDashboardPage /></StoreTypeGuard>} />
+              <Route path="/store/consumables/reports" element={<StoreTypeGuard perm={['reports.view', 'store.module']}><ConsumablesStoreReportsPage /></StoreTypeGuard>} />
+              <Route path="/store/consumables/inventory" element={<StoreTypeGuard perm="inventory.view"><ConsumablesStoreSectionRoute /></StoreTypeGuard>} />
+              <Route path="/store/consumables/raise-request" element={<StoreTypeGuard perm="purchase_request.create"><ConsumablesStoreSectionRoute /></StoreTypeGuard>} />
+              <Route path="/store/consumables/requests" element={<StoreTypeGuard perm="purchase_request.view"><ConsumablesStoreSectionRoute /></StoreTypeGuard>} />
+              <Route path="/store/consumables/requests/:requestId" element={<StoreTypeGuard perm="purchase_request.view"><ConsumablesStorePage section="request-detail" /></StoreTypeGuard>} />
+              <Route path="/store/consumables/requests/:requestId/edit" element={<StoreTypeGuard perm="purchase_request.create"><ConsumablesStorePage section="request-edit" /></StoreTypeGuard>} />
+              <Route path="/store/consumables/inward" element={<StoreTypeGuard perm={['receipt.view', 'store.module']}><ConsumablesStoreInwardPage /></StoreTypeGuard>} />
+              <Route path="/store/consumables/inward/post" element={<StoreTypeGuard perm="receipt.create"><ConsumablesStoreSectionRoute /></StoreTypeGuard>} />
+              <Route path="/store/consumables/outward" element={<StoreTypeGuard perm={['inventory.transaction.view', 'material_issue.create']}><ConsumablesStoreSectionRoute /></StoreTypeGuard>} />
+              <Route path="/store/consumables/adjustments" element={<StoreTypeGuard perm="inventory.adjust"><ConsumablesStoreSectionRoute /></StoreTypeGuard>} />
+              <Route path="/store/consumables/reorder-alerts" element={<StoreTypeGuard perm="inventory.view"><ConsumablesStoreSectionRoute /></StoreTypeGuard>} />
+              <Route path="/store/consumables/movements" element={<StoreTypeGuard perm="inventory.transaction.view"><ConsumablesStoreSectionRoute /></StoreTypeGuard>} />
               <Route path="/store/inventory" element={<Guard perm="inventory.view"><StoreInventoryPage view="dashboard" /></Guard>} />
               <Route path="/store/inventory/:view" element={<Guard perm="inventory.view"><StoreInventoryPage /></Guard>} />
               <Route path="/store/material-requests" element={<Guard perm="store.module"><StoreMaterialRequestsPage /></Guard>} />
@@ -487,6 +608,10 @@ function App() {
               <Route
                 path="/purchase-indents"
                 element={<Guard perm={['indent.view', 'indent.create', 'indent.review', 'indent.additional']}><PurchaseIndentsPage /></Guard>}
+              />
+              <Route
+                path="/purchase/project-requirements"
+                element={<Guard perm="project_requirement.view"><ProjectPurchaseRequirementsPage /></Guard>}
               />
               <Route
                 path="/material-receipts"
@@ -517,6 +642,7 @@ function App() {
                 element={<Guard perm={['store.module', 'purchase.order', 'production.view', 'sales_order.view', 'indent.view']}><WorkflowDashboardPage /></Guard>}
               />
               <Route path="/production/material-requests" element={<Guard perm="material_request.view"><ProductionMaterialRequestsPage /></Guard>} />
+              <Route path="/production/project-material-issues" element={<Guard perm="material_issue.view"><ProjectStorePage productionIssuesView /></Guard>} />
               <Route path="/production/bom" element={<Guard perm="production.view"><BOMPage /></Guard>} />
               <Route path="/ht-outsource" element={<Guard perm={['ht_outsource.view', 'material_request.create', 'purchase.order', 'store.module']}><HTOutsourcePage /></Guard>} />
               <Route path="/employees" element={<Guard perm="employee.view"><EmployeeMasterPage /></Guard>} />
@@ -531,7 +657,7 @@ function App() {
               <Route path="/vendor-quotations/preview" element={<Guard perm="purchase_request.view"><VendorQuotationPreviewPage /></Guard>} />
               <Route path="/vendor-quotations/preview/:quotationNumber" element={<Guard perm="purchase_request.view"><VendorQuotationPreviewPage /></Guard>} />
               <Route path="/vendor-master" element={<Guard perm="purchase.order"><VendorMasterPage /></Guard>} />
-              <Route path="/delivery-challan" element={<Guard perm="delivery.view"><DeliveryChallanPage /></Guard>} />
+              <Route path="/delivery-challan" element={<DeliveryChallanDepartmentGuard><Guard perm="delivery.view"><DeliveryChallanPage /></Guard></DeliveryChallanDepartmentGuard>} />
               <Route path="/customer-invoice" element={<Guard perm="invoice.view"><CustomerInvoicePage /></Guard>} />
               <Route path="/export-invoice" element={<Guard perm="invoice.view"><ExportInvoicePage /></Guard>} />
               <Route path="/settings" element={<Guard perm="settings.view"><SettingsPage /></Guard>} />
@@ -594,6 +720,7 @@ function App() {
         </div>
         <SyncStatusBar />
       </div>
+      </ErrorBoundary>
     </BrowserRouter>
   );
 }

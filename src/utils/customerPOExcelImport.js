@@ -160,7 +160,9 @@ export const parseCustomerPOExcelRows = (rows = [], validate = () => [], headerR
     const poBalanceValue = optionalNumber(row['PO Balance Quantity Price']);
     if (current.poBalanceValue == null && poBalanceValue != null) current.poBalanceValue = poBalanceValue;
     const description = text(row['Description of Goods']);
-    if (description || startsPO) {
+    const hasItemFields = ['Sl No', 'Description of Goods', 'Quantity', 'Delivered Quantity', 'Balance Quantity', 'Price', 'Amount']
+      .some((column) => text(row[column]) !== '');
+    if (hasItemFields || startsPO) {
       current.items.push({
         serialNumber: text(row['Sl No']),
         description,
@@ -204,10 +206,9 @@ export const validateCustomerPOExcelRecord = (record) => {
     errors.push('PO Date is required and must be a valid date.');
   }
   if (!record.customerName) errors.push('Customer Name is required.');
-  if (!record.items.length) errors.push('At least one Description of Goods item row is required.');
+  if (!record.items.length) errors.push('At least one PO item row is required.');
   record.items.forEach((item, index) => {
     const itemLabel = `Item ${index + 1}`;
-    if (!item.description) errors.push(`${itemLabel}: Description of Goods is required.`);
     if (!Number.isFinite(item.quantity) || item.quantity <= 0) errors.push(`${itemLabel}: Quantity must be a number greater than zero.`);
     if (!Number.isFinite(item.deliveredQuantity) || item.deliveredQuantity < 0 || item.deliveredQuantity > item.quantity) errors.push(`${itemLabel}: Delivered Quantity must be between zero and Quantity.`);
     if (!Number.isFinite(item.balanceQuantity) || item.balanceQuantity < 0) errors.push(`${itemLabel}: Balance Quantity must be a non-negative number.`);

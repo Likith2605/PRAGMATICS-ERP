@@ -25,14 +25,14 @@ const salesOrders = [
         address: 'Unit 4, Example Road'
       },
       companyDetails: { companyName: 'ERP Supplier' },
-      items: [{ itemCode: 'MAT-1', itemName: 'Bracket', quantity: 4, unit: 'Nos' }]
+      items: [{ itemPartNo: 'PART-1', itemCode: 'MAT-1', itemName: 'Bracket', description: 'Steel Bracket', drawingNo: 'DWG-1', hsnSac: '7308', quantity: 4, eligibleQuantity: 3, unit: 'Nos' }]
     }
   },
   {
     reference: 'SO-PE-2',
     status: 'In Production',
     projectId: 'PE-2627-0004',
-    payload: { soDetails: { soNumber: 'SO-PE-2', projectId: 'PE-2627-0004' } }
+    payload: { soDetails: { soNumber: 'SO-PE-2', projectId: 'PE-2627-0004' }, items: [{ itemCode: 'MAT-2', itemName: 'Plate', quantity: 2 }] }
   },
   {
     reference: 'SO-CANCELLED',
@@ -67,10 +67,40 @@ assert.equal(selected.customerDetails.companyName, 'Customer One Ltd');
 assert.equal(selected.dcDetails.deliveryLocation, 'Unit 4, Example Road');
 assert.equal(selected.companyDetails.companyName, 'ERP Supplier');
 assert.equal(selected.items[0].itemCode, 'MAT-1');
+assert.equal(selected.items[0].itemPartNo, 'PART-1');
+assert.equal(selected.items[0].description, 'Steel Bracket');
+assert.equal(selected.items[0].drawingNo, 'DWG-1');
+assert.equal(selected.items[0].hsnSac, '7308');
+assert.equal(selected.items[0].salesOrderLineNumber, 1);
+assert.equal(selected.items[0].quantity, 3, 'only the eligible balance is prefilled for dispatch');
+assert.equal(selected.items[0].orderQuantity, 4, 'the original Sales Order quantity is retained separately');
+const multiLineSelection = getDeliveryChallanSalesOrderFormData({
+  reference: 'SO-MULTILINE', status: 'Confirmed',
+  payload: { soDetails: { soNumber: 'SO-MULTILINE', projectId: 'PE-MULTI' }, items: [
+    { itemPartNo: 'PART-A', itemName: 'Part A description', drawingNo: 'DWG-A', quantity: 5, lineNumber: 1 },
+    { itemPartNo: 'PART-B', itemName: 'Part B description', drawingNo: 'DWG-B', quantity: 7, lineNumber: 2 }
+  ] }
+});
+assert.deepEqual(multiLineSelection.items.map(({ itemPartNo, description, drawingNo, salesOrderLineNumber }) =>
+  ({ itemPartNo, description, drawingNo, salesOrderLineNumber })), [
+  { itemPartNo: 'PART-A', description: 'Part A description', drawingNo: 'DWG-A', salesOrderLineNumber: 1 },
+  { itemPartNo: 'PART-B', description: 'Part B description', drawingNo: 'DWG-B', salesOrderLineNumber: 2 }
+], 'multiple Sales Order items keep their own part numbers, descriptions, drawings and line mapping');
 
 const page = await readFile(new URL('../src/pages/DeliveryChallanPage.jsx', import.meta.url), 'utf8');
-assert.match(page, /service\.listSalesOrders\(\)/);
+const service = await readFile(new URL('../src/utils/deliveryChallanSalesOrders.js', import.meta.url), 'utf8');
+const storeIssuesPage = await readFile(new URL('../src/pages/StoreIssuesPage.jsx', import.meta.url), 'utf8');
+assert.match(page, /getEligibleDeliveryChallanSalesOrders\(salesOrderList, dcDetails\.projectId\)/,
+  'the page uses the current PostgreSQL-backed eligible Sales Order lookup');
+assert.match(page, /list="delivery-challan-customer-invoices"/,
+  'invoice search and manual entry share one editable autocomplete field');
+assert.match(page, /Item \/ Part No\./);
+assert.match(page, /item\.itemPartNo/);
+assert.match(service, /salesOrderLineNumber/);
 assert.match(page, /No eligible Sales Orders/);
 assert.doesNotMatch(page, /localStorage.*salesOrder|salesOrder.*localStorage/i);
+assert.match(storeIssuesPage, /mr\.salesOrderCustomerPoNumber/);
+assert.doesNotMatch(storeIssuesPage, /getSalesOrders\(/);
+assert.match(storeIssuesPage, /onChange=\{\(e\) => setRef\('poNumber', e\.target\.value\)\}/);
 
-console.log('Delivery Challan Sales Order lookup: 14 assertions passed.');
+console.log('Delivery Challan Sales Order lookup checks passed.');

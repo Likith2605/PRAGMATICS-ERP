@@ -37,9 +37,11 @@ const NotificationsPanel = () => {
     void refresh();
     const interval = window.setInterval(() => { void refresh(); }, 30000);
     window.addEventListener('focus', refresh);
+    window.addEventListener('erp-notifications-updated', refresh);
     return () => {
       window.clearInterval(interval);
       window.removeEventListener('focus', refresh);
+      window.removeEventListener('erp-notifications-updated', refresh);
     };
   }, [refresh, userDept, userRole, admin, authToken]);
 
@@ -133,7 +135,10 @@ const NotificationsPanel = () => {
                     {n.title}
                   </div>
                   <div className="notification-item-message">{n.message}</div>
-                  <div className="notification-item-time">{n.dateTime}</div>
+                  <div className="notification-item-time">
+                    {n.dateTime}
+                    {n.resolved && <span className="notification-resolved-label">Resolved</span>}
+                  </div>
                   {actionable && (
                     <button
                       type="button"

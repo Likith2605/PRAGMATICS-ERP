@@ -491,12 +491,22 @@ const approveReturn = async (req, res, type) => {
       )).rows[0];
       if (!invoice) throw conflict('The source Customer Invoice no longer exists.');
       const grandTotal = Math.max(0, numValue(invoice.grand_total) - numValue(row.total_value));
-      const balanceDue = Math.max(0, grandTotal - numValue(invoice.amount_received));
-      const paymentStatus = balanceDue <= 0.00005 ? 'Paid' : numValue(invoice.amount_received) > 0 ? 'Partial' : 'Pending';
+      const advanceAdjusted = numValue(invoice.advance_adjusted);
+      const advanceAdjustedINR = numValue(invoice.advance_adjusted_inr);
+      const balanceDue = Math.max(0, grandTotal - advanceAdjusted);
+      const paymentStatus = balanceDue <= 0.00005 ? 'Paid' : advanceAdjusted > 0 ? 'Partial' : 'Pending';
       const beforePayload = invoice.payload || {};
       const afterPayload = {
         ...beforePayload,
         totals: { ...(beforePayload.totals || {}), grandTotal },
+        invoiceDetails: {
+          ...(beforePayload.invoiceDetails || {}),
+          advanceAdjusted,
+          advanceAdjustedINR,
+          balanceDue,
+          paymentStatus
+        },
+        balanceINR: Math.max(0, numValue(invoice.amount_inr) - advanceAdjustedINR),
         creditNoteDetails: {
           ...(beforePayload.creditNoteDetails || {}),
           creditNoteNumber: accountingReference,
@@ -506,12 +516,14 @@ const approveReturn = async (req, res, type) => {
           originalInvoiceRef: row.source_invoice_number
         }
       };
+      delete afterPayload.invoiceDetails.amountReceived;
+      delete afterPayload.receivedINR;
       await client.query(
         `UPDATE customer_invoices SET grand_total=$2,balance_due=$3,payment_status=$4,payload=$5::jsonb,
            balance_inr=$6,version=version+1,updated_at=now(),updated_by=$7
          WHERE invoice_number=$1`,
         [row.source_invoice_number, grandTotal, balanceDue, paymentStatus, JSON.stringify(afterPayload),
-          Math.max(0, numValue(invoice.amount_inr) - numValue(row.total_value)), req.user.email]
+          Math.max(0, numValue(invoice.amount_inr) - numValue(row.total_value) - advanceAdjustedINR), req.user.email]
       );
       await client.query(
         `INSERT INTO customer_invoice_audit(invoice_number,user_id,email,role,action,reason,before_values,after_values)

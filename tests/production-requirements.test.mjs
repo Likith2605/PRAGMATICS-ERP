@@ -134,13 +134,13 @@ localStorage.setItem('inventoryItems', JSON.stringify(inventoryBeforeRefresh));
 await S.hydrateInventoryItemAuthority();
 
 const baseItems = () => [
-  { itemName: 'MS Plate 10mm', itemCode: 'RAW-001', description: '10mm MS plate', specification: 'IS2062', quantity: 50, unit: 'Nos', requiredDate: '2026-10-20' },
-  { itemName: 'SS 304 Sheet', itemCode: 'RAW-002', description: '2mm sheet', specification: '304 grade', quantity: 20, unit: 'Nos', requiredDate: '2026-10-22' },
-  { itemName: 'EN8 Bar 25mm', itemCode: 'RAW-003', description: 'EN8 round bar', specification: '', quantity: 15, unit: 'Nos', requiredDate: '2026-10-25' }
+  { itemPartNo: 'RAW-001', materialDescription: 'MS Plate 10mm', specification: 'IS2062', quantity: 50, unit: 'Nos', requiredDate: '2026-10-20' },
+  { itemPartNo: 'RAW-002', materialDescription: 'SS 304 Sheet', description: '2mm sheet', specification: '304 grade', quantity: 20, unit: 'Nos', requiredDate: '2026-10-22' },
+  { itemPartNo: 'RAW-003', materialDescription: 'EN8 Bar 25mm', specification: '', quantity: 15, unit: 'Nos', requiredDate: '2026-10-25' }
 ];
 
 const newDraft = (label = 'PR-TEST') => {
-  loginAs('Production Department', 'production_manager', 'Kiran Production');
+  loginAs('Production Department', 'production_employee', 'Kiran Production');
   return P.createRequirement({
     projectId: `PRJ-${label}`,
     soNumber: 'SO-001',
@@ -167,18 +167,18 @@ expectThrows(
 loginAs('Store Department', 'store_manager', 'Suresh Store');
 expectThrows(
   () => P.createRequirement({ projectId: 'PRJ-X', items: baseItems() }),
-  /Production Department/,
+  /Permission denied/,
   'Store cannot create an Item Requirement'
 );
 
-/* Item Requirements are a Production MANAGER responsibility. */
-loginAs('Production Department', 'production_employee', 'Kiran Production');
+loginAs('Admin', 'admin', 'Ravi Admin');
 expectThrows(
-  () => P.createRequirement({ projectId: 'PRJ-X', items: baseItems() }),
-  /Permission denied/,
-  'Production Employee cannot create an Item Requirement (Production Manager only)'
+  () => P.createRequirement({ projectId: '', items: baseItems() }),
+  /Project ID is required/,
+  'Admin passes Item Requirements authorization'
 );
 
+/* Production Employee access is exercised by creating the requirement below. */
 loginAs('Production Department', 'production_manager', 'Kiran Production');
 expectThrows(
   () => P.createRequirement({ projectId: '', items: baseItems() }),
@@ -194,7 +194,7 @@ expectThrows(
   () =>
     P.createRequirement({
       projectId: 'PRJ-1',
-      items: [{ itemName: 'MS Plate 10mm', quantity: 0 }]
+      items: [{ itemPartNo: 'MS Plate 10mm', quantity: 0 }]
     }),
   /quantity must be greater than zero/,
   'item quantity must be > 0'
@@ -203,10 +203,10 @@ expectThrows(
   () =>
     P.createRequirement({
       projectId: 'PRJ-1',
-      items: [{ itemName: '', quantity: 5 }]
+      items: [{ itemPartNo: '', materialDescription: 'Unnumbered component', quantity: 5 }]
     }),
-  /select a material\/item from Inventory/i,
-  'item material must come from the Inventory Item Master'
+  /item \/ part no\. is required/i,
+  'item / part number is mandatory but no Inventory Item Master selection is required'
 );
 
 /* ========================================================================== */
@@ -231,7 +231,7 @@ check(
 loginAs('Store Department', 'store_manager', 'Suresh Store');
 expectThrows(
   () => P.updateRequirement('PR-000001', { productionJob: 'X' }),
-  /Production Department/,
+  /Permission denied/,
   'Store cannot edit a requirement'
 );
 
@@ -593,7 +593,7 @@ check(
 );
 
 /* ========================================================================== */
-section('9. Inventory Item Master selection (itemId)');
+section('9. Manually entered item / part numbers');
 /* ========================================================================== */
 
 loginAs('Production Department', 'production_manager', 'Kiran Production');
@@ -606,12 +606,14 @@ check(
 const prId = P.createRequirement({
   projectId: 'PRJ-ID-1',
   items: [
-    { itemId: 'INV-RAW-001', itemName: 'MS Plate 10mm', itemCode: 'RAW-001', quantity: 10, unit: 'Nos' },
-    { itemName: 'SS 304 Sheet', itemCode: 'RAW-002', quantity: 5, unit: 'Nos' }
+    { itemPartNo: 'RAW-001', materialDescription: 'MS Plate 10mm', quantity: 10, unit: 'Nos' },
+    { itemPartNo: 'CUSTOM-PART-002', materialDescription: 'Made-to-order bracket', quantity: 5, unit: 'Nos' }
   ]
 });
-check(prId.items[0].itemId === 'INV-RAW-001', 'itemId stored on the requirement line');
-check(prId.items[1].itemId === '', 'legacy line without itemId still accepted');
+check(prId.items[0].itemPartNo === 'RAW-001' && prId.items[0].materialDescription === 'MS Plate 10mm',
+  'manually entered part number and description are stored independently');
+check(prId.items[1].itemPartNo === 'CUSTOM-PART-002' && !prId.items[1].itemId,
+  'a part number with no Inventory Item Master record is accepted');
 
 /* itemId wins over a stale code/name (master record renamed after selection) */
 const prStale = P.createRequirement({
@@ -625,59 +627,24 @@ check(
   `stale line stock math (available=${staleLine.availableQty}, shortage=${staleLine.shortageQty})`
 );
 
-expectThrows(
-  () =>
-    P.createRequirement({
-      projectId: 'PRJ-ID-3',
-      items: [{ itemId: 'INV-DOES-NOT-EXIST', itemName: 'Ghost Item', quantity: 1, unit: 'Nos' }]
-    }),
-  /select a material\/item from Inventory/i,
-  'unknown itemId is rejected'
-);
-expectThrows(
-  () =>
-    P.createRequirement({
-      projectId: 'PRJ-ID-4',
-      items: [
-        { itemId: 'INV-RAW-001', itemName: 'MS Plate 10mm', itemCode: 'RAW-001', quantity: 5, unit: 'Nos' },
-        { itemId: 'INV-RAW-001', itemName: 'MS Plate 10mm', itemCode: 'RAW-001', quantity: 7, unit: 'Nos' }
-      ]
-    }),
-  /already added to the requirement/,
-  'duplicate itemId is rejected'
-);
-expectThrows(
-  () =>
-    P.createRequirement({
-      projectId: 'PRJ-ID-5',
-      items: [
-        { itemName: 'Legacy A', itemCode: 'LEG-1', quantity: 1, unit: 'Nos' },
-        { itemName: 'Legacy B', itemCode: 'LEG-1', quantity: 2, unit: 'Nos' }
-      ]
-    }),
-  /already added to the requirement/,
-  'duplicate item code on legacy lines is rejected'
-);
-expectThrows(
-  () =>
-    P.updateRequirement(prId.requirementNumber, {
-      items: [
-        { itemId: 'INV-RAW-001', itemName: 'MS Plate 10mm', itemCode: 'RAW-001', quantity: 5, unit: 'Nos' },
-        { itemId: 'INV-RAW-003', itemName: 'EN8 Bar 25mm', itemCode: 'RAW-003', quantity: 5, unit: 'Nos' },
-        { itemId: 'INV-RAW-003', itemName: 'EN8 Bar 25mm', itemCode: 'RAW-003', quantity: 6, unit: 'Nos' }
-      ]
-    }),
-  /already added to the requirement/,
-  'edit path rejects duplicate materials too'
-);
+const repeatedPartNo = P.createRequirement({
+  projectId: 'PRJ-ID-3',
+  items: [
+    { itemPartNo: 'CUSTOM-CUT-01', materialDescription: 'Cut plate, 4mm', size: '100x100mm', quantity: 5 },
+    { itemPartNo: 'CUSTOM-CUT-01', materialDescription: 'Cut plate, 6mm', size: '150x150mm', quantity: 7 }
+  ]
+});
+check(repeatedPartNo.items.length === 2, 'multiple rows with the same part number are accepted');
+
 const prIdEdited = P.updateRequirement(prId.requirementNumber, {
   items: [
-    { itemId: 'INV-RAW-003', itemName: 'EN8 Bar 25mm', itemCode: 'RAW-003', quantity: 12, unit: 'Nos', lineId: prId.items[0].lineId }
+    { itemPartNo: 'CUSTOM-PART-002', materialDescription: 'Revised component', quantity: 12, unit: 'Nos', lineId: prId.items[0].lineId },
+    { itemPartNo: 'CUSTOM-PART-002', materialDescription: 'Separate operation item', quantity: 3, unit: 'Nos' }
   ]
 });
 check(
-  prIdEdited.items.length === 1 && prIdEdited.items[0].itemId === 'INV-RAW-003',
-  'edit keeps the newly selected itemId'
+  prIdEdited.items.length === 2 && prIdEdited.items[0].materialDescription === 'Revised component',
+  'edit persists manual values and allows multiple requirement rows'
 );
 
 /* --------------------------------- summary --------------------------------- */

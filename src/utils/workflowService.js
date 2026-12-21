@@ -879,12 +879,20 @@ export const createPurchaseIndent = (options = {}) => {
       : so?.payload?.customerDetails?.companyName || so?.payload?.customerDetails?.customerName || so?.company || currentCheck?.customer || '',
     requiredDate: requiredDate || so?.payload?.soDetails?.deliveryDate || currentCheck?.deliveryDate || '',
     reason: reason || (fromRequirement ? reqReason : 'Shortage against Sales Order material requirement'),
-    ...(fromRequirement ? { sourceType: sourceInfo?.sourceType || 'productionRequirement', requirementNumber: sourceInfo?.requirementNumber || '', productionJob: sourceInfo?.productionJob || '' } : {}),
+    ...(fromRequirement ? {
+      sourceType: sourceInfo?.sourceType || 'productionRequirement',
+      requirementNumber: sourceInfo?.requirementNumber || '',
+      productionJob: sourceInfo?.productionJob || '',
+      purchaseType: sourceInfo?.purchaseType || 'REGULAR_PO'
+    } : {}),
     storeRemarks: remarks, purchaseRemarks: '', status: INDENT_STATUS.DRAFT,
     items: shortageLines.map((l) => ({
       lineId: l.lineId || '',
       materialCode: l.materialCode || '', materialName: l.materialName, drawingNo: l.drawingNo || '',
-      description: l.description || '', specification: l.specification || '', unit: l.unit || 'Nos',
+      itemPartNo: l.itemPartNo || l.itemCode || l.materialCode || '',
+      materialDescription: l.materialDescription || l.description || l.itemName || '',
+      description: l.description || '', specification: l.specification || '', gradeSpec: l.specification || '',
+      size: l.size || '', purpose: l.purpose || '', unit: l.unit || 'Nos',
       requiredQty: num(l.requiredQty || l.orderedQty), orderedQty: num(l.orderedQty),
       availableQty: num(l.availableStock ?? l.availableQty), shortageQty: num(l.shortageQty),
       purchaseQty: num(l.purchaseQty ?? l.shortageQty),
@@ -1016,7 +1024,9 @@ export const submitPurchaseIndent = (indentNumber, remarks = '') => {
     indentNumber,
     'Admin',
     'store',
-    `/purchase-indents?indent=${indentNumber}`
+    (String(indent.purchaseType || '').toUpperCase() === 'PROJECT_PO' || String(indent.sourceType || '') === 'productionProjectRequirement')
+      ? `/store/project/purchase-indents?indent=${encodeURIComponent(indentNumber)}`
+      : `/purchase-indents?indent=${indentNumber}`
   );
   return saved;
   };
@@ -1062,22 +1072,47 @@ export const approveIndentByAdmin = async (indentNumber, remarks = '') => {
   updateIndentHistory(indent, 'Indent approved by Admin', remarks);
   // Approval is a hand-off: PostgreSQL must confirm it before the local
   // compatibility cache and notification are updated.
-  const saved = await (typeof window === 'undefined' || !window.document
-    ? Promise.resolve((saveIndent(indent), indent))
-    : updateProcurementRecord('purchaseIndent', indentNumber, indent, indent.version).then(({ record }) => (saveIndent(record), record)));
+  const useBackend = !(typeof window === 'undefined' || !window.document);
+  const saved = await (useBackend
+    ? updateProcurementRecord('purchaseIndent', indentNumber, indent, indent.version).then(({ record }) => (saveIndent(record), record))
+    : Promise.resolve((saveIndent(indent), indent)));
   Object.assign(indent, saved);
 
   log('PURCHASE INDENT APPROVED BY ADMIN', indentNumber, remarks);
-  notify(
-    'Purchase Indent approved by Admin',
-    `Purchase Indent ${indentNumber} is approved by ${currentUser().name}. Purchase can now send vendor enquiries for ${
-      indent.items.length
-    } material(s).`,
-    indentNumber,
-    'Purchase Department',
-    'info',
-    `/purchase-indents?indent=${indentNumber}`
-  );
+  const isProjectPo = String(indent.purchaseType || '').toUpperCase() === 'PROJECT_PO' ||
+    String(indent.sourceType || '') === 'productionProjectRequirement';
+  const indentOpenPath = isProjectPo
+    ? `/store/project/purchase-indents?indent=${encodeURIComponent(indentNumber)}`
+    : `/purchase-indents?indent=${indentNumber}`;
+  if (isProjectPo) {
+    if (useBackend) {
+      // The approval transaction writes the durable Purchase Department
+      // notification; refresh the existing panel without creating a duplicate.
+      if (typeof window.dispatchEvent === 'function') {
+        window.dispatchEvent(new Event('erp-notifications-updated'));
+      }
+    } else {
+      notify(
+        'Project PO Purchase Indent Approved – Vendor Enquiry Required',
+        `Project Purchase Indent ${indentNumber} for Project ${indent.projectId || '—'} has been approved by Admin. You can now proceed with Vendor Enquiry. Sales Order: ${indent.soNumber || '—'}. Customer: ${indent.customer || '—'}. Approval Status: Approved by Admin. Approval Date: ${indent.adminApprovedAt || '—'}.`,
+        indentNumber,
+        'Purchase Department',
+        'info',
+        indentOpenPath
+      );
+    }
+  } else {
+    notify(
+      'Purchase Indent approved by Admin',
+      `Purchase Indent ${indentNumber} is approved by ${currentUser().name}. Purchase can now send vendor enquiries for ${
+        indent.items.length
+      } material(s).`,
+      indentNumber,
+      'Purchase Department',
+      'info',
+      indentOpenPath
+    );
+  }
   return indent;
 };
 
@@ -1465,6 +1500,13 @@ export const buildPOFromQuotation = (quotationNumber, overrides = {}) => {
     const gst = num(l.taxPct ?? q.taxPct);
     const amount = calculateLineAmount(quantity, unitPrice);
     return {
+      ...(l.lineId || l.sourceRequirementLineId ? { id: l.lineId || l.sourceRequirementLineId } : {}),
+      ...(l.lineId ? { lineId: l.lineId } : {}),
+      ...(l.sourceRequirementLineId ? { sourceRequirementLineId: l.sourceRequirementLineId } : {}),
+      ...(l.sourceRequirementStableLineId ? { sourceRequirementStableLineId: l.sourceRequirementStableLineId } : {}),
+      ...(l.sourceRequirementNumber ? { sourceRequirementNumber: l.sourceRequirementNumber } : {}),
+      ...(l.sourceLineNumber ? { sourceLineNumber: l.sourceLineNumber } : {}),
+      ...(indentNumber ? { sourceIndentNumber: indentNumber } : {}),
       itemCode: l.materialCode || '',
       itemName: l.materialName || '',
       description: l.description || '',
@@ -1495,6 +1537,13 @@ export const buildPOFromQuotation = (quotationNumber, overrides = {}) => {
   const totals = calculateTotals(poItems, discountValue);
 
   const expectedDelivery = q.deliveryDate || '';
+  const sourcePurchaseType = String(
+    q.purchaseType ||
+    enquiry.purchaseType ||
+    indent?.purchaseType ||
+    (String(indent?.sourceType || '') === 'productionProjectRequirement' ? 'PROJECT_PO' : '')
+  ).trim().toUpperCase();
+  const purchaseType = sourcePurchaseType || 'REGULAR_PO';
   const poNumber =
     overrides.poNumber ||
     generateSequentialNumber({
@@ -1511,6 +1560,9 @@ export const buildPOFromQuotation = (quotationNumber, overrides = {}) => {
     /* --- full source document chain (inherited, never re-entered) --- */
     projectRef: projectId,
     projectId,
+    storeDestination: overrides.storeDestination ||
+      (purchaseType === 'PROJECT_PO' ? 'PROJECT_STORE' : purchaseType === 'CONSUMABLES' ? 'CONSUMABLES_STORE' : 'REGULAR_STORE'),
+    purchaseType,
     salesOrderRef: soNumber || '',
     soNumber: soNumber || '',
     prRef: overrides.prRef || enquiry.prNumber || '',
@@ -1556,9 +1608,12 @@ export const buildPOFromQuotation = (quotationNumber, overrides = {}) => {
     items: poItems,
     totals,
     amountInWords: numberToWords(totals.grandTotal),
+    sourceQuotationDocuments: Array.isArray(overrides.sourceQuotationDocuments) ? overrides.sourceQuotationDocuments : [],
     sourceQuotation: {
       quotationNumber: q.quotationNumber,
       quotationDate: q.quotationDate || '',
+      revisionNumber: Number(q.activeRevisionNumber || q.revisionNumber || 0),
+      approvalStatus: 'Admin Approved',
       acceptedBy: q.acceptedBy || '',
       acceptedDate: q.acceptedDate || '',
       acceptedTime: q.acceptedTime || '',
@@ -4323,6 +4378,9 @@ export const createRepurchaseIndent = (rejectionNumber) => {
     indentDate: todayStr(),
     soNumber: source.soNumber,
     projectId: report.projectId || source.projectId || '',
+    ...(String(source.purchaseType || source.payload?.purchaseType || '').toUpperCase() === 'CONSUMABLES'
+      ? { purchaseType: 'CONSUMABLES', sourceType: 'consumablesReplacement' }
+      : {}),
     customer: source.customer || '',
     deliveryDate: source.deliveryDate || '',
     requiredDate: source.requiredDate || '',

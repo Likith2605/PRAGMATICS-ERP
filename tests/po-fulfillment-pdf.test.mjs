@@ -51,6 +51,12 @@ try {
 
   const pdfSource = await readFile(new URL('../src/services/pdfGenerator.js', import.meta.url), 'utf8');
   const pageSource = await readFile(new URL('../src/pages/PurchaseOrderPage.jsx', import.meta.url), 'utf8');
+  const detailsStart = pageSource.indexOf('<div className="doc-half-box doc-half-right">');
+  const detailsEnd = pageSource.indexOf('{/* Ship To', detailsStart);
+  assert.ok(detailsStart >= 0 && detailsEnd > detailsStart, 'the Purchase Order Details block is present');
+  const detailsBlock = pageSource.slice(detailsStart, detailsEnd);
+  const detailLabels = [...detailsBlock.matchAll(/<strong>([^<]+)<\/strong>/g)].map((match) => match[1]);
+  assert.deepEqual(detailLabels, ['PO Number:', 'PO Date:', 'Payment Terms:'], 'print and PDF Purchase Order Details contain exactly the requested fields');
   assert.match(pdfSource, /html2canvas\(element/, 'PO PDF captures the rendered preview');
   assert.match(pageSource, /progressOf\(history\.find/, 'the PO preview uses canonical progress');
   assert.match(pageSource, /ref={purchaseOrderPreviewRef}/, 'the visible PO preview is the PDF source element');
@@ -65,9 +71,10 @@ try {
   assert.match(receiptsSource, /openLatestPODocument\(p\.poNumber/, 'the Store PO list opens the latest document reference');
   assert.match(receiptsSource, /openLatestPODocument\(poNumber, onError\)/, 'receipt form PO links open the latest document reference');
   assert.match(pdfSource, /footerText = ERP_REPORT_FOOTER/, 'register PDFs default to the canonical ERP footer');
-  for (const label of ['Ordered:', 'Original Received:', 'Original Accepted:', 'Rejected:', 'Replacement Received:',
-    'Replacement Accepted:', 'Total Accepted:', 'Physical receipt balance:', 'Accepted quantity shortage:', 'QC Pending:']) {
-    assert.ok(pageSource.includes(label), `PO preview includes ${label}`);
+  for (const label of ['Your Ref No.:', 'Your Ref Date:', 'Project Ref:', 'Status:', 'Purchase Indent:', 'Sales Order:',
+    'Ordered:', 'Physical receipt balance:', 'Original Received:', 'Original Accepted:', 'Rejected:', 'Replacement Received:',
+    'Replacement Accepted:', 'Total Accepted:', 'QC Pending:', 'Unresolved Rejected:']) {
+    assert.ok(!detailsBlock.includes(label), `Purchase Order Details excludes ${label}`);
   }
   console.log('PO fulfillment and PDF status regression passed.');
 } finally {

@@ -4,6 +4,7 @@ import { listMasters } from '../../services/masterApi.js';
 import { listSalesOrders } from '../../services/salesOrderApi.js';
 import { listCustomerInvoices } from '../../services/customerInvoiceApi.js';
 import { invTotalINR } from '../../utils/invoiceValues.js';
+import { formatCustomerPhone } from '../../../shared/customerPhone.js';
 
 /**
  * List of Customers (Phase 2).
@@ -66,18 +67,19 @@ const CustomerListPage = () => {
 
     // Transaction-derived customers, grouped by EXACT normalized company name.
     const txMap = {};
-    const addTx = (name, { order = false, invoice = null }) => {
+    const addTx = (name, { order = false, invoice = null, customerDetails = {} }) => {
       const k = norm(name);
       if (!k) return;
-      txMap[k] = txMap[k] || { rawName: String(name).trim(), orders: 0, invoices: 0, invoiced: 0 };
+      txMap[k] = txMap[k] || { rawName: String(name).trim(), orders: 0, invoices: 0, invoiced: 0, phone: formatCustomerPhone(customerDetails) };
+      if (!txMap[k].phone) txMap[k].phone = formatCustomerPhone(customerDetails);
       if (order) txMap[k].orders += 1;
       if (invoice) {
         txMap[k].invoices += 1;
         txMap[k].invoiced += invTotalINR(invoice);
       }
     };
-    salesOrders.forEach((so) => addTx(so.company || so.customerName || so.customer || so.payload?.customerDetails?.companyName || so.payload?.customerDetails?.customerName, { order: true }));
-    customerInvoices.forEach((inv) => addTx(inv.company || inv.customerName || inv.customer || inv.payload?.customerDetails?.companyName || inv.payload?.customerDetails?.customerName, { invoice: inv }));
+    salesOrders.forEach((so) => addTx(so.company || so.customerName || so.customer || so.payload?.customerDetails?.companyName || so.payload?.customerDetails?.customerName, { order: true, customerDetails: so.payload?.customerDetails }));
+    customerInvoices.forEach((inv) => addTx(inv.company || inv.customerName || inv.customer || inv.payload?.customerDetails?.companyName || inv.payload?.customerDetails?.customerName, { invoice: inv, customerDetails: inv.payload?.customerDetails }));
 
     const out = [];
     const matchedTxKeys = new Set();
@@ -92,7 +94,7 @@ const CustomerListPage = () => {
         company: m.companyName || m.customerName || '',
         source: exact.length > 0 ? 'Master + Transactions' : 'Master Directory',
         contactPerson: m.contactPerson || '',
-        phone: m.phone || m.contactNumber || '',
+        phone: formatCustomerPhone(m),
         email: m.email || '',
         gstin: m.gstin || m.gstNumber || '',
         orders: exact.reduce((a, t) => a + t.orders, 0),
@@ -112,7 +114,7 @@ const CustomerListPage = () => {
           company: t.rawName,
           source: 'Transactions',
           contactPerson: '',
-          phone: '',
+          phone: t.phone || '',
           email: '',
           gstin: '',
           orders: t.orders,

@@ -54,6 +54,10 @@ const admin = (req) => req.user?.roleKey === 'admin' || req.user?.role === 'Admi
 const hasProductionQcManage = (req) => hasPermissionForRole(req.user?.roleKey, 'production.qc.manage', req.user?.rolePermissions);
 const hasReceiptCreate = (req) => hasPermissionForRole(req.user?.roleKey, 'receipt.create', req.user?.rolePermissions);
 const requireRecordPermission = (req, res, key, mutation = false) => {
+    if (key === 'productionDispatchRequests' && mutation) {
+        res.status(403).json({ error: 'Production Dispatch Requests are writable only through the Job Card and Delivery Challan workflow APIs.' });
+        return false;
+    }
     if (admin(req)) return true;
     if (key === 'qualityChecks' && mutation) {
         if (hasProductionQcManage(req) || hasReceiptCreate(req)) return true;
@@ -90,23 +94,6 @@ const assertPendingQualityCheckWrite = (before, after) => {
     if (!before && hasInitialQualityCheckApprovalValues(after)) {
         throw Object.assign(new Error('Requires permission: production.qc.manage to set Quality Check approval fields.'), { status: 403 });
     }
-};
-
-const isSalesDispatchEditor = (req, key) => key === 'productionDispatchRequests' &&
-    req.user?.department === 'Sales Department' && hasPermissionForRole(req.user?.roleKey, 'delivery.create', req.user?.rolePermissions);
-const validateSalesDispatchEdit = (current, next) => {
-    const workflowFields = new Set(['status','challanNumber','challanQuantity','dispatchedAt','dispatchedBy','audit']);
-    const keys = new Set([...Object.keys(current || {}), ...Object.keys(next || {})]);
-    for (const field of keys) {
-        if (!workflowFields.has(field) && JSON.stringify(current?.[field]) !== JSON.stringify(next?.[field])) {
-            return 'Sales may only update Delivery Challan and dispatch workflow fields on a Production Dispatch Request.';
-        }
-    }
-    const allowedTransitions = { Pending: ['Challan Created'], 'Challan Created': ['Dispatched','Pending'] };
-    if (next?.status !== current?.status && !allowedTransitions[current?.status]?.includes(next?.status)) {
-        return 'This Production Dispatch Request cannot make that Sales workflow status transition.';
-    }
-    return null;
 };
 
 const validateKey = (raw) => {
@@ -212,13 +199,6 @@ router.put('/:key', async(req, res) => {
                     [key, id]
                 );
                 assertPendingQualityCheckWrite(currentQc.rows[0]?.data || null, entry.data);
-            }
-
-            if (isSalesDispatchEditor(req, key)) {
-                const existing = await client.query('SELECT data FROM module_records WHERE storage_key = $1 AND record_id = $2', [key, id]);
-                if (!existing.rowCount) throw Object.assign(new Error('Sales cannot create Production Dispatch Requests.'), { status: 403 });
-                const salesError = validateSalesDispatchEdit(existing.rows[0].data, entry.data);
-                if (salesError) throw Object.assign(new Error(salesError), { status: 403 });
             }
 
             // Absent -> insert. Version keeps increasing even across a
