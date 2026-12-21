@@ -13,7 +13,7 @@ import ProjectIdAutocomplete from '../components/ProjectIdAutocomplete.jsx';
 import { hasPermission } from '../utils/permissions.js';
 import { isAdmin } from '../utils/auth.js';
 import { refreshProductionDispatchRequests } from '../utils/productionDispatchService.js';
-import { listDeliveryChallans, getInvoiceItems, createDeliveryChallan, updateDeliveryChallan, confirmDeliveryChallanDispatch, deleteDeliveryChallan } from '../services/deliveryChallanApi.js';
+import { listDeliveryChallans, getDispatchRequestSource, getInvoiceItems, createDeliveryChallan, updateDeliveryChallan, confirmDeliveryChallanDispatch, deleteDeliveryChallan } from '../services/deliveryChallanApi.js';
 import { listCustomerInvoices } from '../services/customerInvoiceApi.js';
 import { pullRecordsFromServer } from '../services/recordsSync.js';
 import { getProductionDispatchRequests } from '../utils/productionDispatchService.js';
@@ -22,7 +22,7 @@ import {
   getDeliveryChallanSalesOrderReference,
   getEligibleDeliveryChallanSalesOrders
 } from '../utils/deliveryChallanSalesOrders.js';
-import { findInvoiceByNumber, invoiceCustomerForChallan, invoiceLineToChallanItem } from '../utils/deliveryChallanInvoice.js';
+import { deliveryQuantityRow, findInvoiceByNumber, invoiceChallanDetails, invoiceCustomerForChallan, invoiceLineToChallanItem, normalizeDeliveryQuantity, validateDispatchQuantity } from '../utils/deliveryChallanInvoice.js';
 
 const generateDCNumber = () => {
   const now = new Date();
@@ -96,6 +96,7 @@ const DeliveryChallanPage = () => {
     return Array.isArray(requests) ? requests : [];
   });
   const [selectedDispatchRequest, setSelectedDispatchRequest] = useState(null);
+  const [dispatchRequestRepeat, setDispatchRequestRepeat] = useState(false);
   const [dispatchError, setDispatchError] = useState('');
   const [historyError, setHistoryError] = useState('');
   const [salesOrderError, setSalesOrderError] = useState('');
@@ -144,8 +145,23 @@ const DeliveryChallanPage = () => {
       return;
     }
     const detail = invoiceCustomerForChallan(invoice);
+    const wasDispatchRequest = Boolean(dcDetails.dispatchRequestId);
+    setDcDetails((prev) => normalizeDCDetails({
+      ...invoiceChallanDetails(prev, invoice),
+      invoiceRef: invoice.reference,
+      invoiceNumberManual: invoiceNumber,
+      deliveryLocation: detail.deliveryLocation
+    }));
+    if (wasDispatchRequest) {
+      traceDeliverySave('invoice selected; left dispatch-request-only mode', {
+        requestId: dcDetails.dispatchRequestId,
+        invoiceNumber,
+        note: 'The Production Dispatch Request remains pending; this form now validates invoice rows.'
+      });
+      setInvoiceValidation('Invoice selected: this challan now validates invoice rows. The Production Dispatch Request remains pending.');
+      setSelectedDispatchRequest(null);
+    }
     setCustomerDetails(normalizeCustomerDetails(detail.customerDetails));
-    setDcDetails((prev) => ({ ...prev, invoiceRef: invoice.reference, invoiceNumberManual: invoiceNumber, deliveryLocation: detail.deliveryLocation }));
     try {
       const fetched = await getInvoiceItems(invoiceNumber);
       if (token !== invoiceLoadRef.current) return;
@@ -155,22 +171,31 @@ const DeliveryChallanPage = () => {
         setInvoiceValidation('This invoice has no saved line items.');
         return;
       }
-      const previous = history
+      const dispatchedStates = new Set(['dispatched', 'in transit', 'delivered']);
+      const previousRows = history
         .filter((challan) => {
           const payload = challan?.payload || challan || {};
-          const status = String(payload.dcDetails?.challanStatus || '').toLowerCase();
+          const status = String(challan?.status || payload.status || payload.dcDetails?.challanStatus || '').trim().toLowerCase();
           const ref = String(payload.invoiceRef || payload.dcDetails?.invoiceRef || '');
-          const number = String(payload.invoiceNumberManual || payload.dcDetails?.invoiceNumberManual || '');
-          return (ref === invoice.reference || number.toLowerCase() === invoiceNumber.toLowerCase()) &&
+          const number = String(payload.invoiceNumberManual || payload.invoiceDetails?.invoiceNumber || payload.dcDetails?.invoiceNumberManual || '');
+          return dispatchedStates.has(status) && (ref === invoice.reference || number.toLowerCase() === invoiceNumber.toLowerCase()) &&
             challan.reference !== editingChallan?.reference &&
-            !['cancelled', 'canceled', 'rejected', 'deleted'].includes(status);
+            Boolean(challan.reference);
+        });
+      const seenPreviousChallans = new Set();
+      const previous = previousRows
+        .filter((challan) => {
+          if (seenPreviousChallans.has(challan.reference)) return false;
+          seenPreviousChallans.add(challan.reference);
+          return true;
         })
         .flatMap((challan) => (Array.isArray(challan?.payload?.items) ? challan.payload.items : Array.isArray(challan?.items) ? challan.items : []));
       setItems(sourceLines.map((line, index) => {
-        const lineId = line?.id ?? line?.lineId ?? line?.line_id ?? line?.lineNumber ?? line?.line_number ?? index + 1;
+        const lineId = Number(line?.lineNumber ?? line?.line_number ?? line?.id ?? line?.lineId ?? line?.line_id ?? index + 1);
         const delivered = previous.filter((item, previousIndex) => {
-          const previousId = item?.invoiceLineId ?? item?.lineId ?? item?.lineNumber ?? item?.line_number ?? previousIndex + 1;
-          return String(previousId) === String(lineId);
+          const previousCandidates = [item?.lineNumber, item?.line_number, item?.invoiceLineId, item?.invoice_line_id, item?.lineId, item?.line_id, previousIndex + 1];
+          const previousId = previousCandidates.map(Number).find((candidate) => Number.isSafeInteger(candidate) && candidate > 0);
+          return previousId === lineId;
         }).reduce((sum, item) => sum + (Number(item.quantity) || 0), 0);
         return normalizeChallanItem(invoiceLineToChallanItem(line, delivered));
       }));
@@ -346,15 +371,12 @@ const DeliveryChallanPage = () => {
     if (selected.items.length > 0) setItems(selected.items.map(normalizeChallanItem));
   };
 
-  const beginDispatchRequestChallan = (request) => {
-    const linkedOrder = salesOrderList.find((order) =>
-      String(order.reference || '') === String(request.salesOrderNo) ||
-      String(order.payload?.soDetails?.soNumber || '') === String(request.salesOrderNo)
-    );
-    const linkedPayload = linkedOrder?.payload || {};
-    const soItem = (linkedPayload.items || []).find((item) =>
-      String(item.itemName || item.materialName || '').toLowerCase() === String(request.partName || '').toLowerCase()
-    ) || linkedPayload.items?.[0] || {};
+  const beginDispatchRequestChallan = async (request, repeat = false) => {
+    try {
+    setDispatchError('');
+    const source = await getDispatchRequestSource(request.id);
+    const linkedPayload = source.salesOrder?.payload || {};
+    const soItem = (linkedPayload.items || []).find((item) => Number(item.lineNumber || item.line_number) === Number(source.salesOrderLineNumber)) || {};
     const nextDC = {
       ...dcDetails,
       dcNumber: generateDCNumber(),
@@ -368,24 +390,27 @@ const DeliveryChallanPage = () => {
       eligibleProductionQty: Number(request.eligibleQuantity),
       purposeOfDispatch: 'Supply for Sale',
       challanStatus: 'Challan Created',
-      deliveryLocation: linkedPayload.customerDetails?.address || '',
+      deliveryLocation: '',
       termsAndConditions: dcDetails.termsAndConditions || '1. Goods received in good order and condition as per specifications.\n2. Discrepancies if any must be notified within 24 hours of receipt.'
     };
+    setDispatchRequestRepeat(repeat);
     setDcDetails(normalizeDCDetails(nextDC));
     setCustomerDetails(normalizeCustomerDetails({
       ...customerDetails,
       ...(linkedPayload.customerDetails || {}),
       customerName: request.customerName,
       companyName: linkedPayload.customerDetails?.companyName || request.customerName,
-      address: linkedPayload.customerDetails?.address || ''
+      address: ''
     }));
     if (linkedPayload.companyDetails) setCompanyDetails(linkedPayload.companyDetails);
     setItems([normalizeChallanItem({
       itemCode: request.jobCardNumber,
+      itemPartNo: soItem.itemPartNo || soItem.itemCode || request.partCode || '',
       itemName: request.partName,
+      itemDescription: soItem.itemDescription || soItem.description || request.partName,
       drawingNo: request.drawingNumber,
       hsnSac: soItem.hsnSac || '',
-      quantity: Number(request.eligibleQuantity),
+      quantity: '',
       unit: soItem.unit || 'Nos',
       unitPrice: soItem.unitPrice || soItem.rate || 0,
       gst: soItem.gst || '18'
@@ -393,11 +418,25 @@ const DeliveryChallanPage = () => {
     setSelectedDispatchRequest(request);
     setDispatchError('');
     setMode('create');
+    const relatedInvoices = customerInvoices.filter((invoice) => {
+      const payload = invoice.payload || invoice;
+      const invoiceDetails = payload.invoiceDetails || {};
+      return String(invoiceDetails.salesOrderRef || invoiceDetails.salesOrderNo || '').trim().toLowerCase() === String(request.salesOrderNo || '').trim().toLowerCase();
+    });
+    if (relatedInvoices.length === 1) {
+      const payload = relatedInvoices[0].payload || relatedInvoices[0];
+      const invoiceNumber = payload.invoiceDetails?.invoiceNumber || relatedInvoices[0].invoiceNumber || relatedInvoices[0].reference || '';
+      if (invoiceNumber) await applyInvoiceNumber(invoiceNumber);
+    }
+    } catch (error) {
+      setDispatchError(`Could not load the selected Production Dispatch Request: ${error.message}`);
+    }
   };
 
   const computedItems = useMemo(() => {
     return items.map((item) => {
-      const quantity = Number(item.quantity) || 0;
+      const normalizedQuantities = deliveryQuantityRow(item);
+      const quantity = normalizedQuantities.dispatchQty;
       const unitPrice = Number(item.unitPrice) || 0;
       const gstPercent = Number(item.gst) || 0;
       const amount = calculateLineAmount(quantity, unitPrice);
@@ -405,10 +444,14 @@ const DeliveryChallanPage = () => {
 
       return {
         ...item,
+        invoiceQuantity: normalizedQuantities.invoiceQty,
+        prevDeliveredQty: normalizedQuantities.previouslyDeliveredQty,
+        quantity,
         unit: item.unit || 'Nos',
         amount,
         gstAmount,
-        remainingQty: (Number(item.invoiceQuantity) || 0) - (Number(item.prevDeliveredQty) || 0)
+        remainingQty: normalizedQuantities.remainingQty,
+        dispatchQty: quantity
       };
     });
   }, [items]);
@@ -464,11 +507,35 @@ const DeliveryChallanPage = () => {
       const invoiceNumber = String(dcDetails.invoiceNumberManual || '').trim();
       if (dcDetails.invoiceRef && !invoiceNumber) fieldErrors.invoice = 'Select a valid Customer Invoice.';
       if (!computedItems.length) fieldErrors.items = 'Add at least one item with a dispatch quantity.';
-      const invalidQuantity = computedItems.find((item) => !Number.isFinite(Number(item.quantity)) || Number(item.quantity) <= 0);
-      if (invalidQuantity) fieldErrors.items = 'Enter a dispatch quantity greater than zero for every item.';
-      const overDispatch = dcDetails.invoiceRef && computedItems.find((item) => Number(item.quantity) > Number(item.remainingQty));
-      if (overDispatch) fieldErrors.items = `Dispatch quantity for ${overDispatch.itemPartNo || overDispatch.itemDescription || 'an invoice line'} exceeds its remaining invoice quantity (${overDispatch.remainingQty}).`;
-      traceDeliverySave('client validation completed', { valid: Object.keys(fieldErrors).length === 0, fields: Object.keys(fieldErrors) });
+      const quantityDiagnostics = computedItems.map((item) => {
+        const values = deliveryQuantityRow(item);
+        const result = validateDispatchQuantity(values.dispatchQty, values.remainingQty, Boolean(dcDetails.invoiceRef));
+        return {
+          item: item.itemDescription || item.itemName || item.itemPartNo || item.itemCode || '(unnamed item)',
+          invoiceQuantity: item.invoiceQuantity,
+          previouslyDeliveredQuantity: item.prevDeliveredQty,
+          remainingQuantity: item.remainingQty,
+          dispatchQuantity: item.quantity,
+          normalized: values,
+          valid: result.valid,
+          validationReason: result.reason
+        };
+      });
+      traceDeliverySave('quantity validation snapshot', { invoiceNumber, rows: quantityDiagnostics });
+      const invalidQuantity = computedItems.find((item) => {
+        const values = deliveryQuantityRow(item);
+        return validateDispatchQuantity(values.dispatchQty, values.remainingQty, Boolean(dcDetails.invoiceRef)).reason === 'positive';
+      });
+      if (invalidQuantity) fieldErrors.items = `Dispatch quantity for ${invalidQuantity.itemDescription || invalidQuantity.itemName || invalidQuantity.itemPartNo || 'an item'} must be greater than zero (received ${String(invalidQuantity.quantity)}).`;
+      const overDispatch = dcDetails.invoiceRef && computedItems.find((item) => {
+        const values = deliveryQuantityRow(item);
+        return validateDispatchQuantity(values.dispatchQty, values.remainingQty, true).reason === 'remaining';
+      });
+      if (overDispatch) {
+        const values = deliveryQuantityRow(overDispatch);
+        fieldErrors.items = `Dispatch quantity for ${overDispatch.itemDescription || overDispatch.itemName || overDispatch.itemPartNo || 'an invoice line'} is ${values.dispatchQty}; remaining invoice quantity is ${values.remainingQty}.`;
+      }
+      traceDeliverySave('client validation completed', { valid: Object.keys(fieldErrors).length === 0, fields: Object.keys(fieldErrors), quantityRows: quantityDiagnostics });
       if (Object.keys(fieldErrors).length) {
         setSaveErrors(fieldErrors);
         setStoreTypeError(fieldErrors.storeType || '');
@@ -478,20 +545,13 @@ const DeliveryChallanPage = () => {
       setStoreTypeError('');
 
       const dispatchRequestId = dcDetails.dispatchRequestId || '';
-      const totalQty = computedItems.reduce((acc, curr) => acc + (Number(curr.quantity) || 0), 0);
       if (dispatchRequestId) {
         const currentRequest = dispatchRequests.find((request) => request.id === dispatchRequestId);
         let requestError = '';
-        if (!currentRequest || currentRequest.status !== 'Pending') requestError = 'This dispatch request is no longer pending. Refresh the Delivery Challan page and try again.';
-        else if (history.some((challan) => challan.payload?.dispatchRequestId === dispatchRequestId)) requestError = 'A Delivery Challan already exists for this dispatch request.';
-        else if (totalQty <= 0 || totalQty > Number(currentRequest.eligibleQuantity)) requestError = `Dispatch quantity must be greater than zero and cannot exceed ${currentRequest.eligibleQuantity}.`;
+        if (!currentRequest) requestError = 'The selected Production Dispatch Request is no longer available. Refresh the page and try again.';
+        else if (currentRequest.status === 'Challan Created' || currentRequest.currentChallanNumber) requestError = `This request already has active Delivery Challan ${currentRequest.currentChallanNumber || currentRequest.challanNumber || ''}. Open it instead of creating a duplicate.`;
+        else if (!['Pending', 'Partially Dispatched', 'Dispatched'].includes(currentRequest.status) || ((currentRequest.challanNumber || currentRequest.linkedChallanNumber) && !dispatchRequestRepeat)) requestError = `This request already has Delivery Challan ${currentRequest.linkedChallanNumber || currentRequest.challanNumber || ''}. Open it, or choose Create Another Delivery Challan from the request details.`;
         else if (history.some((challan) => challan.reference === dcDetails.dcNumber)) requestError = 'This Delivery Challan number is already in use.';
-        else if (String(dcDetails.salesOrderRef) !== String(currentRequest.salesOrderNo) ||
-          String(dcDetails.projectId) !== String(currentRequest.projectId) ||
-          String(customerDetails.customerName) !== String(currentRequest.customerName) ||
-          computedItems.length !== 1 || String(computedItems[0].itemName) !== String(currentRequest.partName)) {
-          requestError = 'The request-linked Job Card, project, Sales Order, customer and item must remain unchanged.';
-        }
         if (requestError) {
           traceDeliverySave('dispatch request validation blocked save', { message: requestError });
           setSaveError(requestError);
@@ -507,7 +567,7 @@ const DeliveryChallanPage = () => {
         ...(dispatchRequestId ? {
           dispatchRequestId,
           jobCardNumber: dcDetails.jobCardNumber,
-          eligibleProductionQty: Number(dcDetails.eligibleProductionQty)
+          ...(dispatchRequestRepeat ? { dispatchRequestRepeat: true } : {})
         } : {}),
         totals,
         amountInWords,
@@ -545,6 +605,7 @@ const DeliveryChallanPage = () => {
 
       createTokenRef.current = { token: '', fingerprint: '' };
       setEditingChallan(null);
+      setDispatchRequestRepeat(false);
       setHistory((previous) => [savedRecord, ...previous.filter((entry) => entry.reference !== savedRecord.reference)]);
       setSelectedDC(savedRecord.payload);
       setMode('view');
@@ -731,11 +792,19 @@ const DeliveryChallanPage = () => {
                   <tbody>
                     {dispatchRequests.length ? dispatchRequests.map((request) => (
                       <tr key={request.id} style={request.status === 'Pending' ? { background: '#fffbeb', fontWeight: 600 } : undefined}>
+                        {(() => {
+                          const linkedNumber = request.linkedChallanNumber || request.currentChallanNumber || request.challanNumber;
+                          const linkedRecord = history.find((entry) => entry.reference === linkedNumber);
+                          return <>
                         <td>{request.jobCardNumber}</td><td>{request.projectId}</td><td>{request.salesOrderNo}</td><td>{request.customerName}</td>
                         <td>{request.partName}</td><td>{request.drawingNumber || '-'}</td><td>{request.productionQuantity}</td><td>{request.qcStatus}</td>
                         <td>{request.dispatchRequestedBy}</td><td>{new Date(request.requestedAt).toLocaleString()}</td>
-                        <td>{request.status}</td>
-                        <td><button type="button" className="button-small" onClick={() => setSelectedDispatchRequest(request)}>View Details</button></td>
+                        <td>{request.status}{linkedNumber && <div style={{ fontSize: 12, marginTop: 4 }}>DC: {linkedNumber}</div>}</td>
+                        <td>{linkedNumber && linkedRecord
+                          ? <button type="button" className="button-small" onClick={() => { setSelectedDC(linkedRecord.payload); setMode('view'); }}>View Delivery Challan</button>
+                          : <button type="button" className="button-small" onClick={() => setSelectedDispatchRequest(request)}>View Details</button>}</td>
+                          </>;
+                        })()}
                       </tr>
                     )) : <tr><td colSpan="12" className="no-history-row">No Production dispatch requests have been received.</td></tr>}
                   </tbody>
@@ -745,11 +814,22 @@ const DeliveryChallanPage = () => {
                 <div style={{ marginTop: 16, padding: 16, background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: 8 }}>
                   <div className="section-heading"><h3>Dispatch Request Details — {selectedDispatchRequest.jobCardNumber}</h3></div>
                   <p>Project: {selectedDispatchRequest.projectId} · Sales Order: {selectedDispatchRequest.salesOrderNo} · Customer: {selectedDispatchRequest.customerName}</p>
-                  <p>Part: {selectedDispatchRequest.partName} · Drawing: {selectedDispatchRequest.drawingNumber || '-'} · Eligible quantity: {selectedDispatchRequest.eligibleQuantity} · QC: {selectedDispatchRequest.qcStatus}</p>
+                  <p>Part: {selectedDispatchRequest.partName} · Drawing: {selectedDispatchRequest.drawingNumber || '-'} · Production quantity: {selectedDispatchRequest.productionQuantity} (reference only) · QC: {selectedDispatchRequest.qcStatus}</p>
                   <p>Requested by {selectedDispatchRequest.dispatchRequestedBy} on {new Date(selectedDispatchRequest.requestedAt).toLocaleString()} · Status: {selectedDispatchRequest.status}</p>
-                  {canCreateFromDispatchRequest && selectedDispatchRequest.status === 'Pending' && (
+                  {(selectedDispatchRequest.linkedChallanNumber || selectedDispatchRequest.currentChallanNumber || selectedDispatchRequest.challanNumber) && (
+                    <p>Delivery Challan: {selectedDispatchRequest.linkedChallanNumber || selectedDispatchRequest.currentChallanNumber || selectedDispatchRequest.challanNumber}</p>
+                  )}
+                  {canCreateFromDispatchRequest && selectedDispatchRequest.status === 'Pending' && !selectedDispatchRequest.challanNumber && !selectedDispatchRequest.currentChallanNumber && (
                     <button type="button" className="button-primary" onClick={() => beginDispatchRequestChallan(selectedDispatchRequest)}>Create Delivery Challan</button>
                   )}
+                  {canCreateFromDispatchRequest && selectedDispatchRequest.status === 'Dispatched' && Boolean(selectedDispatchRequest.linkedChallanNumbers?.length || selectedDispatchRequest.challanNumber) && (
+                    <button type="button" className="button-primary" onClick={() => beginDispatchRequestChallan(selectedDispatchRequest, true)}>Create Another Delivery Challan</button>
+                  )}
+                  {(selectedDispatchRequest.linkedChallanNumber || selectedDispatchRequest.currentChallanNumber || selectedDispatchRequest.challanNumber) && (() => {
+                    const number = selectedDispatchRequest.linkedChallanNumber || selectedDispatchRequest.currentChallanNumber || selectedDispatchRequest.challanNumber;
+                    const record = history.find((entry) => entry.reference === number);
+                    return record ? <button type="button" className="button-secondary" onClick={() => { setSelectedDC(record.payload); setMode('view'); }}>View Delivery Challan</button> : null;
+                  })()}
                 </div>
               )}
             </div>
@@ -832,7 +912,11 @@ const DeliveryChallanPage = () => {
                             </button>}
                             {isAdmin() && <button type="button" className="button-small" style={{ color: '#b91c1c' }} onClick={async () => {
                               if (!window.confirm(`Move Delivery Challan ${dc.reference} to the Recycle Bin?`)) return;
-                              try { await deleteDeliveryChallan(dc.reference, dc.version, 'Admin deletion'); setHistory(await listDeliveryChallans()); }
+                              try {
+                                await deleteDeliveryChallan(dc.reference, dc.version, 'Admin deletion');
+                                setHistory(await listDeliveryChallans());
+                                setDispatchRequests(await refreshProductionDispatchRequests());
+                              }
                               catch (error) { setHistoryError(`Delete was not confirmed: ${error.message}`); }
                             }}>Delete</button>}
                             <button
@@ -1176,10 +1260,11 @@ const DeliveryChallanPage = () => {
                   </thead>
                   <tbody>
                     {computedItems.map((item, idx) => {
-                      const invoiceQty = item.invoiceQuantity || 0;
-                      const prevDelivered = item.prevDeliveredQty || 0;
+                      const rowQuantities = deliveryQuantityRow(item);
+                      const invoiceQty = rowQuantities.invoiceQty;
+                      const prevDelivered = rowQuantities.previouslyDeliveredQty;
                       const remaining = invoiceQty - prevDelivered;
-                      const dispatchQty = Number(item.quantity) || 0;
+                      const dispatchQty = rowQuantities.dispatchQty;
                       const gstPercent = Number(item.gst) || 0;
                       const unitPrice = Number(item.unitPrice) || 0;
                       const amount = calculateLineAmount(dispatchQty, unitPrice);
@@ -1193,7 +1278,6 @@ const DeliveryChallanPage = () => {
                               type="text"
                               value={item.itemPartNo || item.itemNo || ''}
                               onChange={(e) => handleFieldChange(idx, 'itemPartNo', e.target.value)}
-                              readOnly={Boolean(dcDetails.dispatchRequestId)}
                             />
                           </td>
                           <td>
@@ -1201,7 +1285,6 @@ const DeliveryChallanPage = () => {
                               type="text"
                               value={item.itemDescription || item.itemName || ''}
                               onChange={(e) => handleFieldChange(idx, 'itemDescription', e.target.value)}
-                              readOnly={Boolean(dcDetails.dispatchRequestId)}
                             />
                           </td>
                           <td>
@@ -1209,7 +1292,6 @@ const DeliveryChallanPage = () => {
                               type="text"
                               value={item.drawingNo || ''}
                               onChange={(e) => handleFieldChange(idx, 'drawingNo', e.target.value)}
-                              readOnly={Boolean(dcDetails.dispatchRequestId)}
                             />
                           </td>
                           <td>
@@ -1403,7 +1485,7 @@ const DeliveryChallanPage = () => {
             </div>
 
             <div className="doc-page-container">
-              <div className="quotation-doc-sheet printable">
+              <div className="quotation-doc-sheet printable delivery-challan-print-sheet">
                 <h1 className="doc-main-title">DELIVERY CHALLAN</h1>
 
                 {/* Company Header Box */}
@@ -1494,8 +1576,9 @@ const DeliveryChallanPage = () => {
                   <thead>
                     <tr>
                       <th className="th-slno">SL.No</th>
-                      <th style={{ textAlign: 'left', width: '130px' }}>Drawing No.</th>
-                      <th style={{ textAlign: 'left' }}>Item Description</th>
+                      <th className="th-drawing" style={{ textAlign: 'left' }}>Drawing No.</th>
+                      <th className="th-part-number">Item / Part No.</th>
+                      <th className="th-description">Item Description</th>
                       <th className="th-hsnSac">HSN/SAC</th>
                       <th className="th-quantity text-right">Dispatch Qty</th>
                       <th className="th-unit text-center">Unit</th>
@@ -1509,6 +1592,7 @@ const DeliveryChallanPage = () => {
                       <tr key={idx}>
                         <td className="text-center">{idx + 1}</td>
                         <td className="text-left">{item.drawingNo || '-'}</td>
+                        <td className="text-left doc-part-number">{item.itemPartNo || item.itemCode || item.partNumber || item.partNo || '-'}</td>
                         <td className="text-left">
                           <div className="doc-item-title">{item.itemName || '-'}</div>
                         </td>
@@ -1523,7 +1607,7 @@ const DeliveryChallanPage = () => {
                   </tbody>
                   <tfoot>
                     <tr className="doc-total-row">
-                      <td colSpan={4} className="font-bold text-left">Total Dispatched</td>
+                      <td colSpan={5} className="font-bold text-left">Total Dispatched</td>
                       <td className="font-bold text-right">
                         {selectedDC.items?.reduce((acc, curr) => acc + (Number(curr.quantity) || 0), 0)}
                       </td>

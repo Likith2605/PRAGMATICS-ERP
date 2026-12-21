@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { parse } from '@babel/parser';
+import { deliveryQuantityRow, normalizeDeliveryQuantity, validateDispatchQuantity } from '../src/utils/deliveryChallanInvoice.js';
 
 const source = await readFile(new URL('../src/pages/DeliveryChallanPage.jsx', import.meta.url), 'utf8');
 const ast = parse(source, { sourceType: 'module', plugins: ['jsx'] });
@@ -22,22 +23,25 @@ assert.ok(handlerNode, 'extract the real handleSaveDC function from DeliveryChal
 const handlerSource = source.slice(handlerNode.start, handlerNode.end);
 assert.match(source, /<form noValidate[\s\S]*?await handleSaveDC\(event\)/, 'real form submit awaits the handler');
 
-const runScenario = async ({ validationFails = false, apiFails = false } = {}) => {
+const runScenario = async ({ validationFails = false, apiFails = false, itemCount = 1 } = {}) => {
   const calls = { create: 0, saving: [], errors: [], view: [] };
   const savingDCRef = { current: false };
-  const payloadItem = {
-    invoiceLineId: 'line-1', itemPartNo: 'PART-TEST-27', itemDescription: 'Invoice linked dispatch fixture',
-    itemName: 'Invoice linked dispatch fixture', quantity: validationFails ? 0 : 2.5, unit: 'Nos',
-    invoiceQuantity: 10, prevDeliveredQty: 1.5, remainingQty: 8.5, amount: 250
-  };
+  const payloadItems = Array.from({ length: itemCount }, (_, index) => ({
+    invoiceLineId: `line-${index + 1}`, lineNumber: index + 1,
+    itemPartNo: `PART-TEST-${index + 1}`, itemDescription: 'Invoice linked dispatch fixture',
+    itemName: 'Invoice linked dispatch fixture', quantity: validationFails ? 0 : (itemCount > 1 ? 1 : 2.5), unit: 'Nos',
+    invoiceQuantity: itemCount > 1 ? 1 : 10, prevDeliveredQty: itemCount > 1 ? 0 : 1.5,
+    remainingQty: itemCount > 1 ? 1 : 8.5, amount: 250
+  }));
   const deps = {
-    traceDeliverySave: () => {}, savingDCRef,
+    traceDeliverySave: () => {}, savingDCRef, deliveryQuantityRow, normalizeDeliveryQuantity, validateDispatchQuantity,
     setSavingDC: (value) => calls.saving.push(value), setSaveError: (value) => calls.errors.push(value),
     dcDetails: { dcNumber: 'DC-TEST-UI-001', dcDate: '2026-12-21', dispatchDate: '2026-12-21', invoiceRef: 'INV-TEST-001', invoiceNumberManual: 'INV-TEST-001', deliveryLocation: 'Test Ship To, Mysuru', salesOrderRef: '' },
     storeType: 'regular', customerDetails: { customerName: 'Disposable UI Test', companyName: 'Disposable UI Test Ltd', address: 'Test Ship To, Mysuru' }, companyDetails: {},
-    computedItems: [payloadItem], setSaveErrors: () => {}, setStoreTypeError: () => {},
+    computedItems: payloadItems, setSaveErrors: () => {}, setStoreTypeError: () => {},
     dispatchRequests: [], history: [], editingChallan: null, totals: { subtotal: 250, grandTotal: 250 }, amountInWords: 'Two Hundred Fifty Rupees Only', currencyCode: 'INR', totalINR: 250,
     createTokenRef: { current: { token: '', fingerprint: '' } },
+    dispatchRequestRepeat: false, setDispatchRequestRepeat: () => {},
     createDeliveryChallan: async (payload, token) => {
       calls.create += 1;
       calls.payload = payload;
@@ -74,6 +78,11 @@ assert.equal(success.view.length, 1, 'success opens the returned challan');
 
 const invalid = await runScenario({ validationFails: true });
 assert.equal(invalid.create, 0, 'invalid dispatch quantity is rejected before API invocation');
+
+const multipleInvoiceRows = await runScenario({ itemCount: 6 });
+assert.equal(multipleInvoiceRows.create, 1, 'six invoice rows with dispatch quantity 1 reach the API exactly once');
+assert.equal(multipleInvoiceRows.payload.items.length, 6);
+assert.ok(multipleInvoiceRows.payload.items.every((line) => line.quantity === 1), 'all six normalized dispatch quantities remain 1 in the payload');
 
 const failed = await runScenario({ apiFails: true });
 assert.equal(failed.create, 1, 'API failure scenario reaches the API exactly once');

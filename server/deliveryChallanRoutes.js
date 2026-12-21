@@ -2,6 +2,7 @@ import express from 'express';
 import { getPool } from './database.js';
 import { requireAdmin, safeAuditValues } from './auth.js';
 import { postStockMovement } from './stockLedger.js';
+import { deliveryQuantityRow, normalizeDeliveryQuantity, validateDispatchQuantity } from '../src/utils/deliveryChallanInvoice.js';
 
 const router = express.Router();
 const bad = (message) => Object.assign(new Error(message), { status: 400 });
@@ -17,7 +18,7 @@ const validate = (payload) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(details.dcDate || ''))) throw bad('Delivery Challan date must use YYYY-MM-DD format.');
   if (!customerNameOf(payload)) throw bad('Customer name is required.');
   if (!Array.isArray(payload.items) || payload.items.length === 0) throw bad('At least one Delivery Challan item is required.');
-  if (payload.items.some((item) => !Number.isFinite(Number(item?.quantity)) || Number(item.quantity) <= 0)) {
+  if (payload.items.some((item) => !validateDispatchQuantity(deliveryQuantityRow(item).dispatchQty, 0, false).valid)) {
     throw bad('Each Delivery Challan item must have a dispatch quantity greater than zero.');
   }
   if (Buffer.byteLength(JSON.stringify(payload)) > 8 * 1024 * 1024) throw Object.assign(new Error('Delivery Challan exceeds the record size limit.'), { status: 413 });
@@ -27,6 +28,14 @@ const itemPartNumber = (item = {}) => String(item.itemPartNo || item.item_part_n
   item.partNo || item.part_no || item.itemCode || item.item_code || item.materialCode || item.materialId || '').trim();
 const itemName = (item = {}) => String(item.itemName || item.item_name || item.description || '').trim();
 const itemDrawingNumber = (item = {}) => String(item.drawingNo || item.drawingNumber || item.drawing_no || '').trim();
+const invoiceLineNumber = (item = {}) => {
+  for (const value of [item.lineNumber, item.line_number, item.invoiceLineId, item.invoice_line_id]) {
+    if (value === null || value === undefined || String(value).trim() === '') continue;
+    const numeric = Number(value);
+    if (Number.isSafeInteger(numeric) && numeric > 0) return numeric;
+  }
+  return null;
+};
 
 // NEW: Validate Delivery Challan items against a Customer Invoice
 const validateInvoiceLines = async (client, payload, invoiceNumber, currentDcNumber = "") => {
@@ -42,23 +51,24 @@ const validateInvoiceLines = async (client, payload, invoiceNumber, currentDcNum
 
   // Count each prior challan once. Older versions of this validator queried
   // dispatched challans again and double-counted them against invoice balance.
-  const previousChallans = await client.query("SELECT dc.dc_number, dc.payload FROM delivery_challans dc WHERE lower(dc.status) NOT IN ('cancelled','canceled') AND dc.dc_number <> $1", [currentDcNumber || '']);
+  const previousChallans = await client.query("SELECT DISTINCT dc.dc_number, dc.payload FROM delivery_challans dc WHERE dc.deleted_at IS NULL AND lower(dc.status) IN ('dispatched','in transit','delivered') AND dc.dc_number <> $1", [currentDcNumber || '']);
   const alreadyDispatched = new Map();
   for (const prev of previousChallans.rows) {
     const saved = prev.payload || {};
     const savedInvoiceNumber = String(saved.invoiceNumberManual || saved.invoiceDetails?.invoiceNumber || saved.dcDetails?.invoiceNumberManual || saved.invoiceRef || saved.dcDetails?.invoiceRef || '').trim().toLowerCase();
     if (savedInvoiceNumber !== invoiceNumber.toLowerCase()) continue;
     for (const item of saved.items || []) {
-      const lineNumber = Number(item.lineNumber || item.line_number || item.invoiceLineId || item.invoice_line_id || 0);
-      if (lineNumber) alreadyDispatched.set(lineNumber, (alreadyDispatched.get(lineNumber) || 0) + numeric(item.quantity));
+      const lineNumber = invoiceLineNumber(item);
+      if (lineNumber !== null) alreadyDispatched.set(lineNumber, normalizeDeliveryQuantity((alreadyDispatched.get(lineNumber) || 0) + deliveryQuantityRow(item).dispatchQty));
     }
   }
 
   // Build a map of submitted items by line number
   const submittedByLine = new Map();
   for (const item of payload.items) {
-    const lineNumber = Number(item.lineNumber || item.line_number || item.invoiceLineId || item.invoice_line_id || 0);
-    if (!lineNumber) throw bad("Delivery Challan item " + itemName(item) + " must have a lineNumber.");
+    const lineNumber = invoiceLineNumber(item);
+    if (lineNumber === null) throw bad("Delivery Challan item " + itemName(item) + " must have a valid invoice line number.");
+    if (submittedByLine.has(lineNumber)) throw bad(`Invoice ${invoiceNumber} line ${lineNumber} appears more than once in the Delivery Challan.`);
     submittedByLine.set(lineNumber, item);
   }
 
@@ -68,17 +78,18 @@ const validateInvoiceLines = async (client, payload, invoiceNumber, currentDcNum
     const lineNum = Number(line.line_number);
     const submittedItem = submittedByLine.get(lineNum);
     const alreadyDisp = alreadyDispatched.get(lineNum) || 0;
-    const invoiceQuantity = Number(line.quantity || 0);
-    const remaining = invoiceQuantity - alreadyDisp;
+    const invoiceQuantity = normalizeDeliveryQuantity(line.quantity);
+    const remaining = normalizeDeliveryQuantity(invoiceQuantity - alreadyDisp);
 
     if (!submittedItem) {
       // No items submitted for this line - continue (optional: could show warning)
       continue;
     }
 
-    const dispatchQty = Number(submittedItem.quantity || 0);
-    if (dispatchQty <= 0) throw bad("Dispatch quantity for Invoice " + invoiceNumber + " line " + lineNum + " must be positive.");
-    if (dispatchQty > remaining) throw bad("Dispatch quantity for Invoice " + invoiceNumber + " line " + lineNum + " (" + dispatchQty + ") exceeds remaining invoice quantity (" + remaining + ").");
+    const dispatchQty = deliveryQuantityRow(submittedItem).dispatchQty;
+    const validation = validateDispatchQuantity(dispatchQty, remaining, true);
+    if (validation.reason === 'positive') throw bad("Dispatch quantity for Invoice " + invoiceNumber + " line " + lineNum + " must be positive.");
+    if (validation.reason === 'remaining') throw bad("Dispatch quantity for Invoice " + invoiceNumber + " line " + lineNum + " (" + dispatchQty + ") exceeds remaining invoice quantity (" + remaining + ").");
 
     // Store line number on the item for later use
     submittedItem.lineNumber = lineNum;
@@ -98,7 +109,7 @@ const validateSalesOrderLines = async (client, payload, currentDcNumber = '') =>
   const order = await client.query('SELECT so_number FROM sales_orders WHERE lower(so_number)=lower($1) AND deleted_at IS NULL FOR UPDATE', [salesOrderNumber]);
   if (!order.rowCount) throw conflict(`Sales Order ${salesOrderNumber} is not available in PostgreSQL.`);
   const lines = await client.query('SELECT line_number,item_name,quantity,payload FROM sales_order_items WHERE so_number=$1 ORDER BY line_number', [order.rows[0].so_number]);
-  const prior = await client.query("SELECT dc.payload FROM delivery_challans dc WHERE lower(dc.sales_order_ref)=lower($1) AND lower(dc.status) NOT IN ('cancelled','canceled') AND dc.dc_number<>$2", [salesOrderNumber, currentDcNumber || '']);
+  const prior = await client.query("SELECT dc.payload FROM delivery_challans dc WHERE dc.deleted_at IS NULL AND lower(dc.sales_order_ref)=lower($1) AND lower(dc.status) NOT IN ('cancelled','canceled') AND dc.dc_number<>$2", [salesOrderNumber, currentDcNumber || '']);
   const previousQty = new Map();
   for (const challan of prior.rows) {
     for (const item of challan.payload?.items || []) {
@@ -134,7 +145,7 @@ const validateSalesOrderLines = async (client, payload, currentDcNumber = '') =>
     }
     if (!line) throw bad(`Delivery Challan item ${itemName(item) || 'item'} does not match a line in Sales Order ${salesOrderNumber}.`);
     const remaining = Number(line.quantity || 0) - (previousQty.get(lineNumber) || 0);
-    if (Number(item.quantity) > remaining) throw conflict(`Dispatch quantity for Sales Order ${salesOrderNumber} line ${lineNumber} exceeds the remaining quantity (${remaining}).`);
+    if (validateDispatchQuantity(deliveryQuantityRow(item).dispatchQty, remaining, true).reason === 'remaining') throw conflict(`Dispatch quantity for Sales Order ${salesOrderNumber} line ${lineNumber} exceeds the remaining quantity (${remaining}).`);
     item.salesOrderLineNumber = lineNumber;
   }
 };
@@ -234,13 +245,15 @@ const reserveDispatchRequest = async (client, req, payload, number) => {
   const result = await client.query("SELECT data,version FROM module_records WHERE storage_key='productionDispatchRequests' AND record_id=$1 FOR UPDATE", [requestId]);
   if (!result.rowCount) throw conflict('Production dispatch request is no longer available. Refresh and retry.');
   const current = result.rows[0].data || {};
-  const quantity = (payload.items || []).reduce((n, item) => n + (Number(item.quantity) || 0), 0);
-  const remainingRequestQty = Number(current.remainingQuantity ?? current.eligibleQuantity) || 0;
-  if (!['Pending', 'Partially Dispatched'].includes(current.status) || current.currentChallanNumber || current.challanNumber) throw conflict('Production dispatch request already has an active Delivery Challan.');
-  if (quantity <= 0 || quantity > remainingRequestQty) throw conflict(`Dispatch quantity must be positive and no more than ${remainingRequestQty}.`);
-  if (String(payload.dcDetails?.salesOrderRef || '') !== String(current.salesOrderNo || '') || String(payload.dcDetails?.projectId || '') !== String(current.projectId || '') || String(payload.customerDetails?.customerName || '') !== String(current.customerName || '') || (payload.items || []).length !== 1 || String(payload.items[0].itemName || '') !== String(current.partName || '')) throw conflict('The dispatch request customer, project, Sales Order and part must match the Delivery Challan.');
+  const linked = await client.query("SELECT dc_number FROM delivery_challans WHERE deleted_at IS NULL AND dc_number<>$2 AND (payload->>'dispatchRequestId'=$1 OR payload->'dcDetails'->>'dispatchRequestId'=$1) LIMIT 1", [requestId, number]);
+  const repeat = payload.dispatchRequestRepeat === true;
+  const hasLinkedChallan = linked.rowCount > 0 || Boolean(current.linkedChallanNumber || current.challanNumber || current.lastChallanNumber);
+  if ((hasLinkedChallan && !repeat) || !['Pending', 'Partially Dispatched', 'Dispatched'].includes(current.status) || current.currentChallanNumber || current.status === 'Challan Created') throw conflict(`Production dispatch request already has Delivery Challan ${current.currentChallanNumber || current.linkedChallanNumber || current.challanNumber || linked.rows[0]?.dc_number || ''}. Open it or explicitly create another challan.`);
+  if (repeat && !hasLinkedChallan) throw conflict('There is no existing linked Delivery Challan to create another challan from.');
+  const quantity = normalizeDeliveryQuantity((payload.items || []).reduce((total, item) => total + deliveryQuantityRow(item).dispatchQty, 0));
   const at = new Date().toISOString();
-  const next = { ...current, status: 'Challan Created', challanNumber: number, currentChallanNumber: number, challanQuantity: quantity, remainingQuantity: remainingRequestQty, audit: [...(current.audit || []), { action: 'Delivery Challan created', user: req.user.email, at, reference: number, quantity }] };
+  const linkedNumbers = [...new Set([...(current.linkedChallanNumbers || []), ...linked.rows.map((row) => row.dc_number), number])];
+  const next = { ...current, status: 'Challan Created', challanNumber: number, currentChallanNumber: number, linkedChallanNumber: number, linkedChallanNumbers: linkedNumbers, audit: [...(current.audit || []), { action: repeat ? 'Additional Delivery Challan created' : 'Delivery Challan created', user: req.user.email, at, reference: number, itemCount: (payload.items || []).length, dispatchQuantity: quantity }] };
   await client.query("UPDATE module_records SET data=$3::jsonb,version=version+1,updated_at=now(),updated_by=$4 WHERE storage_key='productionDispatchRequests' AND record_id=$1 AND version=$2", [requestId, result.rows[0].version, JSON.stringify(next), req.user.email]);
 };
 const confirmDispatchRequest = async (client, req, payload, number) => {
@@ -251,10 +264,37 @@ const confirmDispatchRequest = async (client, req, payload, number) => {
   const current = result.rows[0].data || {};
   if (current.status !== 'Challan Created' || String(current.currentChallanNumber || current.challanNumber) !== number) throw conflict('The dispatch request is not in a confirmable state for this challan.');
   const at = new Date().toISOString();
-  const remainingQuantity = Math.max(0, (Number(current.remainingQuantity ?? current.eligibleQuantity) || 0) - (Number(current.challanQuantity) || (payload.items || []).reduce((n, item) => n + numeric(item.quantity), 0)));
-  const next = { ...current, status: remainingQuantity > 0 ? 'Partially Dispatched' : 'Dispatched', lastChallanNumber: number, currentChallanNumber: '', challanNumber: '', remainingQuantity, dispatchedAt: at, dispatchedBy: req.user.email, audit: [...(current.audit || []), { action: 'Dispatch confirmed', user: req.user.email, at, reference: number, remainingQuantity }] };
+  const next = { ...current, status: 'Dispatched', lastChallanNumber: number, currentChallanNumber: '', challanNumber: number, linkedChallanNumber: number, dispatchedAt: at, dispatchedBy: req.user.email, audit: [...(current.audit || []), { action: 'Dispatch confirmed', user: req.user.email, at, reference: number }] };
   await client.query("UPDATE module_records SET data=$3::jsonb,version=version+1,updated_at=now(),updated_by=$4 WHERE storage_key='productionDispatchRequests' AND record_id=$1 AND version=$2", [requestId, result.rows[0].version, JSON.stringify(next), req.user.email]);
   await stockMove(client, req, payload, number);
+};
+const recalculateDispatchRequest = async (client, req, requestId, action) => {
+  if (!requestId) return;
+  const requestResult = await client.query("SELECT data,version FROM module_records WHERE storage_key='productionDispatchRequests' AND record_id=$1 FOR UPDATE", [requestId]);
+  if (!requestResult.rowCount) return;
+  const request = requestResult.rows[0].data || {};
+  const challans = await client.query("SELECT dc_number,status,payload FROM delivery_challans WHERE deleted_at IS NULL AND (payload->>'dispatchRequestId'=$1 OR payload->'dcDetails'->>'dispatchRequestId'=$1) ORDER BY dc_date,dc_number", [requestId]);
+  let activeChallan = null;
+  let dispatchedChallan = null;
+  for (const challan of challans.rows) {
+    const quantity = normalizeDeliveryQuantity((challan.payload?.items || []).reduce((total, item) => total + deliveryQuantityRow(item).dispatchQty, 0));
+    if (challan.status === 'Dispatched') dispatchedChallan = { number: challan.dc_number, quantity };
+    else if (challan.status === 'Challan Created' && !activeChallan) activeChallan = { number: challan.dc_number, quantity };
+  }
+  const status = activeChallan ? 'Challan Created' : dispatchedChallan ? 'Dispatched' : 'Pending';
+  const at = new Date().toISOString();
+  const next = {
+    ...request,
+    status,
+    challanNumber: activeChallan?.number || dispatchedChallan?.number || '',
+    currentChallanNumber: activeChallan?.number || '',
+    challanQuantity: activeChallan?.quantity || dispatchedChallan?.quantity || 0,
+    linkedChallanNumber: activeChallan?.number || dispatchedChallan?.number || '',
+    linkedChallanNumbers: challans.rows.map((row) => row.dc_number),
+    lastChallanNumber: challans.rows.at(-1)?.dc_number || request.lastChallanNumber || '',
+    audit: [...(request.audit || []), { action, user: req.user.email, at, reference: activeChallan?.number || dispatchedChallan?.number || '' }]
+  };
+  await client.query("UPDATE module_records SET data=$3::jsonb,version=version+1,updated_at=now(),updated_by=$4 WHERE storage_key='productionDispatchRequests' AND record_id=$1 AND version=$2", [requestId, requestResult.rows[0].version, JSON.stringify(next), req.user.email]);
 };
 
 router.get('/dispatch-requests/:id/source', async (req, res) => {
@@ -267,7 +307,7 @@ router.get('/dispatch-requests/:id/source', async (req, res) => {
   const itemResult = await getPool().query('SELECT line_number,item_name,quantity,unit_price,line_amount,payload FROM sales_order_items WHERE so_number=$1 ORDER BY line_number', [order.so_number]);
   const line = resolveDispatchInvoiceLine(request, itemResult.rows);
   if (!line) return res.status(409).json({ error: 'Production dispatch request does not resolve to one Sales Order line.' });
-  const previous = await getPool().query("SELECT payload FROM delivery_challans WHERE lower(sales_order_ref)=lower($1) AND lower(status) NOT IN ('cancelled','canceled')", [order.so_number]);
+  const previous = await getPool().query("SELECT payload FROM delivery_challans WHERE deleted_at IS NULL AND lower(sales_order_ref)=lower($1) AND lower(status) NOT IN ('cancelled','canceled')", [order.so_number]);
   let alreadyDispatched = 0;
   for (const challan of previous.rows) {
     for (const item of challan.payload?.items || []) {
@@ -310,7 +350,9 @@ router.post('/', async (req, res) => {
     if (exists.rowCount) throw conflict('Delivery Challan number already exists or is protected by a deletion.');
     const result = await client.query('INSERT INTO delivery_challans(dc_number,dc_date,sales_order_ref,customer_name,status,payload,create_token,created_by,updated_by) VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$8) RETURNING *', [number, payload.dcDetails.dcDate, payload.dcDetails.salesOrderRef || '', customerNameOf(payload), payload.dcDetails.challanStatus || 'Dispatched', JSON.stringify(payload), token, req.user.email]);
     await insertItems(client, number, payload.items); await reserveDispatchRequest(client, req, payload, number);
-    if (!(payload.dispatchRequestId || payload.dcDetails?.dispatchRequestId)) await stockMove(client, req, payload, number);
+    if (payload.dispatchRequestId || payload.dcDetails?.dispatchRequestId) {
+      if (payload.dcDetails?.challanStatus === 'Dispatched') await confirmDispatchRequest(client, req, payload, number);
+    } else await stockMove(client, req, payload, number);
     await audit(client, req, number, 'CREATE', null, payload); await client.query('COMMIT'); res.status(201).json({ record: view(result.rows[0]), duplicate: false });
   } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
 });
@@ -326,7 +368,9 @@ router.put('/:number', async (req, res) => {
     if (invoiceNumber) await validateInvoiceLines(client, payload, invoiceNumber, number);
     await validateSalesOrderLines(client, payload, number);
     const result = await client.query('UPDATE delivery_challans SET dc_date=$2,sales_order_ref=$3,customer_name=$4,status=$5,payload=$6::jsonb,version=version+1,updated_at=now(),updated_by=$7 WHERE dc_number=$1 RETURNING *', [number, payload.dcDetails.dcDate, payload.dcDetails.salesOrderRef || '', customerNameOf(payload), payload.dcDetails.challanStatus || 'Dispatched', JSON.stringify(payload), req.user.email]);
-    await client.query('DELETE FROM delivery_challan_items WHERE dc_number=$1', [number]); await insertItems(client, number, payload.items); await audit(client, req, number, 'UPDATE', current.rows[0].payload, payload); await client.query('COMMIT'); res.json({ record: view(result.rows[0]) });
+    await client.query('DELETE FROM delivery_challan_items WHERE dc_number=$1', [number]); await insertItems(client, number, payload.items); await audit(client, req, number, 'UPDATE', current.rows[0].payload, payload);
+    for (const requestId of new Set([current.rows[0].payload?.dispatchRequestId || current.rows[0].payload?.dcDetails?.dispatchRequestId, payload.dispatchRequestId || payload.dcDetails?.dispatchRequestId].filter(Boolean))) await recalculateDispatchRequest(client, req, requestId, 'Linked Delivery Challan edited');
+    await client.query('COMMIT'); res.json({ record: view(result.rows[0]) });
   } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
 });
 router.post('/:number/confirm-dispatch', async (req, res) => {
@@ -357,6 +401,7 @@ router.delete('/:number', requireAdmin, async (req, res) => {
     ]);
     if (customerInvoices.rowCount || exportInvoices.rowCount) throw conflict('Delivery Challan is referenced by an invoice and cannot be moved to the Recycle Bin.');
     const reason = String(req.body?.reason || '').trim(); await client.query('UPDATE delivery_challans SET deleted_at=now(),deleted_by=$2,delete_reason=$3,version=version+1,updated_by=$2,updated_at=now() WHERE dc_number=$1', [number, req.user.email, reason]);
+    await recalculateDispatchRequest(client, req, current.rows[0].payload?.dispatchRequestId || current.rows[0].payload?.dcDetails?.dispatchRequestId, 'Linked Delivery Challan cancelled');
     await audit(client, req, number, 'SOFT_DELETE', current.rows[0].payload, null, reason); await client.query('COMMIT'); res.json({ deleted: number });
   } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
 });
@@ -376,7 +421,7 @@ router.get('/invoice/:invoiceNumber', async (req, res) => {
     
     const items = result.rows.map((row) => ({
       ...(row.payload && typeof row.payload === 'object' ? row.payload : {}),
-      id: row.payload?.id ?? row.payload?.lineId ?? Number(row.line_number),
+      id: [row.payload?.id, row.payload?.lineId, row.payload?.line_id].find((value) => value !== null && value !== undefined && String(value).trim() !== '') ?? Number(row.line_number),
       lineNumber: Number(row.line_number),
       itemCode: String(row.payload?.itemCode || row.payload?.item_code || row.payload?.code || row.payload?.partNumber || row.payload?.itemPartNo || ""),
       itemPartNo: String(row.payload?.itemPartNo || row.payload?.item_part_no || row.payload?.partNumber || row.payload?.partNo || row.payload?.itemCode || ""),

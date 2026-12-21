@@ -34,10 +34,19 @@ const login = async () => (await api('/api/auth/login', { method: 'POST', body: 
 let number = '';
 let invoiceNumber = '';
 let invoiceDcNumber = '';
+let invoiceBalanceNumber = '';
+let invoiceBalanceDcNumber = '';
+let invoiceBalanceRetryNumber = '';
+let invoiceBalanceSecondDcNumber = '';
+let invoiceBalancePendingNumber = '';
 let inventoryId = '';
 let requestId = '';
 let requestNumber = '';
 let finalRequestNumber = '';
+let directRequestId = '';
+let directRequestNumber = '';
+let cancelledRequestId = '';
+let cancelledRequestNumber = '';
 let itemCode = '';
 let itemName = '';
 let salesOrderNumber = '';
@@ -121,39 +130,66 @@ try {
   assert(secondRead.status === 200 && secondRead.body.record.payload.items[0].itemName === itemName, 'Second authenticated client reads the same PostgreSQL record');
   invoiceNumber = `DCT-INV-${randomUUID().slice(0, 8)}`;
   invoiceDcNumber = `DCT-DC-${randomUUID().slice(0, 8)}`;
-  const invoiceItem = { lineNumber: 1, itemCode: `DCT-INV-PART-${randomUUID().slice(0, 6)}`, itemPartNo: 'DCT-INV-PART-1', itemName: 'Invoice linked test item', itemDescription: 'Invoice linked test item description', drawingNo: 'DCT-INV-DWG', hsnSac: '7308', quantity: 5, unit: 'Nos', unitPrice: 12, gst: 18 };
-  const invoicePayload = { invoiceDetails: { invoiceNumber, invoiceDate: new Date().toISOString().slice(0, 10) }, customerDetails: { customerName: 'Isolated Invoice Customer', companyName: 'Isolated Invoice Customer' }, shipTo: { address: 'Isolated Ship To' }, items: [invoiceItem], totals: { grandTotal: 70.8 } };
+  const invoiceItems = Array.from({ length: 6 }, (_, index) => ({ lineNumber: index + 1, itemCode: `DCT-INV-PART-${index + 1}-${randomUUID().slice(0, 6)}`, itemPartNo: `DCT-INV-PART-${index + 1}`, itemName: `Invoice linked test item ${index + 1}`, itemDescription: `Invoice linked test item ${index + 1} description`, drawingNo: `DCT-INV-DWG-${index + 1}`, hsnSac: '7308', quantity: 1, unit: 'Nos', unitPrice: 12, gst: 18 }));
+  const invoiceItem = invoiceItems[0];
+  const invoicePayload = { invoiceDetails: { invoiceNumber, invoiceDate: new Date().toISOString().slice(0, 10) }, customerDetails: { customerName: 'Isolated Invoice Customer', companyName: 'Isolated Invoice Customer' }, shipTo: { address: 'Isolated Ship To' }, items: invoiceItems, totals: { grandTotal: 84.96 } };
   await pool.query(
     `INSERT INTO customer_invoices(invoice_number,invoice_date,customer_name,payload,created_by,updated_by)
      VALUES($1,$2,$3,$4::jsonb,'integration-test','integration-test')`,
     [invoiceNumber, invoicePayload.invoiceDetails.invoiceDate, 'Isolated Invoice Customer', JSON.stringify(invoicePayload)]
   );
-  await pool.query(
+  for (const item of invoiceItems) await pool.query(
     `INSERT INTO customer_invoice_items(invoice_number,line_number,item_name,quantity,unit_price,line_amount,payload)
-     VALUES($1,1,$2,5,12,60,$3::jsonb)`,
-    [invoiceNumber, invoiceItem.itemName, JSON.stringify(invoiceItem)]
+     VALUES($1,$2,$3,1,12,12,$4::jsonb)`,
+    [invoiceNumber, item.lineNumber, item.itemName, JSON.stringify(item)]
   );
   const invoiceItemsResponse = await api(`/api/delivery-challans/invoice/${encodeURIComponent(invoiceNumber)}`);
-  assert(invoiceItemsResponse.status === 200 && invoiceItemsResponse.body.items?.[0]?.lineNumber === 1, 'Customer Invoice fetch returns its persisted item line');
+  assert(invoiceItemsResponse.status === 200 && invoiceItemsResponse.body.items?.length === 6 && invoiceItemsResponse.body.items?.[0]?.lineNumber === 1 && invoiceItemsResponse.body.items?.[0]?.id === 1, 'Customer Invoice fetch returns all six persisted item lines with stable fallback IDs');
   const invoiceDcPayload = {
     dcDetails: { dcNumber: invoiceDcNumber, dcDate: new Date().toISOString().slice(0, 10), dispatchDate: new Date().toISOString().slice(0, 10), modeOfTransport: 'Road', vehicleNumber: 'DCT-TEST', invoiceRef: invoiceNumber, invoiceNumberManual: invoiceNumber, termsAndConditions: 'Test terms', notes: 'Test dispatch' },
     customerDetails: { customerName: 'Isolated Invoice Customer', companyName: 'Isolated Invoice Customer', address: 'Isolated Ship To' },
-    items: [{ ...invoiceItem, invoiceLineId: 1, invoiceQuantity: 5, prevDeliveredQty: 0, remainingQty: 5, quantity: 3, amount: 36, gstAmount: 6.48 }],
-    totals: { subtotal: 36, totalGST: 6.48, grandTotal: 42.48 }, currency: 'INR', amountINR: 42.48, invoiceRef: invoiceNumber, invoiceNumberManual: invoiceNumber, storeType: 'consumables'
+    items: invoiceItems.map((item) => ({ ...item, invoiceLineId: item.lineNumber, invoiceQuantity: 1, prevDeliveredQty: 0, remainingQty: 1, quantity: 1, amount: 12, gstAmount: 2.16 })),
+    totals: { subtotal: 72, totalGST: 12.96, grandTotal: 84.96 }, currency: 'INR', amountINR: 84.96, invoiceRef: invoiceNumber, invoiceNumberManual: invoiceNumber, storeType: 'consumables'
   };
   const invoiceCreateToken = randomUUID();
   const invoiceCreated = await api('/api/delivery-challans', { method: 'POST', body: JSON.stringify({ data: invoiceDcPayload, createToken: invoiceCreateToken }) });
   assert(invoiceCreated.status === 201 && invoiceCreated.body.record.payload.invoiceNumberManual === invoiceNumber, 'Form create endpoint saves the Customer Invoice reference');
   const invoiceGet = await api(`/api/delivery-challans/${invoiceDcNumber}`);
-  assert(invoiceGet.status === 200 && invoiceGet.body.record.payload.items[0].lineNumber === 1 && invoiceGet.body.record.payload.items[0].quantity === 3, 'GET confirms invoice line and dispatch quantity persisted');
+  assert(invoiceGet.status === 200 && invoiceGet.body.record.payload.items.length === 6 && invoiceGet.body.record.payload.items.every((item) => item.quantity === 1), 'GET confirms all six invoice lines and dispatch quantity 1 persisted');
   const invoiceDb = await pool.query('SELECT dc_number,payload FROM delivery_challans WHERE dc_number=$1', [invoiceDcNumber]);
   assert(invoiceDb.rowCount === 1 && invoiceDb.rows[0].payload.customerDetails.address === 'Isolated Ship To' && invoiceDb.rows[0].payload.dcDetails.vehicleNumber === 'DCT-TEST' && invoiceDb.rows[0].payload.storeType === 'consumables', 'Database stores ship-to, transportation and store type data');
   const invoiceDuplicate = await api('/api/delivery-challans', { method: 'POST', body: JSON.stringify({ data: invoiceDcPayload, createToken: invoiceCreateToken }) });
   assert(invoiceDuplicate.status === 200 && invoiceDuplicate.body.duplicate, 'Duplicate invoice submission returns the original challan');
-  const invoiceOverDispatch = { ...invoiceDcPayload, dcDetails: { ...invoiceDcPayload.dcDetails, dcNumber: `${invoiceDcNumber}-OVER` }, items: [{ ...invoiceDcPayload.items[0], quantity: 3 }] };
+  const invoiceOverDispatch = { ...invoiceDcPayload, dcDetails: { ...invoiceDcPayload.dcDetails, dcNumber: `${invoiceDcNumber}-OVER` }, items: [{ ...invoiceDcPayload.items[0], quantity: 2 }] };
   const invoiceOverResponse = await api('/api/delivery-challans', { method: 'POST', body: JSON.stringify({ data: invoiceOverDispatch, createToken: randomUUID() }) });
   assert(invoiceOverResponse.status === 400 && /exceeds remaining invoice quantity/i.test(invoiceOverResponse.body.error), 'Invoice dispatch cannot exceed the server-calculated remaining quantity');
   assert((await api(`/api/delivery-challans/${invoiceDcNumber}-OVER`)).status === 404, 'Rejected over-dispatch does not create a challan');
+
+  invoiceBalanceNumber = `DCT-BAL-${randomUUID().slice(0, 8)}`;
+  invoiceBalanceDcNumber = `DCT-BAL-DC-${randomUUID().slice(0, 8)}`;
+  invoiceBalanceRetryNumber = `${invoiceBalanceDcNumber}-AFTER-CANCEL`;
+  invoiceBalanceSecondDcNumber = `${invoiceBalanceDcNumber}-LINE-2`;
+  invoiceBalancePendingNumber = `${invoiceBalanceDcNumber}-PENDING`;
+  const balanceInvoiceData = { invoiceDetails: { invoiceNumber: invoiceBalanceNumber, invoiceDate: new Date().toISOString().slice(0, 10) }, customerDetails: { customerName: 'Isolated Balance Customer' }, items: [{ id: 1, lineNumber: 1, itemName: 'Repeated description', itemPartNo: 'SAME-CODE', quantity: 1, unit: 'Nos' }, { id: 2, lineNumber: 2, itemName: 'Repeated description', itemPartNo: 'SAME-CODE', quantity: 1, unit: 'Nos' }] };
+  await pool.query("INSERT INTO customer_invoices(invoice_number,invoice_date,customer_name,payload,created_by,updated_by) VALUES($1,$2,$3,$4::jsonb,'integration-test','integration-test')", [invoiceBalanceNumber, balanceInvoiceData.invoiceDetails.invoiceDate, 'Isolated Balance Customer', JSON.stringify(balanceInvoiceData)]);
+  for (const line of balanceInvoiceData.items) await pool.query("INSERT INTO customer_invoice_items(invoice_number,line_number,item_name,quantity,unit_price,line_amount,payload) VALUES($1,$2,'Repeated description',1,1,1,$3::jsonb)", [invoiceBalanceNumber, line.lineNumber, JSON.stringify(line)]);
+  const balancePayload = { ...invoiceDcPayload, dcDetails: { ...invoiceDcPayload.dcDetails, dcNumber: invoiceBalanceDcNumber, invoiceRef: invoiceBalanceNumber, invoiceNumberManual: invoiceBalanceNumber }, invoiceRef: invoiceBalanceNumber, invoiceNumberManual: invoiceBalanceNumber, items: [{ ...invoiceDcPayload.items[0], lineNumber: 1, invoiceLineId: 1, quantity: 1 }] };
+  const balanceCreate = await api('/api/delivery-challans', { method: 'POST', body: JSON.stringify({ data: balancePayload, createToken: randomUUID() }) });
+  assert(balanceCreate.status === 201, 'Invoice quantity 1 with no prior dispatched challan has remaining quantity 1');
+  const balanceEdit = await api(`/api/delivery-challans/${invoiceBalanceDcNumber}`, { method: 'PUT', body: JSON.stringify({ data: balancePayload, version: 1 }) });
+  assert(balanceEdit.status === 200, 'Editing the current challan excludes it from its own previous-dispatch total');
+  const balanceDuplicate = { ...balancePayload, dcDetails: { ...balancePayload.dcDetails, dcNumber: `${invoiceBalanceDcNumber}-DUP` } };
+  const balanceDuplicateResult = await api('/api/delivery-challans', { method: 'POST', body: JSON.stringify({ data: balanceDuplicate, createToken: randomUUID() }) });
+  assert(balanceDuplicateResult.status === 400 && /remaining invoice quantity \(0\)/i.test(balanceDuplicateResult.body.error), 'A fully dispatched invoice line has remaining quantity 0');
+  const pendingLine = { ...balancePayload, dcDetails: { ...balancePayload.dcDetails, dcNumber: invoiceBalancePendingNumber, challanStatus: 'Challan Created' }, items: [{ ...balancePayload.items[0], lineNumber: 2, invoiceLineId: 2, quantity: 1 }] };
+  const pendingLineResult = await api('/api/delivery-challans', { method: 'POST', body: JSON.stringify({ data: pendingLine, createToken: randomUUID() }) });
+  const sameNameSecondLine = { ...balancePayload, dcDetails: { ...balancePayload.dcDetails, dcNumber: invoiceBalanceSecondDcNumber }, items: [{ ...balancePayload.items[0], lineNumber: 2, invoiceLineId: 2, quantity: 1 }] };
+  const secondLineResult = await api('/api/delivery-challans', { method: 'POST', body: JSON.stringify({ data: sameNameSecondLine, createToken: randomUUID() }) });
+  assert(pendingLineResult.status === 201 && secondLineResult.status === 201, 'Only dispatched rows count; invoice lines with identical descriptions and codes keep independent balances by exact line number');
+  const balanceCancelled = await api(`/api/delivery-challans/${invoiceBalanceDcNumber}`, { method: 'DELETE', body: JSON.stringify({ version: 2, reason: 'isolated invoice balance cancellation test' }) });
+  const balanceAfterCancel = { ...balancePayload, dcDetails: { ...balancePayload.dcDetails, dcNumber: invoiceBalanceRetryNumber } };
+  const balanceRecreated = await api('/api/delivery-challans', { method: 'POST', body: JSON.stringify({ data: balanceAfterCancel, createToken: randomUUID() }) });
+  assert(balanceCancelled.status === 200 && balanceRecreated.status === 201, 'Soft-cancelled challan is excluded and restores invoice line remaining quantity to 1');
   const edits = await Promise.all(['A', 'B'].map((v) => api(`/api/delivery-challans/${number}`, { method: 'PUT', body: JSON.stringify({ data: { ...payload, dcDetails: { ...payload.dcDetails, notes: v } }, version: 1 }) })));
   assert(edits.filter((r) => r.status === 200).length === 1 && edits.filter((r) => r.status === 409).length === 1, 'Concurrent edits reject the stale version');
   const row = await pool.query('SELECT version,payload FROM delivery_challans WHERE dc_number=$1', [number]);
@@ -167,11 +203,11 @@ try {
   const audits = await pool.query('SELECT action FROM delivery_challan_audit WHERE dc_number=$1', [number]);
   assert(audits.rows.some((r) => r.action === 'CREATE') && audits.rows.some((r) => r.action === 'UPDATE') && audits.rows.some((r) => r.action === 'SOFT_DELETE'), 'Create, edit and delete audit records are retained');
   requestId = `DCTREQ-${randomUUID()}`; requestNumber = `DCT-R-${Date.now()}`; finalRequestNumber = `${requestNumber}-FINAL`;
-  await pool.query("INSERT INTO module_records(storage_key,record_id,data,version,updated_at,updated_by) VALUES('productionDispatchRequests',$1,$2::jsonb,1,now(),'integration-test')", [requestId, JSON.stringify({ id: requestId, jobCardNumber, status: 'Pending', eligibleQuantity: 5, salesOrderNo: salesOrderNumber, projectId: 'DCT-PROJ', customerName: 'Isolated Test Customer', partCode: itemCode, partName: payload.items[0].itemName, audit: [] })]);
+  await pool.query("INSERT INTO module_records(storage_key,record_id,data,version,updated_at,updated_by) VALUES('productionDispatchRequests',$1,$2::jsonb,1,now(),'integration-test')", [requestId, JSON.stringify({ id: requestId, jobCardNumber, status: 'Pending', eligibleQuantity: 1, salesOrderNo: salesOrderNumber, projectId: 'DCT-PROJ', customerName: 'Isolated Test Customer', partCode: itemCode, partName: payload.items[0].itemName, audit: [] })]);
   const source = await api(`/api/delivery-challans/dispatch-requests/${requestId}/source`);
   assert(source.status === 200 && source.body.salesOrderLineNumber === 1 && source.body.salesOrder.payload.items[0].itemPartNo === itemCode, 'Store source endpoint resolves the request to its actual Sales Order item', JSON.stringify(source));
-  assert(source.body.requestRemaining === 5 && source.body.salesOrderRemaining === 18, 'Source endpoint reports current request and Sales Order balances');
-  const requestPayload = { ...payload, dcDetails: { ...payload.dcDetails, dcNumber: requestNumber, projectId: 'DCT-PROJ', challanStatus: 'Challan Created', dispatchRequestId: requestId }, dispatchRequestId: requestId };
+  assert(source.body.requestRemaining === 1 && source.body.salesOrderRemaining === 20, 'Deleted challans are excluded from Sales Order remaining quantity while Production quantity stays informational');
+  const requestPayload = { ...payload, dcDetails: { ...payload.dcDetails, dcNumber: requestNumber, projectId: 'DCT-PROJ', challanStatus: 'Challan Created', dispatchRequestId: requestId }, dispatchRequestId: requestId, items: [...payload.items, { ...payload.items[0], itemCode: 'DCT-UNRELATED', itemPartNo: 'DCT-UNRELATED', itemName: 'Unrelated invoice line', salesOrderLineNumber: 1, quantity: 7 }] };
   const linked = await api('/api/delivery-challans', { method: 'POST', body: JSON.stringify({ data: requestPayload, createToken: randomUUID() }) });
   assert(linked.status === 201, 'Dispatch-request challan reserves request in the create transaction');
   const requestRow = await pool.query("SELECT data FROM module_records WHERE storage_key='productionDispatchRequests' AND record_id=$1", [requestId]);
@@ -182,19 +218,32 @@ try {
   const confirmed = await api(`/api/delivery-challans/${requestNumber}/confirm-dispatch`, { method: 'POST', body: JSON.stringify({ version: 1 }) });
   assert(confirmed.status === 200 && confirmed.body.record.status === 'Dispatched', 'Dispatch confirmation commits through the backend');
   let finalRequest = await pool.query("SELECT data FROM module_records WHERE storage_key='productionDispatchRequests' AND record_id=$1", [requestId]);
-  assert(finalRequest.rows[0].data.status === 'Partially Dispatched' && finalRequest.rows[0].data.remainingQuantity === 3, 'Partial dispatch preserves the remaining Production request quantity');
-  const secondRequestDC = { ...requestPayload, dcDetails: { ...requestPayload.dcDetails, dcNumber: finalRequestNumber }, items: [{ ...requestPayload.items[0], quantity: 3 }] };
+  assert(finalRequest.rows[0].data.status === 'Dispatched' && finalRequest.rows[0].data.challanNumber === requestNumber, 'Request status follows the linked challan and ignores the lower Production quantity');
+  const secondRequestDC = { ...requestPayload, dispatchRequestRepeat: true, dcDetails: { ...requestPayload.dcDetails, dcNumber: finalRequestNumber }, items: [{ ...requestPayload.items[0], quantity: 3 }] };
   const secondLinked = await api('/api/delivery-challans', { method: 'POST', body: JSON.stringify({ data: secondRequestDC, createToken: randomUUID() }) });
-  assert(secondLinked.status === 201, 'A partial request can create a second Delivery Challan');
+  assert(secondLinked.status === 201, 'An explicitly requested additional challan is supported without production quantity restrictions');
   const secondConfirmed = await api(`/api/delivery-challans/${finalRequestNumber}/confirm-dispatch`, { method: 'POST', body: JSON.stringify({ version: 1 }) });
-  assert(secondConfirmed.status === 200, 'The final partial Delivery Challan can be confirmed');
+  assert(secondConfirmed.status === 200, 'The additional Delivery Challan can be confirmed');
   finalRequest = await pool.query("SELECT data FROM module_records WHERE storage_key='productionDispatchRequests' AND record_id=$1", [requestId]);
   const finalStock = await pool.query("SELECT data FROM module_records WHERE storage_key='inventoryItems' AND record_id=$1", [inventoryId]);
-  assert(finalRequest.rows[0].data.status === 'Dispatched' && finalRequest.rows[0].data.remainingQuantity === 0 && Number(finalStock.rows[0].data.currentQty) === 1, 'Full request completion and both stock deductions commit exactly once');
+  assert(finalRequest.rows[0].data.status === 'Dispatched' && finalRequest.rows[0].data.linkedChallanNumbers.length === 2 && Number(finalStock.rows[0].data.currentQty) === 1, 'Multiple explicit challans remain linked and stock deductions are based only on entered dispatch quantities');
+  directRequestId = `DCTREQ-DIRECT-${randomUUID()}`; directRequestNumber = `${number}-DIRECT`;
+  await pool.query("INSERT INTO module_records(storage_key,record_id,data,version,updated_at,updated_by) VALUES('productionDispatchRequests',$1,$2::jsonb,1,now(),'integration-test')", [directRequestId, JSON.stringify({ id: directRequestId, jobCardNumber, status: 'Pending', eligibleQuantity: 1, remainingQuantity: 1, salesOrderNo: salesOrderNumber, projectId: 'DCT-PROJ', customerName: 'Isolated Test Customer', partCode: itemCode, partName: itemName, audit: [] })]);
+  const directPayload = { ...payload, dispatchRequestId: directRequestId, dcDetails: { ...payload.dcDetails, dcNumber: directRequestNumber, projectId: 'DCT-PROJ', challanStatus: 'Dispatched', dispatchRequestId: directRequestId }, items: [{ ...payload.items[0], quantity: 1 }] };
+  const directCreated = await api('/api/delivery-challans', { method: 'POST', body: JSON.stringify({ data: directPayload, createToken: randomUUID() }) });
+  const directRequest = await pool.query("SELECT data FROM module_records WHERE storage_key='productionDispatchRequests' AND record_id=$1", [directRequestId]);
+  assert(directCreated.status === 201 && directRequest.rows[0].data.status === 'Dispatched' && directRequest.rows[0].data.challanNumber === directRequestNumber, 'A Delivery Challan saved as Dispatched completes its exactly linked request in the same create transaction');
+  cancelledRequestId = `DCTREQ-CANCEL-${randomUUID()}`; cancelledRequestNumber = `${number}-CANCEL`;
+  await pool.query("INSERT INTO module_records(storage_key,record_id,data,version,updated_at,updated_by) VALUES('productionDispatchRequests',$1,$2::jsonb,1,now(),'integration-test')", [cancelledRequestId, JSON.stringify({ id: cancelledRequestId, jobCardNumber, status: 'Pending', eligibleQuantity: 5, remainingQuantity: 5, salesOrderNo: salesOrderNumber, projectId: 'DCT-PROJ', customerName: 'Isolated Test Customer', partCode: itemCode, partName: itemName, audit: [] })]);
+  const cancelPayload = { ...payload, dispatchRequestId: cancelledRequestId, dcDetails: { ...payload.dcDetails, dcNumber: cancelledRequestNumber, projectId: 'DCT-PROJ', challanStatus: 'Challan Created', dispatchRequestId: cancelledRequestId }, items: [{ ...payload.items[0], quantity: 5 }] };
+  const cancellationChallan = await api('/api/delivery-challans', { method: 'POST', body: JSON.stringify({ data: cancelPayload, createToken: randomUUID() }) });
+  const cancelled = await api(`/api/delivery-challans/${cancelledRequestNumber}`, { method: 'DELETE', body: JSON.stringify({ version: 1, reason: 'isolated request cancellation test' }) });
+  const cancelledRequest = await pool.query("SELECT data FROM module_records WHERE storage_key='productionDispatchRequests' AND record_id=$1", [cancelledRequestId]);
+  assert(cancellationChallan.status === 201 && cancelled.status === 200 && cancelledRequest.rows[0].data.status === 'Pending' && !cancelledRequest.rows[0].data.linkedChallanNumber, 'Cancelling a linked un-dispatched challan restores the request to Pending');
   await stop(); await start();
   assert((await api(`/api/delivery-challans/${number}`)).status === 404, 'Deleted record remains absent after Express restart');
   const invoiceAfterRestart = await api(`/api/delivery-challans/${invoiceDcNumber}`);
-  assert(invoiceAfterRestart.status === 200 && invoiceAfterRestart.body.record.payload.invoiceNumberManual === invoiceNumber && invoiceAfterRestart.body.record.payload.items[0].quantity === 3, 'Invoice-linked challan and dispatch quantities remain after server refresh');
+  assert(invoiceAfterRestart.status === 200 && invoiceAfterRestart.body.record.payload.invoiceNumberManual === invoiceNumber && invoiceAfterRestart.body.record.payload.items.length === 6 && invoiceAfterRestart.body.record.payload.items.every((item) => item.quantity === 1), 'Six invoice-linked dispatch quantities remain after server refresh');
   console.log(`Delivery Challan PostgreSQL integration: ${assertions} passed, 0 failed.`);
 } catch (error) { console.error(`Delivery Challan integration failed after ${assertions}: ${error.stack || error.message}`); process.exitCode = 1; }
 finally {
@@ -206,7 +255,7 @@ finally {
     await pool.query("DELETE FROM erp_audit_log WHERE module='inventoryItems' AND record_id=$1 AND action='STOCK_OUT'", [itemCode]);
     await pool.query("DELETE FROM inventory_items WHERE item_code=$1", [itemCode]);
   }
-  for (const dcNumber of [number, requestNumber, finalRequestNumber]) {
+  for (const dcNumber of [number, requestNumber, finalRequestNumber, directRequestNumber, cancelledRequestNumber]) {
     if (!dcNumber) continue;
     await pool.query("DELETE FROM delivery_challan_items WHERE dc_number=$1", [dcNumber]);
     await pool.query("DELETE FROM delivery_challan_audit WHERE dc_number=$1", [dcNumber]);
@@ -225,7 +274,15 @@ finally {
     await pool.query('DELETE FROM customer_invoice_audit WHERE invoice_number=$1', [invoiceNumber]);
     await pool.query('DELETE FROM customer_invoices WHERE invoice_number=$1', [invoiceNumber]);
   }
+  if (invoiceBalanceNumber) {
+    await pool.query('DELETE FROM delivery_challan_items WHERE dc_number=ANY($1::text[])', [[invoiceBalanceDcNumber, invoiceBalanceRetryNumber, invoiceBalanceSecondDcNumber, invoiceBalancePendingNumber]]);
+    await pool.query('DELETE FROM delivery_challan_audit WHERE dc_number=ANY($1::text[])', [[invoiceBalanceDcNumber, invoiceBalanceRetryNumber, invoiceBalanceSecondDcNumber, invoiceBalancePendingNumber]]);
+    await pool.query('DELETE FROM delivery_challans WHERE dc_number=ANY($1::text[])', [[invoiceBalanceDcNumber, invoiceBalanceRetryNumber, invoiceBalanceSecondDcNumber, invoiceBalancePendingNumber]]);
+    await pool.query('DELETE FROM customer_invoice_items WHERE invoice_number=$1', [invoiceBalanceNumber]);
+    await pool.query('DELETE FROM customer_invoices WHERE invoice_number=$1', [invoiceBalanceNumber]);
+  }
   if (requestId) await pool.query("DELETE FROM module_records WHERE storage_key='productionDispatchRequests' AND record_id=$1", [requestId]);
+  for (const id of [directRequestId, cancelledRequestId]) if (id) await pool.query("DELETE FROM module_records WHERE storage_key='productionDispatchRequests' AND record_id=$1", [id]);
   if (jobCardNumber) await pool.query('DELETE FROM job_cards WHERE job_card_number=$1', [jobCardNumber]);
   if (salesOrderNumber) {
     await pool.query('DELETE FROM sales_order_items WHERE so_number=$1', [salesOrderNumber]);

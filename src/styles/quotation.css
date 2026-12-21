@@ -1667,6 +1667,32 @@ button {
   word-break: break-word;
 }
 
+.delivery-challan-print-sheet .doc-items-table {
+  table-layout: fixed;
+  width: 100%;
+}
+
+.delivery-challan-print-sheet .doc-items-table .th-slno { width: 4%; }
+.delivery-challan-print-sheet .doc-items-table .th-drawing { width: 11%; }
+.delivery-challan-print-sheet .doc-items-table .th-part-number { width: 13%; }
+.delivery-challan-print-sheet .doc-items-table .th-description { width: 24%; }
+.delivery-challan-print-sheet .doc-items-table .th-hsnSac { width: 8%; }
+.delivery-challan-print-sheet .doc-items-table .th-quantity { width: 8%; }
+.delivery-challan-print-sheet .doc-items-table .th-unit { width: 5%; }
+.delivery-challan-print-sheet .doc-items-table .th-unitPrice { width: 9%; }
+.delivery-challan-print-sheet .doc-items-table .th-gst { width: 7%; }
+.delivery-challan-print-sheet .doc-items-table .th-amount { width: 11%; }
+.delivery-challan-print-sheet .doc-items-table th,
+.delivery-challan-print-sheet .doc-items-table td {
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+.delivery-challan-print-sheet .doc-items-table .doc-part-number,
+.delivery-challan-print-sheet .doc-items-table .doc-item-title {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 .doc-item-sec-line {
   color: #64748b;
   font-size: 10px;
