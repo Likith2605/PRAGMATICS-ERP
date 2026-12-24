@@ -2,6 +2,7 @@ import express from 'express';
 import { getPool } from './database.js';
 import { requireAdmin, safeAuditValues } from './auth.js';
 import { getFinancialYearInfo } from '../src/utils/financialYear.js';
+import { notifyEvent } from './notificationService.js';
 
 const router = express.Router();
 const bad = (message) => Object.assign(new Error(message), { status: 400 });
@@ -228,6 +229,24 @@ router.post('/', async (req, res) => {
     const exists = await client.query('SELECT deleted_at FROM customer_invoices WHERE invoice_number=$1 FOR UPDATE', [number]);
     if (exists.rowCount) throw conflict('Invoice number already exists or is protected by deletion.');
     const row = await insert(client, req, payload, token);
+    await notifyEvent(client, req, {
+      eventKey: `customer-invoice-created:${number}`,
+      targetDepartment: 'Sales Department',
+      targetPermission: 'invoice.view',
+      sourceDepartment: 'Sales Department',
+      type: 'customer_invoice_created',
+      category: 'requests',
+      severity: 'info',
+      title: 'Customer Invoice Created',
+      message: `Customer Invoice ${number} for ${payload?.customerDetails?.customerName || payload?.customer?.customerName || 'the customer'} was created.`,
+      referenceId: number,
+      documentType: 'Customer Invoice',
+      documentNumber: number,
+      action: 'Track invoice dispatch and payment',
+      actionRequired: '',
+      navigationPath: '/customer-invoice',
+      metadata: { invoiceNumber: number, customer: payload?.customerDetails?.customerName || '', grandTotal: payload?.totals?.grandTotal ?? null, currency: payload?.currency || 'INR' }
+    });
     await client.query('COMMIT');
     res.status(201).json({ record: view(row), duplicate: false });
   } catch (error) {

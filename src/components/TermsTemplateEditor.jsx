@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { FileText } from 'lucide-react';
+import DeleteIconButton from './DeleteIconButton.jsx';
 
 /**
  * Reusable Terms & Conditions editor with a saved-template picker.
@@ -243,15 +244,13 @@ const TermsTemplateEditor = ({
         <button type="button" className="button-secondary button-small" onClick={saveAsTemplate} style={{ height: '40px', padding: '8px 16px' }}>
           Save as Template
         </button>
-        <button
+        <DeleteIconButton
           type="button"
           className="button-secondary button-small button-delete"
           onClick={deleteTemplate}
           disabled={!selectedTemplateId}
-          style={{ height: '40px', padding: '8px 16px' }}
-        >
-          Delete Template
-        </button>
+          style={{ height: '40px', width: '40px', minWidth: '40px', padding: 0 }}
+         />
       </div>
 
       <textarea

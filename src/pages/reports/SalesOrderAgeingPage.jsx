@@ -61,7 +61,6 @@ const SalesOrderAgeingPage = () => {
     <div className="page-container" style={{ padding: '20px 24px' }}>
       <ReportRegister
         title="Sales Order Status & Ageing"
-        subTitle={loading ? 'Loading sales orders and delivery challans from PostgreSQL...' : undefined}
         showPreparedBy={false}
         filename={`Sales-Order-Ageing-${new Date().toISOString().slice(0, 10)}`}
         dateField="orderDate"

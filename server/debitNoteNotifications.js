@@ -16,17 +16,25 @@ const notificationLink = (context, line) => {
 };
 
 const saveNotification = async (executor, {
-  eventKey, department, type, title, message, qcNumber, link, actorEmail
+  eventKey, department, type, title, message, qcNumber, link, actorEmail,
+  category = 'approvals', severity = 'warning', action = '', actionRequired = '', metadata = {}
 }) => executor.query(
   `INSERT INTO erp_notifications(
-     id,event_key,target_department,notification_type,title,message,reference_id,navigation_path,created_by
-   ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+     id,event_key,target_department,notification_type,title,message,reference_id,navigation_path,created_by,
+     category,severity,source_department,document_type,document_number,action,action_required,initiator_email,metadata
+   ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'Store Department','Debit Note',$7,$12,$13,$9,$14::jsonb)
    ON CONFLICT(event_key) DO UPDATE SET
      notification_type=EXCLUDED.notification_type,
      title=EXCLUDED.title,
      message=EXCLUDED.message,
-     navigation_path=EXCLUDED.navigation_path`,
-  [notificationId(eventKey), eventKey, department, type, title, message, qcNumber, link, actorEmail || '']
+     navigation_path=EXCLUDED.navigation_path,
+     category=EXCLUDED.category,
+     severity=EXCLUDED.severity,
+     action=EXCLUDED.action,
+     action_required=EXCLUDED.action_required,
+     metadata=EXCLUDED.metadata`,
+  [notificationId(eventKey), eventKey, department, type, title, message, qcNumber, link, actorEmail || '',
+    category, severity, action, actionRequired, JSON.stringify(metadata)]
 );
 
 export const reconcileDebitNoteNotifications = async (executor, {
@@ -77,7 +85,10 @@ export const reconcileDebitNoteNotifications = async (executor, {
           message: `QC ${qc.qcNumber} · PO ${qc.poNumber || '—'} · ${qc.vendor || 'Supplier'} · ${line.materialName}: ${line.rejectedQty} rejected. Link the supplier tax invoice before creating a Debit Note.`,
           qcNumber: qc.qcNumber,
           link: `/debit-notes?qc=${encodeURIComponent(qc.qcNumber)}&receiptLine=${line.receiptLineNumber}`,
-          actorEmail
+          actorEmail,
+          action: 'Link supplier tax invoice',
+          actionRequired: 'Link the supplier tax invoice before creating a Debit Note',
+          metadata: { qcNumber: qc.qcNumber, receiptLineNumber: line.receiptLineNumber, rejectedQty: line.rejectedQty, invoiceLinked: false }
         });
         updated.push({ qcNumber: qc.qcNumber, receiptLineNumber: line.receiptLineNumber, availableQty: 0, invoiceLinked: false });
         continue;
@@ -111,7 +122,10 @@ export const reconcileDebitNoteNotifications = async (executor, {
           message: `QC ${qc.qcNumber} · PO ${qc.poNumber || '—'} · ${qc.vendor || 'Supplier'} · Invoice ${qc.invoiceNumber} · ${line.materialName}: ${line.rejectedQty} rejected; ${line.remainingQty} available for a Debit Note.`,
           qcNumber: qc.qcNumber,
           link: notificationLink(qc, line),
-          actorEmail
+          actorEmail,
+          action: 'Create Debit Note',
+          actionRequired: 'Create a Debit Note for the rejected quantity',
+          metadata: { qcNumber: qc.qcNumber, invoiceNumber: qc.invoiceNumber || '', materialName: line.materialName, rejectedQty: line.rejectedQty, remainingQty: line.remainingQty }
         });
       } else {
         await executor.query(

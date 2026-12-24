@@ -4,6 +4,7 @@ import multer from 'multer';
 import { getPool } from './database.js';
 import { requireAdmin, auditSensitiveAction } from './auth.js';
 import { pushToQualityServer, uploadDrawingToQualityServer } from './qcSyncClient.js';
+import { notifyEvent } from './notificationService.js';
 import { parseCalloutText } from '../src/utils/ballooning/calloutFormat.js';
 
 const router = express.Router();
@@ -366,6 +367,26 @@ router.put('/checks/:id/complete', async (req, res) => {
       [req.params.id, result]
     );
     if (!updated.rowCount) throw notFound('Check not found');
+    const check = updated.rows[0];
+    const failed = result === 'Fail';
+    await notifyEvent(client, req, {
+      eventKey: `quality-check-completed:${req.params.id}:${result}`,
+      targetDepartment: 'Admin',
+      targetUserId: str(check.checked_by) || null,
+      sourceDepartment: 'Production Department',
+      type: failed ? 'quality_check_failed' : 'quality_check_completed',
+      category: failed ? 'alerts' : 'approvals',
+      severity: failed ? 'danger' : (result === 'Pass' ? 'success' : 'warning'),
+      title: failed ? 'Quality Check Failed' : `Quality Check ${result}`,
+      message: `Quality Check ${req.params.id} for drawing ${check.drawing_id} was completed with result ${result} (${passes} passed, ${fails} failed of ${total} measurements).`,
+      referenceId: req.params.id,
+      documentType: 'Quality Check',
+      documentNumber: req.params.id,
+      action: failed ? 'Review failed measurements' : 'Review quality result',
+      actionRequired: failed ? 'Correct non-conformance before dispatch' : '',
+      navigationPath: '/quality-checks',
+      metadata: { checkId: req.params.id, drawingId: check.drawing_id, result, passed: passes, failed: fails, total, inspector: check.inspector_name || '', checkedBy: check.checked_by || '' }
+    });
     await client.query('COMMIT');
     res.json(checkView(updated.rows[0]));
   } catch (e) {

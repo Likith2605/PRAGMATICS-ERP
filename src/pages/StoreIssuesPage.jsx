@@ -16,6 +16,7 @@ import { hasPermission } from '../utils/permissions.js';
 import NotificationsPanel from '../components/NotificationsPanel.jsx';
 import StoreAuditLogView from '../components/StoreAuditLogView.jsx';
 import EmployeeSearchSelect from '../components/EmployeeSearchSelect.jsx';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
 
 /* Material Request states a store person may issue against. Draft has not
    reached the Store yet; Fully Issued / Closed / Rejected / Cancelled have
@@ -257,7 +258,7 @@ const StoreIssuesPage = () => {
         </div>
       </div>
 
-      {loading && <p className="muted" role="status">Loading Store records from PostgreSQL…</p>}
+      {loading && <p className="muted" role="status"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></p>}
       {loadError && <p className="shortage-banner" role="alert">{loadError}</p>}
 
       <div className="tab-nav">
@@ -856,7 +857,7 @@ const IssueForm = ({ mr, inventory, inventoryBatches, busy, error, canSubmit, on
 
       <div className="template-modal-actions start-actions">
         <button type="button" className="button-primary" disabled={!canSubmit || busy || !anyIssuable} onClick={submit}>
-          {busy ? 'Processing...' : `Issue Material ${receiver ? `to ${receiver.name}` : ''}`}
+          {(busy) && <ButtonLoader />}{busy ? 'Processing' : `Issue Material ${receiver ? `to ${receiver.name}` : ''}`}
         </button>
         <button type="button" className="button-secondary" disabled={busy} onClick={onBack}>&larr; Back to Queue</button>
       </div>

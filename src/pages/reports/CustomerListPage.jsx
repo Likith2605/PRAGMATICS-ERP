@@ -136,7 +136,7 @@ const CustomerListPage = () => {
 
       <ReportRegister
         title="List of Customers"
-        subTitle={loading ? 'Loading customer orders and invoices from PostgreSQL...' : `${rows.length} customer record(s) · ${masterCount} in master directory`}
+        subTitle={loading ? undefined : `${rows.length} customer record(s) · ${masterCount} in master directory`}
         filename={`Customer-List-${new Date().toISOString().slice(0, 10)}`}
         dateFilters={false}
         landscape

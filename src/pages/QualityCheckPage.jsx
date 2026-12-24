@@ -17,6 +17,7 @@ import {
   QC_STATUS
 } from '../utils/workflowService.js';
 import { getWorkflowDocument, openWorkflowDocument, saveWorkflowDocument } from '../utils/workflowFiles.js';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
 
 const badgeClass = (status) => `status-badge st-${String(status || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}`;
 const num = (v) => Number(v) || 0;
@@ -894,7 +895,7 @@ const InspectionForm = ({ receiptNumber = '', receiptRecord = null, serverQC = n
         <div className="form-section" style={{ marginTop: '16px' }}>
           <div className="section-heading">
             <h3>Inspection images / test certificate</h3>
-            <span className="muted-text">{uploadingImages ? 'Uploading to PostgreSQL���' : `${inspectionImages.length} attachment(s)`}</span>
+            <span className="muted-text">{(uploadingImages) && <ButtonLoader />}{(uploadingImages) && <ButtonLoader />}{uploadingImages ? 'Uploading' : `${inspectionImages.length} attachment(s)`}</span>
           </div>
           <div className="section-grid">
             <div className="field-group">
@@ -987,7 +988,7 @@ const InspectionForm = ({ receiptNumber = '', receiptRecord = null, serverQC = n
 
       <div className="form-actions">
         <button type="submit" className="button-primary" disabled={uploadingImages || Boolean(ocrProgress)}>
-          {uploadingImages ? 'Uploading attachments���' : existing ? 'Update Inspection' : 'Save Inspection'}
+          {(uploadingImages) && <ButtonLoader />}{(uploadingImages) && <ButtonLoader />}{uploadingImages ? 'Uploading attachments' : existing ? 'Update Inspection' : 'Save Inspection'}
         </button>
       </div>
     </form>

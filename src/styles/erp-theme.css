@@ -266,6 +266,59 @@
 .app-shell .notification-item-message { color: var(--erp-text); }
 .app-shell .notification-item-time { color: var(--erp-muted); }
 
+/* Permission-aware notification centre: navy & white compact design */
+.app-shell .notification-dropdown { width: min(430px, calc(100vw - 24px)); border-top: 2px solid var(--erp-navy); }
+.app-shell .notification-dropdown.is-all-view { width: min(580px, calc(100vw - 24px)); }
+.app-shell .notification-dropdown.is-all-view .notification-list { max-height: min(72vh, 640px); }
+.app-shell .notification-dropdown-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; background: #fff; }
+.app-shell .notification-dropdown-head > div:first-child { display: flex; flex-direction: column; gap: 2px; }
+.app-shell .notification-total { color: var(--erp-muted); font-size: 11px; }
+.app-shell .notification-head-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.app-shell .notification-link-btn { padding: 3px 7px; color: var(--erp-navy); background: #fff; border: 1px solid var(--erp-border); border-radius: 5px; font-size: 10.5px; font-weight: 600; cursor: pointer; }
+.app-shell .notification-link-btn:hover { background: var(--erp-hover); border-color: #b9cbd5; }
+.app-shell .notification-filters { display: flex; gap: 4px; padding: 7px 10px; overflow-x: auto; background: #f8fafc; border-bottom: 1px solid var(--erp-border); }
+.app-shell .notification-filter { padding: 4px 9px; color: #475569; background: #fff; border: 1px solid #dbe4ec; border-radius: 999px; font-size: 11px; font-weight: 600; white-space: nowrap; cursor: pointer; }
+.app-shell .notification-filter.is-active { color: #fff; background: var(--erp-navy); border-color: var(--erp-navy); }
+.app-shell .notification-list { max-height: 420px; overflow-y: auto; }
+.app-shell .notification-item { position: relative; padding: 10px 13px 10px 15px; border-left: 3px solid transparent; }
+.app-shell .notification-item.is-unread { background: #f6f9fc; }
+.app-shell .notification-item.is-read { opacity: .92; }
+.app-shell .notification-item.severity-critical { border-left-color: #b91c1c; background: #fef2f2; }
+.app-shell .notification-item.severity-danger { border-left-color: #dc2626; background: #fff5f5; }
+.app-shell .notification-item.severity-warning { border-left-color: #d97706; background: #fffbeb; }
+.app-shell .notification-item.severity-success { border-left-color: #16a34a; background: #f0fdf4; }
+.app-shell .notification-item.severity-info { border-left-color: #2563eb; background: #eff6ff; }
+.app-shell .notification-item.is-unread.severity-critical { background: #fee2e2; }
+.app-shell .notification-item.is-unread.severity-danger { background: #fef2f2; }
+.app-shell .notification-item.is-unread.severity-warning { background: #fef3c7; }
+.app-shell .notification-item.is-unread.severity-success { background: #dcfce7; }
+.app-shell .notification-item.is-unread.severity-info { background: #dbeafe; }
+.app-shell .notification-item-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 3px; }
+.app-shell .notification-category-chip { display: inline-flex; padding: 1px 6px; border-radius: 999px; font-size: 9.5px; font-weight: 700; letter-spacing: .02em; color: #334155; background: #e2e8f0; }
+.app-shell .notification-category-chip.category-alerts { color: #991b1b; background: #fecaca; }
+.app-shell .notification-category-chip.category-approvals { color: #92400e; background: #fde68a; }
+.app-shell .notification-category-chip.category-transfers { color: #1e40af; background: #bfdbfe; }
+.app-shell .notification-category-chip.category-requests { color: #0f766e; background: #ccfbf1; }
+.app-shell .notification-read-state { font-size: 9.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .03em; color: #64748b; }
+.app-shell .notification-read-state.is-unread { color: var(--erp-navy); }
+.app-shell .notification-type-icon { margin-right: 5px; vertical-align: -2px; }
+.app-shell .notification-item.severity-critical .notification-type-icon,
+.app-shell .notification-item.severity-danger .notification-type-icon { color: #b91c1c; }
+.app-shell .notification-item-meta { display: flex; flex-wrap: wrap; gap: 3px 10px; margin-top: 4px; color: #475569; font-size: 10.5px; line-height: 1.35; }
+.app-shell .notification-item-meta strong { color: var(--erp-navy); font-weight: 600; }
+.app-shell .notification-item-stock { display: flex; flex-wrap: wrap; gap: 3px 9px; margin-top: 5px; padding: 5px 7px; color: #7f1d1d; background: rgba(255,255,255,.72); border: 1px solid #fecaca; border-radius: 5px; font-size: 10.5px; font-weight: 600; }
+.app-shell .notification-item-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.app-shell .notification-action-btn { min-height: 24px; padding: 2px 7px; color: var(--erp-navy); background: #fff; border: 1px solid #cbd5e1; border-radius: 5px; font-size: 10.5px; font-weight: 600; cursor: pointer; }
+.app-shell .notification-action-btn:hover { background: var(--erp-hover); }
+.app-shell .notification-badge.is-critical { background: #dc2626; box-shadow: 0 0 0 2px #fee2e2; }
+.app-shell .notification-failure-list { max-height: 150px; overflow-y: auto; border-bottom: 1px solid #fecaca; background: #fef2f2; }
+.app-shell .notification-failure-warning { display: flex; align-items: flex-start; gap: 8px; padding: 8px 12px; color: #991b1b; border-bottom: 1px solid #fecaca; font-size: 11px; }
+.app-shell .notification-failure-warning:last-child { border-bottom: 0; }
+.app-shell .notification-failure-warning > div { flex: 1 1 auto; }
+.app-shell .notification-failure-warning strong { display: block; font-size: 11.5px; }
+.app-shell .notification-failure-warning small { color: #b91c1c; }
+.app-shell .notification-error { color: #b91c1c; background: #fef2f2; }
+
 /* Typography scale adjustment: add 2pt (2.6667 CSS px) to ERP headings and labels. */
 .app-shell .brand-copy h1 { font-size: 18.6667px; }
 .app-shell .header-title h1 { font-size: 18.6667px; }

@@ -23,6 +23,7 @@ import {
 } from '../services/databaseBackupApi.js';
 import { isAdmin } from '../utils/auth.js';
 import { normalizeQuotationItem } from '../utils/quotationItems.js';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 const exportTable = (baseName, sheetName, headers, rows) => {
   const dateKeys = headers.filter(({ key, label }) => /date|timestamp/i.test(`${key} ${label}`)).map(({ key }) => key);
@@ -497,10 +498,10 @@ const BackupExportPage = () => {
         {backupNotice && <p role="status" style={{ color: '#166534' }}>{backupNotice}</p>}
         <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap', marginBottom: 16 }}>
           <button className="button-primary" disabled={!isAdmin() || Boolean(backupBusy) || !databaseBackupStatus?.storage?.healthy} onClick={handleCreatePostgresBackup}>
-            {backupBusy === 'create' ? 'Creating PostgreSQL backup...' : 'Create PostgreSQL backup'}
+            {backupBusy === 'create' ? 'Creating PostgreSQL backup' : 'Create PostgreSQL backup'}
           </button>
           <span style={{ fontSize: 12, color: '#64748b', overflowWrap: 'anywhere' }}>
-            Database identity: {databaseBackupStatus?.identityFingerprint || 'Loading...'}
+            Database identity: {databaseBackupStatus?.identityFingerprint || <span className="erp-skeleton erp-skeleton-inline" aria-hidden="true" />}
           </span>
           {databaseBackupStatus && !databaseBackupStatus.backupDirectoryConfigured && (
             <span role="alert" style={{ fontSize: 12, color: '#b91c1c' }}>
@@ -551,7 +552,7 @@ const BackupExportPage = () => {
                           {databaseBackupStatus?.restoreEnabled && (
                             <button className="button-secondary" disabled={Boolean(backupBusy)} onClick={() => handleRestorePostgresBackup(backup)}>Restore</button>
                           )}
-                          <button className="button-secondary" disabled={Boolean(backupBusy) || backup.preRestore} onClick={() => handleDeletePostgresBackup(backup)}>Delete</button>
+                          <DeleteIconButton className="button-secondary" disabled={Boolean(backupBusy) || backup.preRestore} onClick={() => handleDeletePostgresBackup(backup)} />
                         </>}
                       </div>
                     </td>

@@ -145,8 +145,9 @@ const cacheConfirmedPurchaseOrders = (records) => {
   if (typeof localStorage === 'undefined') return;
   try { localStorage.setItem('supplierPOHistory', JSON.stringify(records)); } catch { /* PostgreSQL already confirmed the write */ }
 };
-export const listPurchaseOrders = async () => {
-  const records = (await request('/purchase-orders')).records || [];
+export const listPurchaseOrders = async (options = {}) => {
+  const query = options.storeType ? `?storeType=${encodeURIComponent(options.storeType)}` : '';
+  const records = (await request(`/purchase-orders${query}`)).records || [];
   cacheConfirmedPurchaseOrders(records);
   return records;
 };

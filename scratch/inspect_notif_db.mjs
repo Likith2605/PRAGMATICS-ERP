@@ -1,0 +1,14 @@
+import 'dotenv/config';
+import { getPool, closeDatabase } from '../server/database.js';
+const p = getPool();
+const q = async (label, sql) => { try { const r = await p.query(sql); console.log('\n###', label); console.log(JSON.stringify(r.rows, null, 2).slice(0, 6000)); } catch(e) { console.log('\n###', label, 'ERR', e.message); } };
+await q('notifications cols', `SELECT column_name,data_type,is_nullable,column_default FROM information_schema.columns WHERE table_name='erp_notifications' ORDER BY ordinal_position`);
+await q('notifications sample', `SELECT * FROM erp_notifications ORDER BY created_at DESC LIMIT 5`);
+await q('notification types', `SELECT notification_type,target_department,count(*) FROM erp_notifications GROUP BY 1,2 ORDER BY 3 DESC`);
+await q('reads cols', `SELECT column_name,data_type FROM information_schema.columns WHERE table_name='erp_notification_reads' ORDER BY ordinal_position`);
+await q('tables notif', `SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND (table_name ILIKE '%notif%' OR table_name ILIKE '%department%' OR table_name ILIKE '%role%') ORDER BY 1`);
+await q('departments', `SELECT * FROM departments LIMIT 20`);
+await q('employees sample', `SELECT employee_id,name,department,role,role_key,email,active,department_assignments FROM employees LIMIT 12`);
+await q('sessions cols', `SELECT column_name,data_type FROM information_schema.columns WHERE table_name='erp_sessions' ORDER BY ordinal_position`);
+await q('migrations last', `SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 8`);
+await closeDatabase();

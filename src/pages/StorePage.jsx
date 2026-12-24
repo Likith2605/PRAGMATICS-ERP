@@ -17,6 +17,7 @@ import AddableSelect from '../components/AddableSelect.jsx';
 import { listMasters } from '../services/masterApi.js';
 import { hasPermission } from '../utils/permissions.js';
 import { isAdmin } from '../utils/auth.js';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 const todayStr = () => new Date().toISOString().slice(0, 10);
 
@@ -504,7 +505,7 @@ const StorePage = ({ embeddedTab = '' } = {}) => {
       >
         Issue
       </button>
-      {isAdmin() && <button
+      {isAdmin() && <DeleteIconButton
         className="button-small"
         onClick={() => {
           setItemActionNotification(null);
@@ -512,9 +513,7 @@ const StorePage = ({ embeddedTab = '' } = {}) => {
         }}
         title="Delete this unused item"
         style={{ color: '#b91c1c', borderColor: '#fecaca' }}
-      >
-        Delete
-      </button>}
+       />}
     </div>
   );
 
@@ -1187,15 +1186,13 @@ const StorePage = ({ embeddedTab = '' } = {}) => {
               >
                 Cancel
               </button>
-              <button
+              <DeleteIconButton
                 type="button"
                 className="button-primary"
                 onClick={handleConfirmDeleteItem}
                 disabled={isDeletingItem}
                 style={{ background: '#b91c1c', borderColor: '#b91c1c' }}
-              >
-                Delete
-              </button>
+               />
             </div>
           </div>
         </div>

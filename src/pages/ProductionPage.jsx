@@ -53,6 +53,7 @@ import {
   ACK_STATUS,
   getProductionAckSummary
 } from '../utils/materialAckService.js';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 const useProductionAckSummary = () => {
   const [rows, setRows] = useState([]);
@@ -1401,9 +1402,9 @@ const ProductionPage = () => {
         </div>
       </div>
 
-      {loading && <div className="form-error" style={{ marginBottom: '12px' }}>Loading production data from PostgreSQL…</div>}
+      {loading && <div role="status" aria-label="Loading" style={{ marginBottom: '12px' }}><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div>}
       {loadError && <div className="form-error" style={{ marginBottom: '12px' }}>{loadError}</div>}
-      {routeJobCardNumber && detailLoading && <div role="status" style={{ marginBottom: '12px' }}>Loading Job Card {routeJobCardNumber} from PostgreSQL…</div>}
+      {routeJobCardNumber && detailLoading && <div role="status" style={{ marginBottom: '12px' }}><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div>}
       {routeJobCardNumber && detailError && (
         <div role="alert" className="form-error" data-testid="job-card-detail-error" style={{ marginBottom: '12px' }}>
           <div>Could not load Job Card {routeJobCardNumber}: {detailError}</div>
@@ -2306,15 +2307,13 @@ const ProductionPage = () => {
                         </td>
                         {!isEmployeeView && (
                         <td className="text-center">
-                          <button
+                          <DeleteIconButton
                             type="button"
                             className="button-small"
                             style={{ color: '#b91c1c', borderColor: '#fecaca', padding: '2px 8px', height: '26px' }}
                             onClick={() => handleDeleteProcess(idx)}
                             title="Delete process row"
-                          >
-                            Delete
-                          </button>
+                           />
                         </td>
                         )}
                       </tr>

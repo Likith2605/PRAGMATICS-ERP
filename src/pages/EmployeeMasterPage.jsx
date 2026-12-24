@@ -7,6 +7,9 @@ import {
 } from '../services/departmentRoleCatalogApi.js';
 import { listEmployees, listEmployeeProfiles, createEmployee, updateEmployee, deleteEmployee, restoreEmployee } from '../services/employeeApi.js';
 import { stableDepartmentId, stableRoleId } from '../../shared/roleIdentity.js';
+import { TableSkeletonRows } from '../components/loading/TableSkeleton.jsx';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 const EMPTY_FORM = {
   name: '',
@@ -553,7 +556,7 @@ const EmployeeMasterPage = () => {
   const profileStatusFor = (employee) => {
     if (isServerAdminRecord(employee)) return 'Not applicable';
     const profile = profileFor(employee);
-    if (profilesLoading) return 'Checking…';
+    if (profilesLoading) return '—';
     if (profileError && !profile) return 'Status unavailable';
     return profile?.hasProfile ? 'Profile Added' : 'Profile Not Added';
   };
@@ -591,7 +594,7 @@ const EmployeeMasterPage = () => {
         )}
         {deleteNotice && <div className={deleteNotice.type === 'success' ? 'employee-delete-notice success' : 'employee-delete-notice error'} role="status">{deleteNotice.message}</div>}
         {profileError && <div className="form-error" role="alert">{profileError} <button type="button" className="button-secondary button-small" onClick={refreshProfiles}>Retry</button></div>}
-        {employeeLoading && <div className="muted-text" role="status">Loading employees from PostgreSQL…</div>}
+        {employeeLoading && <div className="muted-text" role="status"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div>}
         {employeeError && <div className="form-error" role="alert">{employeeError} <button type="button" className="button-secondary button-small" onClick={() => refresh().catch((error) => setEmployeeError(error.message))}>Retry</button></div>}
 
         <input
@@ -617,7 +620,7 @@ const EmployeeMasterPage = () => {
             </thead>
             <tbody>
               {employeeLoading ? (
-                <tr><td colSpan={admin ? 7 : 5} className="no-history-row">Loading employees…</td></tr>
+                <TableSkeletonRows columns={admin ? 7 : 5} rows={6} />
               ) : filtered.length === 0 ? (
                 <tr>
                   <td colSpan={admin ? 7 : 5} className="no-history-row">{employeeError ? 'Employee data is unavailable.' : 'No employees found.'}</td>
@@ -664,7 +667,7 @@ const EmployeeMasterPage = () => {
                               <button type="button" className="button-secondary button-small" onClick={() => toggleActive(emp)}>
                                 {emp.active === false ? 'Activate' : 'Deactivate'}
                               </button>
-                              <button type="button" className="button-secondary button-small" onClick={() => handleDelete(emp)} disabled={deleteSaving || Boolean(deleteConfirmation)}>Delete</button>
+                              <DeleteIconButton type="button" className="button-secondary button-small" onClick={() => handleDelete(emp)} disabled={deleteSaving || Boolean(deleteConfirmation)} />
                             </>}
                         </div>
                       </td>
@@ -706,7 +709,7 @@ const EmployeeMasterPage = () => {
               </div>
               <div className="form-field form-field--wide">
                 <div className="employee-assignment-heading"><label>Department Assignments and Roles *</label>{admin && <button type="button" className="button-secondary button-small" onClick={() => openMasterDialog('department')}>+ Add Department</button>}</div>
-                {catalogLoading && <div className="muted-text" role="status">Loading department and role catalogs from PostgreSQL…</div>}
+                {catalogLoading && <div className="muted-text" role="status"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div>}
                 {catalogError && <div className="form-error" role="alert">{catalogError} <button type="button" className="button-secondary button-small" onClick={() => refreshMasterCatalogs().catch(() => {})}>Retry</button></div>}
                 {admin && (
                   <button
@@ -732,9 +735,9 @@ const EmployeeMasterPage = () => {
                         </select>
                         {admin && <button type="button" className="button-secondary button-small" disabled={catalogLoading || Boolean(departmentRecord?.active === false || departmentRecord?.deletedAt)} title={departmentRecord?.active === false || departmentRecord?.deletedAt ? 'Activate or restore this department before adding roles' : ''} onClick={() => openMasterDialog('role', department)}>+ Add Role</button>}
                         {admin && assignment.role && <button type="button" className="button-secondary button-small" onClick={() => openPermissionEditor(department, assignment.role)}>Permissions</button>}
-                        {admin && (roleCatalog[department] || []).some((item) => item.name === assignment.role && item.active !== false && !item.deletedAt) && <button type="button" className="employee-delete-icon" aria-label={`Delete ${assignment.role} role`} title="Delete Role" disabled={deleteSaving || Boolean(deleteConfirmation)} onClick={() => requestRoleDeletion(department, assignment.role)}>&times;</button>}
+                        {admin && (roleCatalog[department] || []).some((item) => item.name === assignment.role && item.active !== false && !item.deletedAt) && <DeleteIconButton type="button" className="employee-delete-icon" aria-label={`Delete ${assignment.role} role`} title="Delete Role" disabled={deleteSaving || Boolean(deleteConfirmation)} onClick={() => requestRoleDeletion(department, assignment.role)} />}
                       </div>}
-                      {admin && !EMPLOYEE_DEPARTMENTS.includes(department) && <button type="button" className="employee-delete-icon employee-delete-department" aria-label={`Delete ${department} department`} title="Delete Department" disabled={deleteSaving || Boolean(deleteConfirmation)} onClick={() => requestDepartmentDeletion(department)}>&times;</button>}
+                      {admin && !EMPLOYEE_DEPARTMENTS.includes(department) && <DeleteIconButton type="button" className="employee-delete-icon employee-delete-department" aria-label={`Delete ${department} department`} title="Delete Department" disabled={deleteSaving || Boolean(deleteConfirmation)} onClick={() => requestDepartmentDeletion(department)} />}
                     </div>;
                   })}
                 </div>
@@ -855,7 +858,7 @@ const EmployeeMasterPage = () => {
           <div className="template-modal-header"><h3>{masterDialog.kind === 'department' ? 'Add Department' : `Add Role · ${masterDialog.department}`}</h3><button type="button" className="template-modal-close" onClick={() => setMasterDialog(null)} aria-label="Close">×</button></div>
           <label className="form-field"><span>{masterDialog.kind === 'department' ? 'Department' : 'Role'} Name *</span><input autoFocus value={masterForm.name} onChange={(event) => setMasterForm({ ...masterForm, name: event.target.value })} /></label>
           {masterError && <div className="form-error">{masterError}</div>}
-          <div className="template-modal-actions"><button type="button" className="button-secondary" disabled={masterSaving} onClick={() => setMasterDialog(null)}>Cancel</button><button type="submit" className="button-primary" disabled={masterSaving}>{masterSaving ? 'Saving…' : `Save ${masterDialog.kind === 'department' ? 'Department' : 'Role'}`}</button></div>
+          <div className="template-modal-actions"><button type="button" className="button-secondary" disabled={masterSaving} onClick={() => setMasterDialog(null)}>Cancel</button><button type="submit" className="button-primary" disabled={masterSaving}>{(masterSaving) && <ButtonLoader />}{masterSaving ? 'Saving' : `Save ${masterDialog.kind === 'department' ? 'Department' : 'Role'}`}</button></div>
         </form>
       </div>}
       {permissionDialog && <div className="template-modal-backdrop employee-master-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !permissionSaving) setPermissionDialog(null); }}>
@@ -866,7 +869,7 @@ const EmployeeMasterPage = () => {
             {ALL_PERMISSION_KEYS.map((permission) => <label key={permission}><input type="checkbox" checked={permissionSelection.includes(permission)} onChange={(event) => setPermissionSelection((current) => event.target.checked ? [...current, permission] : current.filter((item) => item !== permission))} /> <code>{permission}</code></label>)}
           </div>
           {permissionError && <div className="form-error" role="alert">{permissionError}</div>}
-          <div className="template-modal-actions"><button type="button" className="button-secondary" disabled={permissionSaving} onClick={() => setPermissionDialog(null)}>Cancel</button><button type="button" className="button-primary" disabled={permissionSaving || !permissionDialog.departmentId || !permissionDialog.roleId} onClick={persistRolePermissions}>{permissionSaving ? 'Saving…' : 'Save Permissions'}</button></div>
+          <div className="template-modal-actions"><button type="button" className="button-secondary" disabled={permissionSaving} onClick={() => setPermissionDialog(null)}>Cancel</button><button type="button" className="button-primary" disabled={permissionSaving || !permissionDialog.departmentId || !permissionDialog.roleId} onClick={persistRolePermissions}>{(permissionSaving) && <ButtonLoader />}{permissionSaving ? 'Saving' : 'Save Permissions'}</button></div>
         </div>
       </div>}
       {deleteConfirmation && <div className="template-modal-backdrop employee-delete-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) closeDeleteConfirmation(); }}>
@@ -878,7 +881,7 @@ const EmployeeMasterPage = () => {
           <div className="template-modal-actions employee-delete-confirmation-actions">
             <button type="button" className="button-secondary" onClick={closeDeleteConfirmation} disabled={deleteSaving}>Cancel</button>
             {deleteCanDeactivate && <button type="button" className="button-secondary" onClick={deactivateBlockedDepartment} disabled={deleteSaving}>Deactivate Instead</button>}
-            <button type="button" className="button-primary" onClick={confirmCatalogDeletion} disabled={deleteSaving || deleteBlocked}>{deleteSaving ? 'Deleting…' : deleteConfirmation.kind === 'employee' ? 'Delete Employee' : 'Delete'}</button>
+            <DeleteIconButton busy={deleteSaving} label={deleteConfirmation.kind === 'employee' ? 'Delete Employee' : 'Delete'} className="button-primary" onClick={confirmCatalogDeletion} disabled={deleteSaving || deleteBlocked} style={{ width: 38, height: 38, minWidth: 38 }} />
           </div>
         </div>
       </div>}

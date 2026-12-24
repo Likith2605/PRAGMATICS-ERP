@@ -312,6 +312,71 @@
   min-width: 180px;
 }
 
+.app-shell .consumables-store-page .consumables-outward-lines {
+  min-width: 980px;
+}
+
+.app-shell .consumables-store-page .consumables-outward-lines input[type="search"] {
+  min-width: 200px;
+  width: 100%;
+}
+
+.app-shell .consumables-store-page .consumables-outward-filters {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.app-shell .consumables-store-page .consumables-outward-filters > input[type="search"] {
+  flex: 1 1 240px;
+}
+
+.app-shell .consumables-store-page .consumables-outward-filters label {
+  display: grid;
+  gap: 4px;
+}
+
+.app-shell .consumables-store-page .import-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: grid;
+  align-content: start;
+  justify-items: center;
+  gap: 0;
+  overflow: auto;
+  padding: clamp(16px, 5vh, 48px) 14px;
+  background: rgba(15, 23, 42, .55);
+}
+
+.app-shell .consumables-store-page .import-modal-header,
+.app-shell .consumables-store-page .import-modal-body {
+  width: min(960px, 100%);
+  padding: 16px 20px;
+  background: var(--erp-surface, #fff);
+}
+
+.app-shell .consumables-store-page .import-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-radius: 12px 12px 0 0;
+  border-bottom: 1px solid var(--erp-border, #d9e1e8);
+}
+
+.app-shell .consumables-store-page .import-modal-header h3 { margin: 0; }
+.app-shell .consumables-store-page .import-modal-body { border-radius: 0 0 12px 12px; }
+.app-shell .consumables-store-page .import-modal-body .table-responsive { max-height: 45vh; margin: 12px 0; }
+.app-shell .consumables-store-page .import-modal-body .consumables-form-actions { margin-top: 12px; }
+
+@media (max-width: 640px) {
+  .app-shell .consumables-store-page .import-modal-header,
+  .app-shell .consumables-store-page .import-modal-body { padding: 12px; }
+  .app-shell .consumables-store-page .inventory-action-buttons { flex-wrap: wrap; }
+}
+
 .app-shell .consumables-store-page .inventory-code {
   font-weight: 500;
   color: var(--erp-navy);
@@ -1233,4 +1298,71 @@
 
 @page {
   margin: 12mm;
+}
+
+.app-shell .consumables-store-page .inventory-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.app-shell .consumables-store-page .inventory-import-preview {
+  margin-top: 16px;
+  padding: 16px;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  background: #f8fafc;
+}
+
+.app-shell .consumables-store-page .inventory-alert-banner {
+  margin: 12px 0;
+}
+
+@media (max-width: 760px) {
+  .app-shell .consumables-store-page .inventory-actions {
+    justify-content: flex-start;
+    width: 100%;
+  }
+}
+
+.app-shell .consumables-store-page .consumables-adjustment-form {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  align-items: end;
+  gap: 12px;
+}
+
+.app-shell .consumables-store-page .consumables-adjustment-form > label {
+  min-width: 0;
+}
+
+.app-shell .consumables-store-page .consumables-adjustment-form .consumables-form-actions {
+  justify-content: flex-end;
+  margin-top: 2px;
+}
+
+@media (max-width: 1180px) {
+  .app-shell .consumables-store-page .consumables-adjustment-form {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 900px) {
+  .app-shell .consumables-store-page .consumables-adjustment-form {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .app-shell .consumables-store-page .consumables-adjustment-form {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+}
+
+@media (max-width: 460px) {
+  .app-shell .consumables-store-page .consumables-adjustment-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

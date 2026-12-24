@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Download, Eye, Paperclip, Pencil, Plus, Trash2 } from 'lucide-react';
+import { Download, Eye, Paperclip, Pencil, Plus } from 'lucide-react';
 import { getCurrentUserInfo, isAdmin } from '../utils/permissions.js';
 import {
   deleteITAsset,
@@ -11,6 +11,8 @@ import {
   saveITAsset
 } from '../services/vyavasthaITAssetApi.js';
 import './vyavastha-it-assets.css';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 const emptyAsset = () => ({
   name: '',
@@ -298,7 +300,7 @@ const VyavasthaITAssetsPage = () => {
             {departments.map((department) => <option key={department.id || department.name} value={department.name}>{department.name}</option>)}
           </select>
         </div>
-        {loading ? <p className="muted-text" role="status">Loading IT assets...</p> : records.length === 0 ? (
+        {loading ? <p className="muted-text" role="status"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></p> : records.length === 0 ? (
           <div className="vy-it-empty">No IT assets found.</div>
         ) : (
           <div className="vy-it-table-wrapper">
@@ -315,7 +317,7 @@ const VyavasthaITAssetsPage = () => {
                   <td><div className="vy-it-actions">
                     <button type="button" className="button" aria-label={`View ${record.name}`} disabled={working} onClick={() => loadAssetDetails(record, 'view')}><Eye size={15} /> View</button>
                     {canManage && <button type="button" className="button" aria-label={`Edit ${record.name}`} disabled={working} onClick={() => loadAssetDetails(record, 'form')}><Pencil size={15} /> Edit</button>}
-                    {admin && <button type="button" className="button vy-it-delete" aria-label={`Delete ${record.name}`} disabled={working} onClick={() => deleteAsset(record)}><Trash2 size={15} /> Delete</button>}
+                    {admin && <DeleteIconButton type="button" className="button vy-it-delete" aria-label={`Delete ${record.name}`} disabled={working} onClick={() => deleteAsset(record)} />}
                   </div></td>
                 </tr>
               ))}</tbody>
@@ -378,10 +380,10 @@ const VyavasthaITAssetsPage = () => {
                 {draft.customFields.map((field) => <div className="vy-it-custom-row" key={field.id}>
                   <input aria-label="Custom field name" maxLength="120" placeholder="Field name" value={field.name} onChange={(event) => updateCustomField(field.id, 'name', event.target.value)} />
                   <input aria-label="Custom field value" maxLength="4000" placeholder="Field value" value={field.value} onChange={(event) => updateCustomField(field.id, 'value', event.target.value)} />
-                  <button type="button" className="button vy-it-delete" aria-label="Delete custom field" onClick={() => removeCustomField(field.id)}><Trash2 size={15} /></button>
+                  <DeleteIconButton type="button" className="button vy-it-delete" label="Delete custom field" onClick={() => removeCustomField(field.id)} />
                 </div>)}
               </section>
-              <div className="vy-it-form-footer"><button type="button" className="button vy-it-close" onClick={closeDialog}>Close</button><button type="submit" className="button-primary" disabled={working}>{working ? 'Saving...' : assetId ? 'Save Changes' : 'Create IT Asset'}</button></div>
+              <div className="vy-it-form-footer"><button type="button" className="button vy-it-close" onClick={closeDialog}>Close</button><button type="submit" className="button-primary" disabled={working}>{(working) && <ButtonLoader />}{working ? 'Saving' : assetId ? 'Save Changes' : 'Create IT Asset'}</button></div>
             </form>
           </div>
         </div>

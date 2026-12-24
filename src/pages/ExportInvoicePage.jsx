@@ -17,6 +17,7 @@ import { listExportInvoicesApi, getExportInvoiceApi, reserveExportInvoiceNumber,
 import { listSalesOrders } from '../services/salesOrderApi.js';
 import { listCustomerInvoices } from '../services/customerInvoiceApi.js';
 import { formatCustomerPhone } from '../../shared/customerPhone.js';
+import { TableSkeletonRows } from '../components/loading/TableSkeleton.jsx';
 import { CURRENCIES, getCurrency, isForeignCurrency } from '../utils/currency.js';
 import {
   buildExportProjectOptions,
@@ -139,6 +140,7 @@ const ExportInvoicePage = () => {
   const [form, setForm] = useState(blankForm);
   const [versions, setVersions] = useState({});
   const [loadError, setLoadError] = useState('');
+  const [listLoading, setListLoading] = useState(true);
   const [projectOptions, setProjectOptions] = useState([]);
   const [customerInvoices, setCustomerInvoices] = useState([]);
   const [projectId, setProjectId] = useState('');
@@ -150,8 +152,8 @@ const ExportInvoicePage = () => {
 
   useEffect(() => {
     let active = true;
-    listExportInvoicesApi().then((rows) => { if (active) { setList(rows); setVersions(Object.fromEntries(rows.map((row) => [row.reference, row.version]))); setLoadError(''); } })
-      .catch((error) => { if (active) setLoadError(`Could not load Export Invoices from PostgreSQL: ${error.message}`); });
+    listExportInvoicesApi().then((rows) => { if (active) { setList(rows); setVersions(Object.fromEntries(rows.map((row) => [row.reference, row.version]))); setLoadError(''); setListLoading(false); } })
+      .catch((error) => { if (active) { setLoadError(`Could not load Export Invoices from PostgreSQL: ${error.message}`); setListLoading(false); } });
     return () => { active = false; };
   }, []);
 
@@ -594,7 +596,9 @@ const ExportInvoicePage = () => {
               </tr>
             </thead>
             <tbody>
-              {list.length === 0 && !loadError && (
+              {listLoading ? (
+                <TableSkeletonRows columns={6} rows={6} />
+              ) : list.length === 0 && !loadError && (
                 <tr>
                   <td colSpan={6} style={{ textAlign: 'center', padding: '18px', color: '#64748b' }}>
                     No export invoices yet. Click "New Export Invoice" to create one.

@@ -1,180 +1,191 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
-  getConsumablesPurchaseOrderLines,
-  listConsumablesMovements,
+  Boxes, CircleAlert, ClipboardList, FileClock, PackageCheck,
+  PackageOpen, RefreshCw, TrendingDown, Truck
+} from 'lucide-react';
+import {
+  countConsumablesMovementsToday,
+  listConsumablesInwardPurchaseRequests,
   listConsumablesOutwardDocuments,
-  listConsumablesPurchaseOrders,
-  listConsumablesReorderAlerts,
   listConsumablesRequests,
   listConsumablesStock
 } from '../services/consumablesApi.js';
-import './consumables-store.css';
+import './consumables-store-dashboard.css';
 
-const statusClass = (status) => `status-badge st-${String(status || 'draft')
-  .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}`;
-
-const sourceLoaders = {
-  stock: listConsumablesStock,
-  requests: listConsumablesRequests,
-  reorder: listConsumablesReorderAlerts,
-  movements: listConsumablesMovements,
-  outwards: listConsumablesOutwardDocuments,
-  purchaseOrders: listConsumablesPurchaseOrders
+const initialSources = {
+  stock: null,
+  requests: null,
+  approvedRequests: null,
+  movementsToday: null,
+  outwards: null
 };
 
+const numeric = (value) => Number.isFinite(Number(value)) ? Number(value) : 0;
+
+const ConsumablesMetric = ({ icon: Icon, label, value }) => (
+  <article className="consumables-dashboard-metric">
+    <div className="consumables-dashboard-metric-heading">
+      <span>{label}</span>
+      <Icon size={18} strokeWidth={1.8} aria-hidden="true" />
+    </div>
+    <strong className="consumables-dashboard-metric-value">
+      {value === null ? '—' : typeof value === 'number' ? value.toLocaleString(undefined, { maximumFractionDigits: 2 }) : value}
+    </strong>
+  </article>
+);
+
 const ConsumablesStoreDashboardPage = () => {
-  const [sources, setSources] = useState({});
+  const [sources, setSources] = useState(initialSources);
   const [errors, setErrors] = useState({});
   const [loading, setLoading] = useState(true);
+  const [refreshTick, setRefreshTick] = useState(0);
+
+  const refresh = useCallback(() => setRefreshTick((tick) => tick + 1), []);
 
   useEffect(() => {
     let active = true;
-    Promise.all(Object.entries(sourceLoaders).map(async ([key, load]) => {
+    setLoading(true);
+    setErrors({});
+    const loaders = {
+      stock: listConsumablesStock,
+      requests: listConsumablesRequests,
+      approvedRequests: listConsumablesInwardPurchaseRequests,
+      movementsToday: countConsumablesMovementsToday,
+      outwards: listConsumablesOutwardDocuments
+    };
+    Promise.all(Object.entries(loaders).map(async ([key, load]) => {
       try {
         const value = await load();
-        if (active) setSources((previous) => ({ ...previous, [key]: value }));
+        if (active) setSources((current) => ({
+          ...current,
+          [key]: key === 'movementsToday'
+            ? numeric(value)
+            : Array.isArray(value) ? value : []
+        }));
       } catch (error) {
-        if (active) setErrors((previous) => ({ ...previous, [key]: error.message }));
+        if (active) {
+          setSources((current) => ({ ...current, [key]: null }));
+          setErrors((current) => ({ ...current, [key]: error?.message || 'Request failed.' }));
+        }
       }
-    })).finally(() => {
-      if (active) setLoading(false);
-    });
+    })).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, []);
+  }, [refreshTick]);
 
   useEffect(() => {
-    const orders = sources.purchaseOrders;
-    if (!orders) return undefined;
-    let active = true;
-    Promise.all(orders.map(async (order) => {
-      try {
-        const record = await getConsumablesPurchaseOrderLines(order.poNumber);
-        return (record.items || []).some((line) => Number(line.outstanding) > 0);
-      } catch (error) {
-        if (active) setErrors((previous) => ({ ...previous, purchaseOrderLines: error.message }));
-        return null;
-      }
-    })).then((pending) => {
-      if (active) setSources((previous) => ({
-        ...previous,
-        pendingInwards: pending.filter((value) => value === true).length
-      }));
-    });
-    return () => { active = false; };
-  }, [sources.purchaseOrders]);
+    window.addEventListener('focus', refresh);
+    return () => window.removeEventListener('focus', refresh);
+  }, [refresh]);
 
   const metrics = useMemo(() => {
-    const stock = sources.stock || [];
-    const requests = sources.requests || [];
-    const reorder = sources.reorder || [];
-    const outwards = sources.outwards || [];
-    const movements = sources.movements || [];
-    const numeric = (value) => Number.isFinite(Number(value)) ? Number(value) : 0;
-    return {
-      itemCount: sources.stock ? stock.length : null,
-      available: sources.stock ? stock.reduce((total, item) => total + numeric(item.quantity), 0) : null,
-      lowStock: sources.reorder ? reorder.length : null,
-      pendingRequests: sources.requests ? requests.filter((request) =>
-        !['COMPLETED', 'REJECTED', 'CANCELLED'].includes(String(request.status || '').toUpperCase())
-      ).length : null,
-      pendingInwards: sources.pendingInwards ?? null,
-      pendingOutwards: sources.outwards ? outwards.filter((document) =>
-        String(document.acknowledgement_status || '').toUpperCase() === 'PENDING'
-      ).length : null,
-      recentMovements: movements.slice(0, 6),
-      lowStockRows: reorder.slice(0, 6),
-      pendingRequestRows: requests.filter((request) =>
-        !['COMPLETED', 'REJECTED', 'CANCELLED'].includes(String(request.status || '').toUpperCase())
-      ).slice(0, 6)
-    };
+    const stock = Array.isArray(sources.stock) ? sources.stock : [];
+    const requests = Array.isArray(sources.requests) ? sources.requests : [];
+    const approvedRequests = Array.isArray(sources.approvedRequests) ? sources.approvedRequests : [];
+    const outwards = Array.isArray(sources.outwards) ? sources.outwards : [];
+    const needsApproval = (request) =>
+      String(request?.status || '') === 'Pending Approval' ||
+      (Array.isArray(request?.items) && request.items.some((item) =>
+        String(item?.status || item?.approvalStatus || 'Pending Approval') === 'Pending Approval'
+      ));
+    const hasOutstandingInward = (request) =>
+      Array.isArray(request?.items) && request.items.some((item) => {
+        const status = String(item?.status || 'Approved');
+        if (!['Approved', 'Partially Approved'].includes(status)) return false;
+        const approved = numeric(item?.approvedQty ?? item?.quantity ?? item?.qty);
+        const received = numeric(item?.receivedQty ?? item?.quantityReceived);
+        return approved - received > 0.00005;
+      });
+    const available = (item) => numeric(item?.available_qty ?? item?.availableQty ?? item?.quantity);
+    const alertLevel = (item) => Math.max(numeric(item?.minimum_quantity ?? item?.minimumQuantity), numeric(item?.reorder_level ?? item?.effective_reorder_level));
+
+    return [
+      { label: 'Consumable Items', icon: Boxes, value: sources.stock === null ? null : stock.length },
+      { label: 'Available Stock Units', icon: PackageOpen, value: sources.stock === null ? null : stock.reduce((sum, item) => sum + available(item), 0) },
+      { label: 'Low Stock Items', icon: TrendingDown, value: sources.stock === null ? null : stock.filter((item) => alertLevel(item) > 0 && available(item) > 0 && available(item) <= alertLevel(item)).length },
+      { label: 'Out of Stock Items', icon: CircleAlert, value: sources.stock === null ? null : stock.filter((item) => available(item) <= 0).length },
+      { label: 'Pending Purchase Requests', icon: FileClock, value: sources.requests === null ? null : requests.filter(needsApproval).length },
+      { label: 'Approved Requests Awaiting Inward', icon: PackageCheck, value: sources.approvedRequests === null ? null : approvedRequests.filter(hasOutstandingInward).length },
+      { label: 'Pending Outward Acknowledgements', icon: ClipboardList, value: sources.outwards === null ? null : outwards.filter((document) => String(document?.acknowledgement_status || '').toUpperCase() === 'PENDING').length },
+      { label: 'Stock Movements Today', icon: Truck, value: sources.movementsToday }
+    ];
   }, [sources]);
 
-  const value = (metric) => metric === null
-    ? (loading ? 'Loading…' : 'Unavailable')
-    : metric;
+  const replenishmentItems = useMemo(() => {
+    const stock = Array.isArray(sources.stock) ? sources.stock : [];
+    const availableOf = (item) => numeric(item?.available_qty ?? item?.availableQty ?? item?.quantity);
+    const levelOf = (item) => Math.max(numeric(item?.minimum_quantity), numeric(item?.reorder_level ?? item?.effective_reorder_level));
+    return stock
+      .filter((item) => levelOf(item) > 0 && availableOf(item) <= levelOf(item))
+      .sort((a, b) => {
+        const shortage = (item) => levelOf(item) - availableOf(item);
+        return shortage(b) - shortage(a);
+      });
+  }, [sources.stock]);
 
   return (
-    <section className="page-section store-module-page consumables-store-page">
-      <div className="page-header">
+    <section className="page-section store-module-page consumables-store-page consumables-dashboard-page">
+      <div className="page-header consumables-dashboard-header">
         <div>
           <p className="page-eyebrow">Store · Consumables Store</p>
           <h1>Consumables Store Dashboard</h1>
-          <p>Live stock, purchase requests, inward/outward activity and movements from Consumables APIs.</p>
+        </div>
+        <div className="consumables-dashboard-actions">
+          <Link className="secondary-button" to="/store/consumables/requests">Requests</Link>
+          <Link className="secondary-button" to="/store/consumables/reorder-alerts">Reorder Alerts</Link>
+          <Link className="secondary-button" to="/store/consumables/movements">Movements</Link>
+          <button type="button" className="secondary-button consumables-dashboard-refresh" onClick={refresh} disabled={loading}>
+            <RefreshCw size={15} aria-hidden="true" />Refresh
+          </button>
         </div>
       </div>
       {Object.keys(errors).length > 0 && (
-        <div className="form-error" role="alert">
-          <strong>Some Consumables Store data could not be loaded.</strong>
+        <div className="form-error consumables-dashboard-error" role="alert">
+          <strong>Some Consumables Store counts could not be loaded from PostgreSQL.</strong>
           <ul>{Object.entries(errors).map(([key, message]) => <li key={key}>{key}: {message}</li>)}</ul>
         </div>
       )}
-      <div className="store-summary-grid">
-        <article className="store-summary-card"><span>Consumable items</span><strong>{value(metrics.itemCount)}</strong></article>
-        <article className="store-summary-card"><span>Available stock units</span><strong>{value(metrics.available)}</strong></article>
-        <article className="store-summary-card"><span>Low-stock items</span><strong>{value(metrics.lowStock)}</strong></article>
-        <article className="store-summary-card"><span>Pending purchase requests</span><strong>{value(metrics.pendingRequests)}</strong></article>
-        <article className="store-summary-card"><span>Purchase orders with outstanding inward</span><strong>{value(metrics.pendingInwards)}</strong></article>
-        <article className="store-summary-card"><span>Pending outward acknowledgements</span><strong>{value(metrics.pendingOutwards)}</strong></article>
+      <div className="consumables-dashboard-metric-grid" aria-label="Consumables Store counts" aria-busy={loading}>
+        {metrics.map((metric) => (
+          <ConsumablesMetric key={metric.label} {...metric} value={loading && metric.value === null ? <span className="erp-skeleton erp-skeleton-inline" aria-hidden="true" /> : metric.value} />
+        ))}
       </div>
-      <section className="consumables-section">
-        <div className="page-header"><h2>Recent Stock Movements</h2><Link to="/store/consumables/movements">View movement history</Link></div>
-        {errors.movements
-          ? <p role="status">Stock movements are unavailable because their API request failed.</p>
-          : !sources.movements
-            ? <p role="status">{loading ? 'Loading stock movements…' : 'No stock movements are available.'}</p>
-            : metrics.recentMovements.length === 0
-              ? <p>No Consumables stock movements are recorded.</p>
-              : <div className="table-responsive"><table><thead><tr><th>Date</th><th>Movement</th><th>Item</th><th>Quantity</th><th>Balance</th><th>Reference</th></tr></thead><tbody>
-                {metrics.recentMovements.map((movement) => <tr key={movement.id}>
-                  <td>{movement.created_at || '—'}</td>
-                  <td>{movement.movement_type}</td>
-                  <td>{movement.item_code}</td>
-                  <td>{movement.quantity}</td>
-                  <td>{movement.balance_after}</td>
-                  <td>{movement.reference || '—'}</td>
-                </tr>)}
-              </tbody></table></div>}
+      <section className="consumables-dashboard-panel" aria-label="Items requiring replenishment">
+        <div className="consumables-dashboard-panel-head">
+          <div>
+            <h2>Items Requiring Replenishment</h2>
+            <p>Consumables at or below their configured reorder level.</p>
+          </div>
+          <Link className="secondary-button" to="/store/consumables/inventory?lowStock=1">View Low Stock Items</Link>
+        </div>
+        {sources.stock === null ? (
+          <p className="consumables-dashboard-panel-empty">Stock counts could not be loaded.</p>
+        ) : replenishmentItems.length === 0 ? (
+          <p className="consumables-dashboard-panel-empty">No consumables items are at or below their reorder level.</p>
+        ) : (
+          <div className="table-responsive consumables-dashboard-table">
+            <table className="history-table">
+              <thead><tr><th>Item</th><th>Part Number</th><th>Available Qty</th><th>Reorder Level</th><th>Shortage Qty</th><th>Status</th></tr></thead>
+              <tbody>
+                {replenishmentItems.map((item) => {
+                  const qty = numeric(item?.available_qty ?? item?.availableQty ?? item?.quantity);
+                  const level = Math.max(numeric(item?.minimum_quantity), numeric(item?.reorder_level));
+                  return (
+                    <tr key={item.item_code}>
+                      <td><strong>{item.material || item.material_name || item.item_code}</strong></td>
+                      <td>{item.part_number || '—'}</td>
+                      <td>{qty.toLocaleString(undefined, { maximumFractionDigits: 4 })}</td>
+                      <td>{level.toLocaleString(undefined, { maximumFractionDigits: 4 })}</td>
+                      <td>{Math.max(0, level - qty).toLocaleString(undefined, { maximumFractionDigits: 4 })}</td>
+                      <td><span className={`inventory-stock-pill ${qty <= 0 ? 'is-out' : 'is-low'}`}>{qty <= 0 ? 'Out of Stock' : 'Low Stock'}</span></td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
-      <div className="consumables-dashboard-grid">
-        <section className="consumables-section">
-          <div className="consumables-section-header">
-            <div><h2>Low Stock Items</h2><p>Current reorder alerts from the Consumables API.</p></div>
-            <Link className="button-secondary button-small" to="/store/consumables/reorder-alerts">View alerts</Link>
-          </div>
-          {errors.reorder
-            ? <p role="status">Low-stock items are unavailable.</p>
-            : !sources.reorder
-              ? <p role="status">{loading ? 'Loading low-stock items…' : 'Low-stock items are unavailable.'}</p>
-              : metrics.lowStockRows.length === 0
-                ? <p>No active low-stock items.</p>
-                : <div className="table-responsive"><table><thead><tr><th>Item</th><th>Available</th><th>Minimum</th><th>Suggested</th></tr></thead><tbody>
-                  {metrics.lowStockRows.map((row) => <tr key={row.item_code}>
-                    <td><strong>{row.material_name}</strong><span className="consumables-cell-meta">{row.item_code}</span></td>
-                    <td>{row.available}</td><td>{row.minimum}</td><td>{row.suggested}</td>
-                  </tr>)}
-                </tbody></table></div>}
-        </section>
-        <section className="consumables-section">
-          <div className="consumables-section-header">
-            <div><h2>Pending Purchase Requests</h2><p>Open Consumables requisitions.</p></div>
-            <Link className="button-secondary button-small" to="/store/consumables/requests">View requests</Link>
-          </div>
-          {errors.requests
-            ? <p role="status">Purchase requests are unavailable.</p>
-            : !sources.requests
-              ? <p role="status">{loading ? 'Loading purchase requests…' : 'Purchase requests are unavailable.'}</p>
-              : metrics.pendingRequestRows.length === 0
-                ? <p>No pending purchase requests.</p>
-                : <div className="table-responsive"><table><thead><tr><th>Request</th><th>Department</th><th>Status</th><th>Requested By</th></tr></thead><tbody>
-                  {metrics.pendingRequestRows.map((request) => <tr key={request.id}>
-                    <td><strong>{request.request_number}</strong></td><td>{request.department || '—'}</td>
-                    <td><span className={statusClass(request.status)}>{request.status}</span></td>
-                    <td>{request.requested_by || '—'}</td>
-                  </tr>)}
-                </tbody></table></div>}
-        </section>
-      </div>
     </section>
   );
 };

@@ -1,0 +1,98 @@
+.consumables-outward-employee-field { position: relative; }
+
+.consumables-outward-selected-employee {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 28px;
+  margin-bottom: 6px;
+  color: #1e3a5f;
+  font-size: 12px;
+}
+
+.consumables-outward-selected-employee > span {
+  color: #64748b;
+  font-weight: 500;
+}
+
+.consumables-outward-selected-employee strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.consumables-outward-employee-combobox {
+  position: relative;
+  width: 100%;
+}
+
+.consumables-outward-employee-combobox > svg {
+  position: absolute;
+  z-index: 1;
+  top: 50%;
+  left: 13px;
+  color: #64748b;
+  pointer-events: none;
+  transform: translateY(-50%);
+}
+
+.app-shell .consumables-outward-employee-combobox > .consumables-outward-employee-search-input {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 14px 16px 14px 42px;
+  color: #1f2937;
+  background: #fff;
+  border: 1px solid #c7d3dc;
+  border-radius: 7px;
+}
+
+.app-shell .consumables-outward-employee-combobox > .consumables-outward-employee-search-input:focus {
+  border-color: var(--erp-teal, #087e8b);
+  box-shadow: 0 0 0 2px rgb(8 126 139 / 13%);
+  outline: 0;
+}
+
+.consumables-outward-employee-results {
+  position: absolute;
+  z-index: 40;
+  top: calc(100% + 4px);
+  right: 0;
+  left: 0;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 4px;
+  background: #fff;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  box-shadow: 0 10px 24px rgb(15 35 55 / 16%);
+}
+
+.consumables-outward-employee-results button {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  width: 100%;
+  gap: 2px;
+  padding: 8px 9px;
+  color: #17324d;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.consumables-outward-employee-results button:hover,
+.consumables-outward-employee-results button[aria-selected="true"] {
+  background: #eef5fb;
+}
+
+.consumables-outward-employee-results button span,
+.consumables-outward-no-employees {
+  color: #64748b;
+  font-size: 12px;
+}
+
+.consumables-outward-no-employees { display: block; padding: 9px; }

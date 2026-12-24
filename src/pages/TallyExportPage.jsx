@@ -14,10 +14,12 @@
  */
 
 import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
-import { Upload, Download, LoaderCircle, Trash2 } from 'lucide-react';
+import { Upload, Download, LoaderCircle } from 'lucide-react';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 import { authHeaders, isAdmin } from '../utils/auth.js';
 import { getCompanyProfile } from '../utils/companyBranding.js';
 import { listMasters } from '../services/masterApi.js';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
 import { listDebitNotes } from '../services/debitNoteApi.js';
 import { listCustomerInvoices } from '../services/customerInvoiceApi.js';
 import { listSupplierInvoicesFromPostgres } from '../services/procurementIntakeApi.js';
@@ -450,8 +452,10 @@ const TallyExportPage = () => {
       const response = await fetch(`/api/tally-export/history/${id}`, { method: 'DELETE', headers: { 'Content-Type': 'application/json', ...authHeaders() }, body: JSON.stringify({ reason }) });
       if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || 'Delete failed.');
       await loadExportHistory();
+      setExportMessage({ type: 'success', text: 'Failed export history record deleted.' });
     } catch (err) {
       console.warn('Delete failed:', err.message);
+      setExportMessage({ type: 'error', text: `Could not delete failed export history: ${err.message}` });
     }
   };
 
@@ -568,7 +572,7 @@ const TallyExportPage = () => {
             <input type="date" value={customTo} disabled={datePeriod !== 'custom'} onChange={(e) => setCustomTo(e.target.value)} className="input" />
           </label>
           <button className="button-primary" onClick={applyDateRange} disabled={loadingTransactions} style={{ padding: '8px 16px' }}>
-            {loadingTransactions ? 'Loading…' : 'Apply Filters'}
+            {(loadingTransactions) && <ButtonLoader />}{loadingTransactions ? 'Applying' : 'Apply Filters'}
           </button>
           <span style={{ fontSize: '12px', color: '#64748b' }}>
             Applied: {dateFilterApplied ? (dateFrom && dateTo ? `${dateFrom} to ${dateTo}` : 'All dates') : 'No date range applied'}
@@ -1058,13 +1062,9 @@ const TallyExportPage = () => {
                         >
                           Mark Failed
                         </button>
-                        <button
-                          className="button-secondary"
-                          onClick={() => handleDeleteExport(rec.id)}
-                          style={{ fontSize: '11px', padding: '4px 8px', color: '#b91c1c' }}
-                        >
-                          <Trash2 size={14} aria-hidden="true" />
-                        </button>
+                        {isAdmin() && String(rec.export_status).toLowerCase() === 'failed' && (
+                          <DeleteIconButton onClick={() => handleDeleteExport(rec.id)} />
+                        )}
                       </div>
                     </td>
                   </tr>

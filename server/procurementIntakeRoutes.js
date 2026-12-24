@@ -4,6 +4,7 @@ import { getPool } from './database.js';
 import { hasPermissionForRole, normalizeDepartment } from './departmentAccess.js';
 import { requireAdmin, safeAuditValues } from './auth.js';
 import { reconcileDebitNoteNotifications } from './debitNoteNotifications.js';
+import { notifyEvent } from './notificationService.js';
 import { measurePurchaseOrder, reconcilePurchaseOrderProgress } from './purchaseOrderReconciliation.js';
 import { postStockMovement } from './stockLedger.js';
 import { writeAudit } from './productionSupport.js';
@@ -194,6 +195,17 @@ const existingIndentAllocationTotals = async (client, indentNumber, sourceItems,
      ORDER BY created_at,enquiry_number`,
     [indentNumber, excludedEnquiryNumber]
   );
+  const rejectedQuotes = enquiries.rowCount
+    ? await client.query(
+        `SELECT enquiry_number
+         FROM vendor_quotations
+         WHERE enquiry_number=ANY($1::text[]) AND deleted_at IS NULL
+         GROUP BY enquiry_number
+         HAVING bool_and(lower(status)='rejected')`,
+        [enquiries.rows.map((row) => row.enquiry_number)]
+      )
+    : { rows: [] };
+  const rejectedEnquiries = new Set(rejectedQuotes.rows.map((row) => row.enquiry_number));
   const outgoingTransfers = await client.query(
     `SELECT transfer.source_enquiry_number,transfer.source_line_number,
             SUM(transfer.transferred_qty)::numeric AS transferred_qty
@@ -212,6 +224,8 @@ const existingIndentAllocationTotals = async (client, indentNumber, sourceItems,
   ]));
   const totals = new Array(sourceItems.length).fill(0);
   for (const enquiry of enquiries.rows) {
+    if (['cancelled', 'canceled', 'rejected'].includes(String(enquiry.status || '').trim().toLowerCase()) ||
+        rejectedEnquiries.has(enquiry.enquiry_number)) continue;
     const lines = Array.isArray(enquiry.payload?.items) ? enquiry.payload.items : [];
     for (let index = 0; index < lines.length; index += 1) {
       const quantity = allocationQuantity(lines[index]);
@@ -304,12 +318,23 @@ const prepareVendorEnquiryGroups = (groups, sourceItems) => {
   });
   return prepared;
 };
-const assertVendorMaterialPairsNotEnquired = async (client, indentNumber, groups) => {
+const assertVendorMaterialPairsNotEnquired = async (client, indentNumber, groups, excludedEnquiryNumber = null) => {
   const existing = await client.query(
-    `SELECT payload FROM vendor_enquiries
-     WHERE indent_number=$1 AND deleted_at IS NULL AND status <> 'Cancelled' FOR UPDATE`,
-    [indentNumber]
+    `SELECT enquiry_number,status,payload FROM vendor_enquiries
+     WHERE indent_number=$1 AND deleted_at IS NULL AND status <> 'Cancelled'
+       AND ($2::text IS NULL OR enquiry_number<>$2) FOR UPDATE`,
+    [indentNumber, excludedEnquiryNumber]
   );
+  const quotationStatuses = existing.rowCount
+    ? await client.query(
+        `SELECT enquiry_number,array_agg(status ORDER BY quotation_number) AS statuses
+         FROM vendor_quotations
+         WHERE enquiry_number=ANY($1::text[]) AND deleted_at IS NULL
+         GROUP BY enquiry_number`,
+        [existing.rows.map((row) => row.enquiry_number)]
+      )
+    : { rows: [] };
+  const statusesByEnquiry = new Map(quotationStatuses.rows.map((row) => [row.enquiry_number, row.statuses || []]));
   const covered = new Set();
   const addCovered = (vendorId, vendorName, lineNumber) => {
     const line = Number(lineNumber);
@@ -319,6 +344,10 @@ const assertVendorMaterialPairsNotEnquired = async (client, indentNumber, groups
     }
   };
   for (const row of existing.rows) {
+    if (['cancelled', 'canceled', 'rejected'].includes(String(row.status || '').trim().toLowerCase())) continue;
+    const enquiryNumber = String(row.enquiry_number || '');
+    const statuses = statusesByEnquiry.get(enquiryNumber) || [];
+    if (statuses.length && statuses.every((status) => String(status).trim().toLowerCase() === 'rejected')) continue;
     const entry = (Array.isArray(row.payload?.vendors) ? row.payload.vendors : [])[0] || {};
     const vendorId = row.vendor_id || row.payload?.vendorId || entry.vendorId || entry.vendorMasterId || entry.seq;
     const vendorName = row.vendor_name || row.payload?.vendorName || entry.name || entry.vendorName;
@@ -399,12 +428,13 @@ const audit = (client, req, kind, id, action, before, after, reason = '') => cli
   [kind, id, req.user?.id || null, req.user?.email || '', req.user?.role || req.user?.roleKey || '', action, reason,
     before == null ? null : JSON.stringify(safeAuditValues(before)), after == null ? null : JSON.stringify(safeAuditValues(after))]
 );
-const writeVendorQuotationNotification = (client, req, quotation, event, revisionNumber = Number(quotation.activeRevisionNumber || quotation.revisionNumber || 0)) => {
+const writeVendorQuotationNotification = async (client, req, quotation, event, revisionNumber = Number(quotation.activeRevisionNumber || quotation.revisionNumber || 0)) => {
   const submitted = event === 'submitted';
   const revisionSubmitted = event === 'revision_submitted';
   const purchaseReceived = event === 'purchase_received';
   const approved = event === 'approved';
-  const targetDepartment = submitted || revisionSubmitted ? 'Admin' : 'Purchase Department';
+  const pendingApproval = submitted || revisionSubmitted;
+  const targetDepartment = pendingApproval ? 'Admin' : 'Purchase Department';
   const statusLabel = approved ? 'approved' : 'rejected';
   const title = submitted
     ? 'Vendor Quotation Awaiting Approval'
@@ -422,48 +452,53 @@ const writeVendorQuotationNotification = (client, req, quotation, event, revisio
   const decisionNotificationType = revisionNumber > 0
     ? `vendor_quotation_revision_${event}`
     : `vendor_quotation_${event}`;
-  return client.query(
-    `INSERT INTO erp_notifications
-       (id, event_key, target_department, notification_type, title, message, reference_id, navigation_path, created_by)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-     ON CONFLICT (event_key) DO NOTHING`,
-    [
-      randomUUID(),
-      `vendor-quotation-${event}:${quotation.quotationNumber}:${revisionNumber}`,
-      targetDepartment,
-      submitted ? 'vendor_quotation_pending_approval' :
-        revisionSubmitted ? 'vendor_quotation_revision_pending_approval' :
-        purchaseReceived ? 'vendor_quotation_received' : decisionNotificationType,
-      title,
-      detail,
-      quotation.quotationNumber,
-      navigationPath,
-      req.user?.email || ''
-    ]
-  );
+  const type = submitted ? 'vendor_quotation_pending_approval'
+    : revisionSubmitted ? 'vendor_quotation_revision_pending_approval'
+      : purchaseReceived ? 'vendor_quotation_received' : decisionNotificationType;
+  await notifyEvent(client, req, {
+    eventKey: `vendor-quotation-${event}:${quotation.quotationNumber}:${revisionNumber}`,
+    targetDepartment,
+    targetPermission: pendingApproval ? 'purchase_request.approve' : null,
+    sourceDepartment: 'Purchase Department',
+    type,
+    category: pendingApproval || approved || !purchaseReceived ? 'approvals' : 'requests',
+    severity: approved ? 'success' : (!approved && !pendingApproval && !purchaseReceived ? 'danger' : (pendingApproval ? 'warning' : 'info')),
+    title,
+    message: detail,
+    referenceId: quotation.quotationNumber,
+    documentType: 'Vendor Quotation',
+    documentNumber: quotation.quotationNumber,
+    action: approved ? 'Convert approved quotation to Purchase Order' : (pendingApproval ? 'Review and approve Vendor Quotation' : (purchaseReceived ? 'Review Vendor Quotation' : 'Review Vendor Quotation decision')),
+    actionRequired: pendingApproval ? 'Approve or reject Vendor Quotation' : (approved ? 'Create Purchase Order' : ''),
+    navigationPath,
+    metadata: { quotationNumber: quotation.quotationNumber, revisionNumber, vendorName: quotation.vendorName, enquiryNumber: quotation.enquiryNumber || '', indentNumber: quotation.indentNumber || '', statusLabel, rejectionReason: quotation.rejectionReason || '' }
+  });
 };
-const writeProjectPoPurchaseIndentApprovedNotification = (client, req, indent, row) => {
+const writeProjectPoPurchaseIndentApprovedNotification = async (client, req, indent, row) => {
   const indentNumber = String(indent.indentNumber || row?.indent_number || '').trim();
   const projectId = String(indent.projectId || row?.project_id || '').trim() || '—';
   const salesOrderNumber = String(indent.soNumber || row?.so_number || '').trim() || '—';
   const customerName = String(indent.customer || indent.customerName || '').trim() || '—';
   const approvalDate = String(indent.adminApprovedAt || '').trim() || '—';
   const message = `Project Purchase Indent ${indentNumber} for Project ${projectId} has been approved by Admin. You can now proceed with Vendor Enquiry. Sales Order: ${salesOrderNumber}. Customer: ${customerName}. Approval Status: Approved by Admin. Approval Date: ${approvalDate}.`;
-  return client.query(
-    `INSERT INTO erp_notifications
-       (id, event_key, target_department, notification_type, title, message, reference_id, navigation_path, created_by)
-     VALUES ($1,$2,'Purchase Department','project_po_purchase_indent_approved',$3,$4,$5,$6,$7)
-     ON CONFLICT (event_key) DO NOTHING`,
-    [
-      randomUUID(),
-      `project-po-purchase-indent-approved:${indentNumber}`,
-      'Project PO Purchase Indent Approved – Vendor Enquiry Required',
-      message,
-      indentNumber,
-      `/store/project/purchase-indents?indent=${encodeURIComponent(indentNumber)}`,
-      String(req.user?.email || '')
-    ]
-  );
+  await notifyEvent(client, req, {
+    eventKey: `project-po-purchase-indent-approved:${indentNumber}`,
+    targetDepartment: 'Purchase Department',
+    targetRoleKeys: ['purchase_manager', 'purchase_employee', 'admin'],
+    sourceDepartment: 'Admin',
+    type: 'project_po_purchase_indent_approved',
+    category: 'approvals',
+    severity: 'success',
+    title: 'Project PO Purchase Indent Approved – Vendor Enquiry Required',
+    message,
+    referenceId: indentNumber,
+    documentType: 'Project PO Purchase Indent',
+    documentNumber: indentNumber,
+    action: 'Proceed with Vendor Enquiry',
+    actionRequired: 'Create Vendor Enquiry for the approved Purchase Indent',
+    navigationPath: `/store/project/purchase-indents?indent=${encodeURIComponent(indentNumber)}`,
+    metadata: { indentNumber, projectId, salesOrderNumber, customerName, approvalDate }
+  });
 };
 const writeQuotationRevisionEvent = (client, req, {
   quotationNumber,
@@ -691,6 +726,20 @@ const zeroedPurchaseOrderProgress = (row) => {
   };
 };
 const poViewWithProgress = async (row, db) => {
+  const indentResult = row.indent_number
+    ? await db.query('SELECT purchase_type,project_id,so_number,payload FROM purchase_indents WHERE indent_number=$1 AND deleted_at IS NULL', [row.indent_number])
+    : { rows: [] };
+  const indent = indentResult.rows[0];
+  const nestedDetails = row.payload?.payload?.poDetails || {};
+  const storeDestination = String(row.payload?.poDetails?.storeDestination || row.payload?.storeDestination ||
+    nestedDetails.storeDestination || row.payload?.payload?.storeDestination || '').toUpperCase();
+  const rawPurchaseType = String(row.payload?.payload?.poDetails?.purchaseType || row.payload?.payload?.purchaseType ||
+    row.payload?.purchaseType || row.payload?.poDetails?.purchaseType ||
+    indent?.purchase_type || indent?.payload?.purchaseType ||
+    (indent?.payload?.sourceType === 'productionProjectRequirement' ? 'PROJECT_PO' :
+      indent?.payload?.sourceConsumablesRequestId ? 'CONSUMABLES' :
+        storeDestination === 'PROJECT_STORE' ? 'PROJECT_PO' :
+          storeDestination === 'CONSUMABLES_STORE' ? 'CONSUMABLES' : 'REGULAR_PO')).toUpperCase();
   let progress;
   try {
     const measured = await measurePurchaseOrder(db, row);
@@ -703,7 +752,18 @@ const poViewWithProgress = async (row, db) => {
     progress = zeroedPurchaseOrderProgress(row);
   }
   if (!Array.isArray(progress.lines)) progress.lines = zeroedPurchaseOrderProgress(row).lines;
-  return { ...poView(row), progress };
+  // Identity fields for awaiting-receipt lists: progress carries quantities
+  // only, so resolve Project/SO/Vendor/Due from the indent FK and poDetails.
+  const rawDueDate = String(row.payload?.dueDate || nestedDetails.deliveryDueDate || row.payload?.poDetails?.deliveryDueDate || '').trim();
+  progress.projectId = progress.projectId || indent?.project_id || indent?.payload?.projectId ||
+    nestedDetails.projectId || row.payload?.poDetails?.projectId || row.payload?.projectRef || '';
+  progress.soNumber = progress.soNumber || indent?.so_number || indent?.payload?.soNumber ||
+    nestedDetails.soNumber || nestedDetails.salesOrderRef || row.payload?.poDetails?.soNumber || row.payload?.soRef || '';
+  progress.vendor = progress.vendor || row.vendor_name || row.payload?.vendor ||
+    row.payload?.payload?.vendorDetails?.vendorName || '';
+  progress.dueDate = progress.dueDate || (rawDueDate === '-' ? '' : rawDueDate);
+  progress.indentNumber = progress.indentNumber || row.indent_number || nestedDetails.indentRef || '';
+  return { ...poView(row), purchaseType: rawPurchaseType, progress };
 };
 const poAudit = (client, req, poNumber, action, before, after, reason = '') => client.query(
   `INSERT INTO purchase_order_audit(po_number,actor_id,actor_email,actor_role,action,reason,before_values,after_values)
@@ -1051,7 +1111,27 @@ router.get('/purchase-orders/sequences/next', async (req, res) => {
 router.get('/purchase-orders', async (req, res) => {
   authorizePurchaseOrderRead(req);
   const db = getPool();
-  const result = await db.query('SELECT * FROM purchase_orders WHERE deleted_at IS NULL ORDER BY created_at DESC,po_number');
+  const storeScope = String(req.query.storeType || req.query.store_type || '').trim().toUpperCase();
+  const result = await db.query(
+    `SELECT po.* FROM purchase_orders po
+       LEFT JOIN purchase_indents indent ON indent.indent_number=po.indent_number AND indent.deleted_at IS NULL
+      WHERE po.deleted_at IS NULL
+        AND ($1='' OR
+          ($1='REGULAR_STORE' AND upper(COALESCE(NULLIF(po.payload->>'purchaseType',''),NULLIF(po.payload->'poDetails'->>'purchaseType',''),NULLIF(po.payload->'payload'->'poDetails'->>'purchaseType',''),NULLIF(po.payload->'payload'->>'purchaseType',''),NULLIF(indent.purchase_type,''),NULLIF(indent.payload->>'purchaseType',''),'REGULAR_PO')) NOT IN ('PROJECT_PO','CONSUMABLES')
+            AND upper(COALESCE(NULLIF(po.payload->'payload'->'poDetails'->>'purchaseType',''),NULLIF(po.payload->'poDetails'->>'purchaseType',''),NULLIF(po.payload->>'purchaseType',''),NULLIF(indent.purchase_type,''),'')) NOT IN ('PROJECT_PO','CONSUMABLES')
+            AND upper(COALESCE(po.payload->'poDetails'->>'storeDestination',po.payload->>'storeDestination',po.payload->'payload'->'poDetails'->>'storeDestination',po.payload->'payload'->>'storeDestination','REGULAR_STORE'))='REGULAR_STORE'
+            AND COALESCE(indent.payload->>'sourceType','') <> 'productionProjectRequirement'
+            AND NOT EXISTS (SELECT 1 FROM production_requirements pr
+              WHERE pr.requirement_number=COALESCE(NULLIF(indent.source_production_requirement_number,''),indent.payload->>'sourceProductionRequirementNumber',indent.payload->>'requirementNumber')
+                AND pr.purchase_type='PROJECT_PO')) OR
+          ($1='PROJECT_STORE' AND (upper(COALESCE(NULLIF(po.payload->>'purchaseType',''),NULLIF(po.payload->'poDetails'->>'purchaseType',''),NULLIF(po.payload->'payload'->'poDetails'->>'purchaseType',''),NULLIF(po.payload->'payload'->>'purchaseType',''),NULLIF(indent.purchase_type,''),NULLIF(indent.payload->>'purchaseType','')))= 'PROJECT_PO'
+            OR indent.payload->>'sourceType'='productionProjectRequirement'
+            OR EXISTS (SELECT 1 FROM production_requirements pr
+              WHERE pr.requirement_number=COALESCE(NULLIF(indent.source_production_requirement_number,''),indent.payload->>'sourceProductionRequirementNumber',indent.payload->>'requirementNumber')
+                AND pr.purchase_type='PROJECT_PO'))) OR
+          ($1='CONSUMABLES_STORE' AND upper(COALESCE(NULLIF(po.payload->>'purchaseType',''),NULLIF(po.payload->'poDetails'->>'purchaseType',''),NULLIF(po.payload->'payload'->'poDetails'->>'purchaseType',''),NULLIF(po.payload->'payload'->>'purchaseType',''),NULLIF(indent.purchase_type,''),NULLIF(indent.payload->>'purchaseType','')))= 'CONSUMABLES'))
+      ORDER BY po.created_at DESC,po.po_number`, [storeScope]
+  );
   const records = await Promise.all(result.rows.map((row) => poViewWithProgress(row, db)));
   res.json({ records });
 });
@@ -1599,6 +1679,25 @@ router.post('/purchase-orders/from-quotation', async (req, res) => {
       if (indent.status === 'Cancelled') throw conflict(`Purchase Indent ${indentNumber} is Cancelled and cannot be converted.`);
       if (!indent.payload.adminApprovedAt) throw conflict(`Purchase Indent ${indentNumber} requires Admin approval before conversion.`);
     }
+    const requestedPurchaseType = String(
+      indent ? effectiveIndentPurchaseType(indent) :
+        (data.purchaseType || data.payload.purchaseType || data.payload.poDetails.purchaseType ||
+          (data.payload.poDetails.storeDestination === 'PROJECT_STORE' ? 'PROJECT_PO' :
+            data.payload.poDetails.storeDestination === 'CONSUMABLES_STORE' ? 'CONSUMABLES' : 'REGULAR_PO'))
+    ).trim().toUpperCase().replace(/[ -]+/g, '_');
+    if (!['REGULAR_PO', 'PROJECT_PO', 'CONSUMABLES'].includes(requestedPurchaseType)) {
+      throw bad('Purchase Order Purchase Type must be Regular PO, Project PO or Consumables.');
+    }
+    const expectedDestination = requestedPurchaseType === 'PROJECT_PO' ? 'PROJECT_STORE'
+      : requestedPurchaseType === 'CONSUMABLES' ? 'CONSUMABLES_STORE' : 'REGULAR_STORE';
+    if (String(data.payload.poDetails.storeDestination || 'REGULAR_STORE').toUpperCase() !== expectedDestination) {
+      throw bad(`Purchase Order Purchase Type ${requestedPurchaseType} must use ${expectedDestination}.`);
+    }
+    // Persist the same source type on the PO snapshot as on its authoritative
+    // Purchase Indent, so downstream APIs do not have to infer from PO number.
+    data.purchaseType = requestedPurchaseType;
+    data.payload.purchaseType = requestedPurchaseType;
+    data.payload.poDetails.purchaseType = requestedPurchaseType;
     const inserted = await client.query(
       `INSERT INTO purchase_orders(po_number,quotation_number,quotation_revision_number,indent_number,pr_number,vendor_name,status,payload,create_token,created_by,updated_by)
        VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$10) RETURNING *`,
@@ -1626,6 +1725,14 @@ router.post('/purchase-orders/from-quotation', async (req, res) => {
          LEFT JOIN purchase_orders order_row
            ON order_row.quotation_number=quotation.quotation_number AND order_row.deleted_at IS NULL
          WHERE enquiry.indent_number=$1 AND enquiry.deleted_at IS NULL AND enquiry.status <> 'Cancelled'
+           AND lower(enquiry.status) <> 'rejected'
+           AND (
+             NOT EXISTS (SELECT 1 FROM vendor_quotations current_quote
+                         WHERE current_quote.enquiry_number=enquiry.enquiry_number AND current_quote.deleted_at IS NULL)
+             OR EXISTS (SELECT 1 FROM vendor_quotations active_quote
+                        WHERE active_quote.enquiry_number=enquiry.enquiry_number AND active_quote.deleted_at IS NULL
+                          AND lower(active_quote.status) <> 'rejected')
+           )
            AND NOT EXISTS (
              SELECT 1 FROM vendor_enquiry_items line
              WHERE line.enquiry_number=enquiry.enquiry_number
@@ -1674,6 +1781,29 @@ router.post('/purchase-orders/from-quotation', async (req, res) => {
       );
     }
     await poAudit(client, req, poNumber, 'CREATE_FROM_ACCEPTED_QUOTATION', null, data);
+    const destination = requestedPurchaseType === 'PROJECT_PO' ? 'Project Store'
+      : requestedPurchaseType === 'CONSUMABLES' ? 'Consumables Store' : 'Regular Store';
+    const targetPath = requestedPurchaseType === 'PROJECT_PO' ? '/store/project/material-receipts'
+      : requestedPurchaseType === 'CONSUMABLES' ? '/store/consumables/inward'
+        : '/store/regular/material-receipts';
+    await notifyEvent(client, req, {
+      eventKey: `purchase-order-created:${poNumber}`,
+      targetDepartment: 'Store Department',
+      targetPermission: 'receipt.create',
+      sourceDepartment: 'Purchase Department',
+      type: 'purchase_order_receipt_pending',
+      category: 'requests',
+      severity: 'warning',
+      title: 'Purchase Order Ready for Receiving',
+      message: `Purchase Order ${poNumber} for ${quote.vendor_name} (${destination}) has been created and is awaiting material receipt${data.payload?.poDetails?.indentRef ? ` against Indent ${data.payload.poDetails.indentRef}` : ''}.`,
+      referenceId: poNumber,
+      documentType: 'Purchase Order',
+      documentNumber: poNumber,
+      action: 'Record Material Receipt',
+      actionRequired: 'Receive material and record Material Receipt / Quality Check',
+      navigationPath: targetPath,
+      metadata: { poNumber, quotationNumber, indentNumber, prNumber, vendorName: quote.vendor_name, purchaseType: requestedPurchaseType, storeDestination: destination, total: data.payload?.totals?.grandTotal ?? null }
+    });
     await client.query('COMMIT');
     res.status(201).json({ record: poView(inserted.rows[0]), quotation: { ...quoteAfter, version: Number(quote.version) + 1 }, enquiry: { ...enquiryAfter, version: Number(enquiry.version) + 1 }, indent: indentAfter ? { ...withoutIndentDeliveryDate(indentAfter), version: Number(indent.version) + 1 } : null, purchaseRequest: purchaseRequest ? { ...purchaseRequestAfter, version: Number(purchaseRequest.version) + 1 } : null, duplicate: false });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
@@ -2908,25 +3038,26 @@ router.post('/:kind', async (req, res) => {
     if (kind === 'purchaseIndent' && payload.sourceConsumablesRequestId) {
       if (String(payload.purchaseType || '').toUpperCase() !== 'CONSUMABLES') throw bad('A Consumables Purchase Request can only be linked to a Consumables Purchase Indent.');
       const requestId = String(payload.sourceConsumablesRequestId);
-      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`consumables-request:${requestId}`]);
-      const requestResult = await client.query('SELECT * FROM consumables_purchase_requests WHERE id=$1 FOR UPDATE', [requestId]);
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`shared-consumables-request:${requestId}`]);
+      const requestResult = await client.query(`SELECT * FROM vyavastha_purchase_requests WHERE (id=$1 OR lower(pr_number)=lower($1)) AND request_category='CONSUMABLES_STORE' AND deleted_at IS NULL FOR UPDATE`, [requestId]);
       const request = requestResult.rows[0];
-      if (!request || !['APPROVED', 'SENT_TO_PURCHASE', 'PARTIALLY_ORDERED', 'ORDERED', 'PARTIALLY_RECEIVED'].includes(String(request.status).toUpperCase())) throw conflict('The linked Consumables Purchase Request must be approved and open for procurement.');
-      const requestLines = await client.query('SELECT id,item_code,quantity FROM consumables_purchase_request_items WHERE request_id=$1', [requestId]);
+      if (!request || !['Approved','Partially Approved'].includes(String(request.status))) throw conflict('The linked Consumables Store Purchase Request must be approved and open for procurement.');
+      const requestLines = await client.query('SELECT id,part_number,quantity,payload FROM vyavastha_purchase_request_items WHERE purchase_request_id=$1 ORDER BY line_number', [request.id]);
       const sourceLines = new Map(requestLines.rows.map(line => [line.id, line]));
       const seenRequestLines = new Set();
       for (const line of payload.items) {
-        const requestLineId = String(line.consumablesRequestItemId || '');
+        const requestLineId = String(line.purchaseRequestItemId || line.consumablesRequestItemId || '');
         const sourceLine = sourceLines.get(requestLineId);
         const itemCode = String(line.itemCode || line.materialCode || '');
         const quantity = Number(line.purchaseQty);
-        if (!sourceLine || sourceLine.item_code !== itemCode || !Number.isFinite(quantity) || quantity <= 0) {
-          throw bad('Every linked Consumables Indent line must carry its matching request item ID, inventory item code and positive purchase quantity.');
+        const approvedQty = Number(sourceLine?.payload?.approvedQty ?? sourceLine?.quantity ?? 0);
+        if (!sourceLine || !Number.isFinite(quantity) || quantity <= 0 || !itemCode) {
+          throw bad('Every linked Consumables Indent line must carry its matching Purchase Request item ID, inventory item code and positive purchase quantity.');
         }
-        if (seenRequestLines.has(requestLineId)) throw bad(`Duplicate Consumables Purchase Request line ${requestLineId} in the Indent.`);
+        if (seenRequestLines.has(requestLineId)) throw bad(`Duplicate Purchase Request line ${requestLineId} in the Indent.`);
         seenRequestLines.add(requestLineId);
-        const prior = await client.query(`SELECT COALESCE(SUM(CASE WHEN COALESCE(line->>'purchaseQty','') ~ '^[0-9]+([.][0-9]+)?$' THEN (line->>'purchaseQty')::numeric ELSE 0 END),0)::numeric allocated FROM purchase_indents pi CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(pi.payload->'items')='array' THEN pi.payload->'items' ELSE '[]'::jsonb END) line WHERE pi.deleted_at IS NULL AND upper(COALESCE(pi.status,'')) NOT IN ('CANCELLED','CANCELED','REJECTED','DELETED') AND pi.payload->>'sourceConsumablesRequestId'=$1 AND line->>'consumablesRequestItemId'=$2`, [requestId, requestLineId]);
-        if (Number(prior.rows[0]?.allocated || 0) + quantity > Number(sourceLine.quantity) + 0.00005) throw conflict(`Indent quantity exceeds the remaining quantity on Consumables request line ${requestLineId}.`);
+        const prior = await client.query(`SELECT COALESCE(SUM(CASE WHEN COALESCE(line->>'purchaseQty','') ~ '^[0-9]+([.][0-9]+)?$' THEN (line->>'purchaseQty')::numeric ELSE 0 END),0)::numeric allocated FROM purchase_indents pi CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(pi.payload->'items')='array' THEN pi.payload->'items' ELSE '[]'::jsonb END) line WHERE pi.deleted_at IS NULL AND upper(COALESCE(pi.status,'')) NOT IN ('CANCELLED','CANCELED','REJECTED','DELETED') AND pi.payload->>'sourceConsumablesRequestId'=$1 AND COALESCE(line->>'purchaseRequestItemId',line->>'consumablesRequestItemId')=$2`, [request.id, requestLineId]);
+        if (Number(prior.rows[0]?.allocated || 0) + quantity > approvedQty + 0.00005) throw conflict(`Indent quantity exceeds the approved remaining quantity on Purchase Request line ${requestLineId}.`);
       }
       consumablesRequestLink = request;
     }
@@ -3015,11 +3146,31 @@ router.post('/:kind', async (req, res) => {
     if (indentAllocation) await writeVendorEnquiryItems(client, id, indentAllocation.indentNumber, indentAllocation.allocations);
     await audit(client, req, kind, id, 'CREATE', null, payload);
     if (kind === 'purchaseIndent') {
+      const indentStatus = String(row.status || payload.status || '').trim();
+      if (!String(payload.adminApprovedAt || '').trim() && !['Draft', 'Cancelled', 'Rejected'].includes(indentStatus)) {
+        await notifyEvent(client, req, {
+          eventKey: `purchase-indent-pending-approval:${id}`,
+          targetDepartment: 'Admin',
+          sourceDepartment: normalizeDepartment(payload.department || req.user?.department || 'Purchase Department'),
+          type: 'purchase_indent_pending_approval',
+          category: 'approvals',
+          severity: 'warning',
+          title: 'Purchase Indent Awaiting Approval',
+          message: `Purchase Indent ${id} has been submitted and requires Admin approval before procurement.`,
+          referenceId: id,
+          documentType: 'Purchase Indent',
+          documentNumber: id,
+          action: 'Approve Purchase Indent',
+          actionRequired: 'Review and approve the Purchase Indent',
+          navigationPath: `/purchase-indents?indent=${encodeURIComponent(id)}`,
+          metadata: { indentNumber: id, purchaseType: effectiveIndentPurchaseType(row), status: indentStatus }
+        });
+      }
       await syncPurchaseIndentItems(client, id, payload.items);
       if (consumablesRequestLink) {
-        const nextPayload = { ...(consumablesRequestLink.payload || {}), indentNumbers: [...new Set([...(consumablesRequestLink.payload?.indentNumbers || []), id])], status: 'SENT_TO_PURCHASE', updatedAt: new Date().toISOString() };
-        await client.query("UPDATE consumables_purchase_requests SET status='SENT_TO_PURCHASE',payload=$2::jsonb,updated_at=now() WHERE id=$1", [consumablesRequestLink.id, JSON.stringify(nextPayload)]);
-        await client.query(`INSERT INTO consumables_audit(id,reference,action,actor_id,actor_name,department,after_values) VALUES($1,$2,'PURCHASE_INDENT_LINKED',$3,$4,$5,$6::jsonb)`, [randomUUID(), consumablesRequestLink.request_number, req.user?.id || req.user?.email || '', req.user?.username || req.user?.email || '', req.user?.department || '', JSON.stringify({ indentNumber: id, consumablesPurchaseRequestId: consumablesRequestLink.id })]);
+        const nextPayload = { ...(consumablesRequestLink.payload || {}), indentNumbers: [...new Set([...(consumablesRequestLink.payload?.indentNumbers || []), id])], updatedAt: new Date().toISOString() };
+        await client.query('UPDATE vyavastha_purchase_requests SET payload=$2::jsonb,updated_at=now() WHERE id=$1', [consumablesRequestLink.id, JSON.stringify(nextPayload)]);
+        await client.query(`INSERT INTO consumables_audit(id,reference,action,actor_id,actor_name,department,after_values) VALUES($1,$2,'PURCHASE_INDENT_LINKED',$3,$4,$5,$6::jsonb)`, [randomUUID(), consumablesRequestLink.pr_number, req.user?.id || req.user?.email || '', req.user?.username || req.user?.email || '', req.user?.department || '', JSON.stringify({ indentNumber: id, purchaseRequestId: consumablesRequestLink.id })]);
       }
     }
     await client.query('COMMIT'); res.status(201).json({ record: view(row, d), duplicate: false });
@@ -3031,7 +3182,15 @@ router.put('/:kind/:id', async (req, res) => {
   const patch = sanitizePayload(kind, req.body?.data); if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw bad('Updated record data is required.');
   const client = await getPool().connect();
   try {
-    await client.query('BEGIN'); const old = await readRecord(client, d, req.params.id, true);
+    await client.query('BEGIN');
+    if (kind === 'vendorEnquiry') {
+      const reference = await readRecord(client, d, req.params.id);
+      if (!reference || reference.deleted_at) throw Object.assign(new Error('Procurement record not found.'), { status: 404 });
+      if (reference.indent_number) {
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`vendor-enquiry-indent:${reference.indent_number}`]);
+      }
+    }
+    const old = await readRecord(client, d, req.params.id, true);
     if (!old || old.deleted_at) throw Object.assign(new Error('Procurement record not found.'), { status: 404 });
     if (kind === 'purchaseIndent' && isStoreDepartment(req) &&
         effectiveIndentPurchaseType(old) === 'PROJECT_PO') {
@@ -3156,7 +3315,6 @@ router.put('/:kind/:id', async (req, res) => {
       }
       if (allocationsChanged) {
         const indentNumber = String(old.indent_number);
-        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`vendor-enquiry-indent:${indentNumber}`]);
         const indent = await readRecord(client, definitions.purchaseIndent, indentNumber, true);
         if (!indent || indent.deleted_at) throw conflict('Referenced Purchase Indent does not exist in PostgreSQL.');
         const sourceItems = await loadPurchaseIndentItems(client, indent);
@@ -3181,6 +3339,21 @@ router.put('/:kind/:id', async (req, res) => {
         if (!allocations.length) throw bad('Include at least one Purchase Indent item in the enquiry.');
         merged.items = allocations.map((allocation) => allocation.item);
         updatedEnquiryAllocations = allocations;
+      }
+      if ((vendorIdentityChanged || allocationsChanged) && merged.status !== 'Cancelled') {
+        const indent = await readRecord(client, definitions.purchaseIndent, String(old.indent_number), true);
+        if (!indent || indent.deleted_at) throw conflict('Referenced Purchase Indent does not exist in PostgreSQL.');
+        const sourceItems = await loadPurchaseIndentItems(client, indent);
+        const pairAllocations = updatedEnquiryAllocations || (merged.items || []).map((item, index) => ({
+          sourceLineNumber: sourceLineForItem(item, index, sourceItems)
+        }));
+        if (pairAllocations.some((allocation) => !Number(allocation.sourceLineNumber))) {
+          throw bad('Every edited Vendor Enquiry material must match a source Purchase Indent line.');
+        }
+        await assertVendorMaterialPairsNotEnquired(client, String(old.indent_number), [{
+          vendor: updatedVendor,
+          allocations: pairAllocations
+        }], req.params.id);
       }
     }
     if (kind === 'vendorEnquiry' && merged.status === 'Cancelled' && old.status !== 'Cancelled') {
@@ -3281,9 +3454,29 @@ router.put('/:kind/:id', async (req, res) => {
       quotationDecision === 'rejected' ? merged.rejectionReason : '');
     if (kind === 'purchaseIndent' &&
         !String(old.payload?.adminApprovedAt || '').trim() &&
-        String(merged.adminApprovedAt || '').trim() &&
-        effectiveIndentPurchaseType(old) === 'PROJECT_PO') {
-      await writeProjectPoPurchaseIndentApprovedNotification(client, req, merged, result.rows[0]);
+        String(merged.adminApprovedAt || '').trim()) {
+      const indentType = effectiveIndentPurchaseType(old);
+      if (indentType === 'PROJECT_PO') {
+        await writeProjectPoPurchaseIndentApprovedNotification(client, req, merged, result.rows[0]);
+      } else {
+        await notifyEvent(client, req, {
+          eventKey: `purchase-indent-approved:${req.params.id}`,
+          targetDepartment: 'Purchase Department',
+          sourceDepartment: 'Admin',
+          type: 'purchase_indent_approved',
+          category: 'approvals',
+          severity: 'success',
+          title: 'Purchase Indent Approved',
+          message: `Purchase Indent ${req.params.id} has been approved by ${req.user?.email || 'Admin'} and is ready for Vendor Enquiry.`,
+          referenceId: req.params.id,
+          documentType: 'Purchase Indent',
+          documentNumber: req.params.id,
+          action: 'Proceed with Vendor Enquiry',
+          actionRequired: 'Create Vendor Enquiry for the approved Purchase Indent',
+          navigationPath: `/purchase-indents?indent=${encodeURIComponent(req.params.id)}`,
+          metadata: { indentNumber: req.params.id, purchaseType: indentType, approvedAt: merged.adminApprovedAt || '' }
+        });
+      }
     }
     if (kind === 'vendorQuotation' && quotationDecision) {
       const revisionNumber = Number(old.active_revision_number || 0);

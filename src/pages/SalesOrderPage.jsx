@@ -26,6 +26,7 @@ import {
   findEligibleCustomerPurchaseOrders,
   resolveCustomerPOSelection
 } from '../utils/salesOrderCustomerPOs.js';
+import { TableSkeletonRows } from '../components/loading/TableSkeleton.jsx';
 
 const parseINR = (v) => Number(String(v || '').replace(/[^0-9.-]/g, '')) || 0;
 
@@ -278,7 +279,7 @@ const SalesOrderPage = () => {
     const isHistoricalProject = Boolean(data?.isLegacy);
     setCustomerPOLookupLoading(true);
     setCustomerPOLookupError(false);
-    setCustomerPOLookupMessage('Loading Customer POs from PostgreSQL...');
+    setCustomerPOLookupMessage('');
 
     if (!isHistoricalProject && data && (data.customerDetails?.customerName || data.customerDetails?.companyName || (data.items && data.items.length > 0))) {
       if (data.customerDetails) {
@@ -678,7 +679,7 @@ const SalesOrderPage = () => {
                 </thead>
                 <tbody>
                   {historyLoading ? (
-                    <tr><td colSpan="6" className="no-history-row">Loading Sales Orders from PostgreSQL…</td></tr>
+                    <TableSkeletonRows columns={6} rows={6} />
                   ) : history.length === 0 ? (
                     <tr>
                       <td colSpan="6" className="no-history-row">No Sales Orders yet. Convert a Quotation or click "+ Create Sales Order".</td>
@@ -827,7 +828,7 @@ const SalesOrderPage = () => {
                         fontSize: '12px'
                       }}
                     >
-                      {customerPOLookupLoading ? 'Loading Customer POs from PostgreSQL...' : customerPOLookupMessage}
+                      {customerPOLookupLoading ? <span className="erp-skeleton erp-skeleton-inline" aria-hidden="true" /> : customerPOLookupMessage}
                     </div>
                   )}
                 </div>

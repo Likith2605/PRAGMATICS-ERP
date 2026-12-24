@@ -12,6 +12,7 @@ import {
   resolveStockTransfer,
   resolveStockVerification
 } from '../services/inventoryApi.js';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
 
 const today = () => new Date().toISOString().slice(0, 10);
 const makeKey = (prefix) => `store-${prefix}-${typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
@@ -122,7 +123,7 @@ const StockTransferForm = ({ items, locations, balances, batchBalances, onSave, 
       <div className="template-modal-actions start-actions">
         <button type="button" className="button-secondary" onClick={() => setLines((current) => [...current, emptyLine()])}>Add line</button>
         <button type="button" className="button-secondary" onClick={onCancel}>Cancel</button>
-        <button type="submit" className="button-primary" disabled={busy}>{busy ? 'Saving…' : 'Create Transfer'}</button>
+        <button type="submit" className="button-primary" disabled={busy}>{(busy) && <ButtonLoader />}{(busy) && <ButtonLoader />}{busy ? 'Saving' : 'Create Transfer'}</button>
       </div>
       {error && <p className="form-error" role="alert">{error}</p>}
     </form>
@@ -222,7 +223,7 @@ const StockVerificationForm = ({ items, locations, balances, batchBalances, onSa
       <div className="template-modal-actions start-actions">
         <button type="button" className="button-secondary" onClick={() => setLines((current) => [...current, emptyLine()])}>Add line</button>
         <button type="button" className="button-secondary" onClick={onCancel}>Cancel</button>
-        <button type="submit" className="button-primary" disabled={busy}>{busy ? 'Saving…' : 'Submit Verification'}</button>
+        <button type="submit" className="button-primary" disabled={busy}>{(busy) && <ButtonLoader />}{(busy) && <ButtonLoader />}{busy ? 'Saving' : 'Submit Verification'}</button>
       </div>
       {error && <p className="form-error" role="alert">{error}</p>}
     </form>
@@ -322,7 +323,7 @@ const StoreInventoryWorkflowsPage = () => {
           <button type="button" className="button-secondary" onClick={refresh} disabled={loading || busy}>Refresh</button>
         </div>
       </div>
-      {loading && <p className="muted" role="status">Loading stock workflows from PostgreSQL…</p>}
+      {loading && <p className="muted" role="status"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></p>}
       {error && <p className="form-error" role="alert">{error}</p>}
       {notice && <p className="success-message" role="status">{notice}</p>}
       <div className="tab-nav">

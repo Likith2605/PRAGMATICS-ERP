@@ -16,73 +16,68 @@ const mutate = async (path, body) => {
 };
 
 export const listConsumablesStock = () => records('stock');
-export const listConsumablesMaterialRequests = () => records('material-requests');
-export const createConsumablesMaterialRequest = (body) => mutate('material-requests', body);
-export const actOnConsumablesMaterialRequest = (requestId, action, body = {}) => mutate(`material-requests/${encodeURIComponent(requestId)}/${action}`, body);
-export const listConsumablesRequests = () => records('requests');
-export const listConsumablesReorderAlerts = () => records('reorder-alerts');
-export const listConsumablesMovements = () => records('movements');
-export const listConsumablesPurchaseOrders = () => records('purchase-orders');
-export const listConsumablesOutwardDocuments = () => records('outward-documents');
-export const getConsumablesPurchaseOrderLines = async (number) =>
-  (await request(`purchase-orders/${encodeURIComponent(number)}/lines`)).record;
-export const getConsumablesInwardReport = () => records('reports/inward');
-export const getConsumablesOutwardDateReport = () => records('outward-reports/date');
-
-const mutateMethod = async (path, method, body) => {
-  const response = await fetch(`/api/consumables/${path}`, {
-    method,
+export const updateConsumablesThresholds = async (itemCode, { minimum, reorder }) => {
+  const response = await fetch(`/api/consumables/inventory/${encodeURIComponent(itemCode)}/thresholds`, {
+    method: 'PATCH',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) })
+    body: JSON.stringify({ minimum, reorder })
   });
   const result = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(result.error || `Consumables request failed (${response.status})`);
   return result;
 };
+export const listConsumablesMaterialRequests = () => records('material-requests');
+export const createConsumablesMaterialRequest = (body) => mutate('material-requests', body);
+export const actOnConsumablesMaterialRequest = (requestId, action, body = {}) => mutate(`material-requests/${encodeURIComponent(requestId)}/${action}`, body);
+export const listConsumablesRequests = async () => {
+  const response = await fetch('/api/vyavastha/purchase-requests', { headers: authHeaders() });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.error || `Purchase Request lookup failed (${response.status})`);
+  return (body.records || []).filter((request) => request.requestCategory === 'CONSUMABLES_STORE');
+};
+export const listConsumablesReorderAlerts = () => records('reorder-alerts');
+export const listConsumablesMovements = () => records('movements');
+export const countConsumablesMovementsToday = async () => {
+  const result = await request('movements?period=today');
+  return Number.isFinite(Number(result.count)) ? Number(result.count) : 0;
+};
+export const listConsumablesPurchaseOrders = () => records('purchase-orders');
+export const listConsumablesInwardPurchaseRequests = async () => {
+  const response = await fetch('/api/vyavastha/purchase-requests?forConsumablesInward=true', { headers: authHeaders() });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.error || `Purchase Request lookup failed (${response.status})`);
+  return body.records || [];
+};
+export const listConsumablesOutwardDocuments = () => records('outward-documents');
+export const getConsumablesPurchaseOrderLines = async (number) =>
+  (await request(`purchase-orders/${encodeURIComponent(number)}/lines`)).record;
+export const getConsumablesInwardPurchaseRequest = (number) => listConsumablesInwardPurchaseRequests().then((rows) => rows.find((row) => String(row.prNumber).toLowerCase() === String(number).toLowerCase()) || null);
+export const getConsumablesInwardReport = () => records('reports/inward');
+export const getConsumablesOutwardDateReport = () => records('outward-reports/date');
 
-export const getConsumablesPurchaseRequest = async (id) =>
-  (await request(`requests/${encodeURIComponent(id)}`)).record;
-export const createConsumablesPurchaseRequest = (body) => mutate('requests', body);
-export const updateConsumablesPurchaseRequest = (id, body) =>
-  mutateMethod(`requests/${encodeURIComponent(id)}`, 'PUT', body);
-export const submitConsumablesPurchaseRequest = (id, body = {}) =>
-  mutate(`requests/${encodeURIComponent(id)}/submit`, body);
-export const reviewConsumablesPurchaseRequest = (id, body = {}) =>
-  mutate(`requests/${encodeURIComponent(id)}/review`, body);
-export const approveConsumablesPurchaseRequest = (id, body = {}) =>
-  mutate(`requests/${encodeURIComponent(id)}/approve`, body);
-export const rejectConsumablesPurchaseRequest = (id, reason) =>
-  mutate(`requests/${encodeURIComponent(id)}/reject`, { reason });
-
-export const uploadConsumablesRequestAttachment = async (requestId, file) => {
-  const formData = new FormData();
-  formData.append('file', file);
-  const response = await fetch(`/api/consumables/requests/${encodeURIComponent(requestId)}/attachments`, {
-    method: 'POST',
-    headers: authHeaders(),
-    body: formData
+const sharedRequest = async (path, options = {}) => {
+  const response = await fetch(`/api/vyavastha/purchase-requests${path}`, {
+    ...options,
+    headers: { ...authHeaders(), ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...(options.headers || {}) }
   });
   const result = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(result.error || `Attachment upload failed (${response.status})`);
-  return result.attachment;
+  if (!response.ok) throw new Error(result.error || `Purchase Request failed (${response.status})`);
+  return result;
 };
 
-export const removeConsumablesRequestAttachment = async (requestId, attachmentId) => {
-  const response = await fetch(
-    `/api/consumables/requests/${encodeURIComponent(requestId)}/attachments/${encodeURIComponent(attachmentId)}`,
-    { method: 'DELETE', headers: authHeaders() }
-  );
-  const result = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(result.error || `Attachment removal failed (${response.status})`);
-  return result.attachments || [];
-};
-
+export const getConsumablesPurchaseRequest = async (id) =>
+  (await sharedRequest(`/${encodeURIComponent(id)}`)).record;
+export const createConsumablesPurchaseRequest = (body) => sharedRequest('', { method: 'POST', body: JSON.stringify(body) });
+export const updateConsumablesPurchaseRequest = async () => { throw new Error('Edit this request in the shared Purchase Request module.'); };
+export const submitConsumablesPurchaseRequest = async (id) => (await sharedRequest(`/${encodeURIComponent(id)}`)).record;
+export const reviewConsumablesPurchaseRequest = async (id) => (await sharedRequest(`/${encodeURIComponent(id)}`)).record;
+export const approveConsumablesPurchaseRequest = (id, body = {}) => sharedRequest(`/${encodeURIComponent(id)}/approve`, { method: 'POST', body: JSON.stringify(body) });
+export const rejectConsumablesPurchaseRequest = (id, reason) => sharedRequest(`/${encodeURIComponent(id)}/reject`, { method: 'POST', body: JSON.stringify({ reason }) });
+export const uploadConsumablesRequestAttachment = async () => { throw new Error('Add attachments in the shared Purchase Request module.'); };
+export const removeConsumablesRequestAttachment = async () => { throw new Error('Manage attachments in the shared Purchase Request module.'); };
 export const downloadConsumablesRequestAttachment = async (requestId, attachment, fallbackName = 'attachment') => {
   const attachmentId = attachment?.id || attachment?.fileId;
-  const response = await fetch(
-    `/api/consumables/requests/${encodeURIComponent(requestId)}/attachments/${encodeURIComponent(attachmentId)}/content`,
-    { headers: authHeaders() }
-  );
+  const response = await fetch(`/api/vyavastha/purchase-requests/${encodeURIComponent(requestId)}/attachments/${encodeURIComponent(attachmentId)}/content`, { headers: authHeaders() });
   if (!response.ok) {
     const result = await response.json().catch(() => ({}));
     throw new Error(result.error || `Attachment download failed (${response.status})`);

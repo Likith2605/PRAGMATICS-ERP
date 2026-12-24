@@ -6,6 +6,7 @@ import { getProcurementRecord, getVendorQuotationRevisionHistory } from '../serv
 import { hasPermission } from '../utils/permissions.js';
 import { listProcurementDocuments, openProcurementDocument, uploadProcurementDocument } from '../services/procurementDocumentApi.js';
 import VendorQuotationPreview from '../components/VendorQuotationPreview.jsx';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
 
 const PdfDownloadIcon = () => (
   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -211,10 +212,10 @@ ${getCompanyProfile().email}`;
       <div className="page-section">
         <div className="page-header">
           <div>
-            <p className="eyebrow">{loading ? 'Loading quotation' : 'Preview unavailable'}</p>
+            <p className="eyebrow">{loading ? <span className="erp-skeleton erp-skeleton-inline" aria-hidden="true" /> : 'Preview unavailable'}</p>
             <h1>Vendor Quotation Preview</h1>
             <p className="page-description">
-              {loading ? 'Loading Vendor Quotation from PostgreSQL…' : loadError || 'Vendor Quotation was not found.'}
+              {loading ? <span className="erp-skeleton erp-skeleton-inline" aria-hidden="true" /> : loadError || 'Vendor Quotation was not found.'}
             </p>
           </div>
         </div>
@@ -241,7 +242,7 @@ ${getCompanyProfile().email}`;
           </button>
           <button className="button-primary" onClick={handleDownloadPDF} disabled={downloading}>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-              <PdfDownloadIcon /> {downloading ? 'Downloading...' : 'Download PDF'}
+              <PdfDownloadIcon /> {(downloading) && <ButtonLoader />}{(downloading) && <ButtonLoader />}{downloading ? 'Downloading' : 'Download PDF'}
             </span>
           </button>
         </div>
@@ -307,7 +308,7 @@ ${getCompanyProfile().email}`;
               <label htmlFor="vq-document-file">File</label>
               <input id="vq-document-file" type="file" onChange={(event) => setDocumentFile(event.target.files?.[0] || null)} />
             </div>
-            <button type="button" className="button-primary" onClick={handleUploadDocument} disabled={!documentFile || documentBusy}>{documentBusy ? 'Uploading...' : 'Upload Document'}</button>
+            <button type="button" className="button-primary" onClick={handleUploadDocument} disabled={!documentFile || documentBusy}>{(documentBusy) && <ButtonLoader />}{(documentBusy) && <ButtonLoader />}{documentBusy ? 'Uploading' : 'Upload Document'}</button>
           </div>
         )}
         {documents.length ? (
@@ -324,7 +325,7 @@ ${getCompanyProfile().email}`;
 
       <div className="preview-actions no-print" style={{ marginTop: '20px' }}>
         <button className="button-primary" onClick={handleDownloadPDF} disabled={downloading} style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-          <PdfDownloadIcon /> {downloading ? 'Downloading...' : 'Download PDF'}
+          <PdfDownloadIcon /> {(downloading) && <ButtonLoader />}{(downloading) && <ButtonLoader />}{downloading ? 'Downloading' : 'Download PDF'}
         </button>
         <button className="button-secondary" onClick={handlePrintPDF} style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
           <PrintIcon /> Print

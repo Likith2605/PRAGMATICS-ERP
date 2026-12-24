@@ -10,6 +10,7 @@ import {
   hasInspectionProjectForProjectId
 } from '../../utils/salesOrderProjectOptions';
 import { getDrawingInfo, openDrawing, drawingToFile } from '../../utils/drawingLookup';
+import ButtonLoader from '../../components/loading/ButtonLoader.jsx';
 
 export default function NewProject() {
   const navigate = useNavigate();
@@ -174,9 +175,7 @@ export default function NewProject() {
             onChange={handleProjectIdChange}
             autoComplete="off"
             aria-describedby="project-id-help"
-            placeholder={projectLoading
-              ? 'Loading Sales Orders... you can type a Project ID'
-              : 'Select a Sales Order Project ID or type one manually'}
+            placeholder="Select a Sales Order Project ID or type one manually"
           />
           <datalist id="sales-order-project-ids">
             {projectOptions.map((option) => (
@@ -291,7 +290,7 @@ export default function NewProject() {
         <div className="md:col-span-2 flex gap-3">
           <button type="button" className="rounded-lg border border-slate-300 px-4 py-2">Save Draft</button>
           <button type="submit" disabled={saving} className="rounded-lg bg-slate-900 px-4 py-2 text-white disabled:opacity-60">
-            {saving ? 'Saving...' : 'Continue'}
+            {(saving) && <ButtonLoader />}{(saving) && <ButtonLoader />}{saving ? 'Saving' : 'Continue'}
           </button>
         </div>
       </form>

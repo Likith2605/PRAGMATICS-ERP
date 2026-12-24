@@ -4,6 +4,7 @@ import { isAdmin, getCurrentUserInfo } from '../utils/permissions.js';
 import { authHeaders } from '../utils/auth.js';
 import { LEGACY_SKILL_ASSESSMENT_RATINGS, SKILL_ASSESSMENT_RATINGS } from '../../shared/skillAssessmentRatings.js';
 import './vyavastha-skill-matrix.css';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
 
 const baseApi = () => window.location.port === '5173'
   ? `http://${window.location.hostname || 'localhost'}:3001/api`
@@ -491,7 +492,7 @@ const VyavasthaModulePage = () => {
           <div className="vyavastha-skill-matrix__actions">
             {canManageSkillMatrix && <button type="button" className="vyavastha-skill-matrix__add" disabled={working || !skillMatrix.employeeId} onClick={addSkillAssessment}>Add Another Year Assessment</button>}
             <div className="vyavastha-skill-matrix__actions-end">
-              {canManageSkillMatrix && <button type="button" className="vyavastha-skill-matrix__save" disabled={working || !skillMatrix.employeeId} onClick={saveSkillMatrix}>{working ? 'Saving…' : 'Save Skill Matrix'}</button>}
+              {canManageSkillMatrix && <button type="button" className="vyavastha-skill-matrix__save" disabled={working || !skillMatrix.employeeId} onClick={saveSkillMatrix}>{(working) && <ButtonLoader />}{(working) && <ButtonLoader />}{working ? 'Saving' : 'Save Skill Matrix'}</button>}
               <button type="button" className="button" disabled={working} onClick={() => window.print()}>Print</button>
               <button type="button" className="button" disabled={working} onClick={() => navigate('/vyavastha/it-assets')}>Close</button>
             </div>

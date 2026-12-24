@@ -317,6 +317,16 @@ try {
   const genericRows = await pool.query('SELECT allocated_qty::numeric AS original_qty,enquiry_qty::numeric AS enquiry_qty FROM vendor_enquiry_items WHERE enquiry_number=$1 ORDER BY source_line_number', [`VE-GENERIC-${stamp}`]);
   check(genericRows.rows.map((row) => `${Number(row.enquiry_qty)}:${Number(row.original_qty)}`).join(',') === '2:12,7:12',
     'generic Vendor Enquiry creation persists each vendor-material quantity in PostgreSQL');
+  const cancelGeneric = await call(`/api/procurement/vendorEnquiry/${encodeURIComponent(`VE-GENERIC-${stamp}`)}`, {
+    method: 'PUT',
+    body: JSON.stringify({ version: genericCreate.body.record.version, data: { status: 'Cancelled' } })
+  });
+  const reopenedCancelledPair = await call('/api/procurement/vendor-enquiries/from-indent', {
+    method: 'POST',
+    body: JSON.stringify({ data: { indentNumber, groups: [{ vendor: vendor('V-GENERIC', 'Generic Path Vendor'), allocations: [{ sourceLineNumber: 1, enquiryQty: 2 }] }] }, createToken: `allocation-cancelled-reopen:${stamp}` })
+  });
+  check(cancelGeneric.status === 200 && reopenedCancelledPair.status === 201,
+    'cancelling an enquiry reopens only its prior vendor/material combinations');
 
   const noAllocationPayload = await call('/api/procurement/vendor-enquiries/from-indent', {
     method: 'POST',
@@ -761,6 +771,12 @@ try {
         })
       });
       check(rejectedPO.status === 409, 'Rejected Vendor Quotations cannot be converted to Purchase Orders');
+      const reopenedRejectedPair = await call('/api/procurement/vendor-enquiries/from-indent', {
+        method: 'POST',
+        body: JSON.stringify({ data: { indentNumber, groups: [{ vendor: vendor(record.vendorId, record.vendorName), allocations: [{ sourceLineNumber: lines[0].sourceLineNumber, enquiryQty: lines[0].quotedQty }] }] }, createToken: `allocation-rejected-reopen:${stamp}` })
+      });
+      check(reopenedRejectedPair.status === 201,
+        'an Admin-rejected quotation reopens its vendor/material pair for a replacement enquiry');
     }
     quotes.push({ number, record, items: lines });
   }

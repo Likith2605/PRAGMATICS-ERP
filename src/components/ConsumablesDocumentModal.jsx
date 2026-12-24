@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { downloadElementAsPdf } from '../utils/consumablesPrint.js';
+import ButtonLoader from './loading/ButtonLoader.jsx';
 
 const ConsumablesDocumentModal = ({
   title,
@@ -68,7 +69,7 @@ const ConsumablesDocumentModal = ({
               disabled={busyAction === 'download'}
               onClick={() => void runDownload()}
             >
-              {busyAction === 'download' ? 'Downloading…' : 'Download PDF'}
+              {(busyAction === 'download') && <ButtonLoader dark />}{busyAction === 'download' ? 'Downloading' : 'Download PDF'}
             </button>
             <button type="button" className="button-primary button-small" onClick={onClose}>
               Close

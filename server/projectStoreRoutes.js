@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { getPool } from './database.js';
 import { safeAuditValues } from './auth.js';
 import { hasPermissionForRole } from './departmentAccess.js';
+import { notifyEvent } from './notificationService.js';
 
 const router = express.Router();
 const bad = (message) => Object.assign(new Error(message), { status: 400 });
@@ -417,10 +418,21 @@ const addFingerprintLock = (client, key) =>
 
 router.get('/projects', requireProjectLookup, handle(async (_req, res) => {
   const result = await getPool().query(
-    `SELECT project_id,project_name,active,source_updated_at
-       FROM project_store_projects
-      WHERE active=true
-      ORDER BY lower(project_name),lower(project_id)`
+    `SELECT project.project_id,project.project_name,project.active,project.source_updated_at,
+            job.customer_name,
+            job.so_number AS sales_order_number
+       FROM project_store_projects project
+       LEFT JOIN LATERAL (
+         SELECT NULLIF(btrim(card.customer_name), '') AS customer_name,
+                NULLIF(btrim(card.so_number), '') AS so_number
+           FROM job_cards card
+          WHERE lower(card.project_id)=lower(project.project_id)
+            AND card.deleted_at IS NULL
+          ORDER BY card.updated_at DESC NULLS LAST, card.created_at DESC NULLS LAST
+          LIMIT 1
+       ) job ON true
+      WHERE project.active=true
+      ORDER BY lower(project.project_name),lower(project.project_id)`
   );
   res.json({ records: result.rows });
 }));
@@ -496,27 +508,9 @@ router.get('/balances', (req,res,next) => has(req,'inventory.view')||has(req,'ma
   res.json({ records: result.rows });
 }));
 
-router.post('/items/map', requireStorePermission('inventory.adjust'), handle(async(req,res)=>{
-  const projectItemCode=text(req.body?.projectItemCode),inventoryItemCode=text(req.body?.inventoryItemCode||projectItemCode);
-  const create=Boolean(req.body?.createMaster);
-  if(!projectItemCode||!inventoryItemCode)throw bad('Project Store item and Item Master code are required.');
-  const result=await withTransaction(async client=>{
-    const projectItem=await client.query('SELECT item_code,material_name,unit,specification FROM project_store_items WHERE item_code=$1 FOR UPDATE',[projectItemCode]);
-    if(!projectItem.rowCount)throw notFound('Project Store item not found.');
-    let master=await client.query('SELECT item_code FROM inventory_items WHERE item_code=$1 AND deleted_at IS NULL FOR UPDATE',[inventoryItemCode]);
-    if(!master.rowCount&&create){
-      const duplicate=await client.query('SELECT item_code FROM inventory_items WHERE lower(item_code)=lower($1) FOR SHARE',[inventoryItemCode]);
-      if(duplicate.rowCount)throw conflict('An Item Master record already uses this code, but it is inactive. Restore or map it instead of creating a duplicate.');
-      master=await client.query(`INSERT INTO inventory_items(item_code,material_name,category,unit,current_qty,payload) VALUES($1,$2,'Raw Material',$3,0,$4::jsonb) RETURNING item_code`,[inventoryItemCode,text(req.body?.materialName)||projectItem.rows[0].material_name,text(req.body?.unit)||projectItem.rows[0].unit,JSON.stringify({specification:projectItem.rows[0].specification})]);
-    }
-    if(!master.rowCount)throw notFound('Active common Item Master record not found.');
-    const mappedElsewhere=await client.query('SELECT item_code FROM project_store_items WHERE inventory_item_code=$1 AND item_code<>$2 FOR SHARE',[inventoryItemCode,projectItemCode]);
-    if(mappedElsewhere.rowCount)throw conflict(`Item Master code ${inventoryItemCode} is already mapped to Project Store item ${mappedElsewhere.rows[0].item_code}.`);
-    await client.query('UPDATE project_store_items SET inventory_item_code=$2,updated_at=now() WHERE item_code=$1',[projectItemCode,inventoryItemCode]);
-    await writeAudit(client,req,{sourceType:'item',sourceRef:projectItemCode,action:create?'PROJECT_ITEM_MASTER_CREATED':'PROJECT_ITEM_MAPPED',after:{projectItemCode,inventoryItemCode}});
-    return {projectItemCode,inventoryItemCode};
-  });res.status(200).json({record:result});
-}));
+/* Item Master Mapping removed - Project Store items use their own project-specific identifiers.
+   The /items/map endpoint and inventory_item_code mapping are no longer required for
+   Project Store workflows. Existing project_store_items records are preserved. */
 
 router.get('/items', requireStoreRead('inventory.view'), handle(async(_req,res)=>{
   const result=await getPool().query('SELECT item_code,material_name,unit,specification,inventory_item_code FROM project_store_items ORDER BY lower(material_name),item_code');
@@ -1478,7 +1472,24 @@ router.post('/material-requests', (req,res,next) => {
     const id=randomUUID(), no=await nextNumber(client,'material-request','PMR');
     const row=(await client.query(`INSERT INTO store_material_requests(request_id,request_number,store_type,project_id,job_card_number,sales_order_ref,employee_id,employee_name,department,status,items,remarks,idempotency_key,payload_fingerprint,created_by) VALUES($1,$2,'PROJECT',$3,$4,$5,$6,$7,$8,'SUBMITTED',$9::jsonb,$10,$11,$12,$13) RETURNING *`,[id,no,project.project_id,jobCardNumber,salesOrderRef,request.employeeId,request.employeeName,request.department,JSON.stringify(normalized),text(body.remarks),key,digest,actorEmail(req)])).rows[0];
     await client.query(`INSERT INTO store_material_request_events(event_id,request_id,action,actor_id,details) VALUES($1,$2,'SUBMITTED',$3,$4::jsonb)`,[randomUUID(),id,actorId(req),JSON.stringify({items:normalized})]);
-    await client.query(`INSERT INTO erp_notifications(id,event_key,target_department,notification_type,title,message,reference_id,navigation_path,created_by) VALUES($1,$2,'Store Department','project_material_request_submitted','Project Store request awaiting approval',$3,$4,'/project-store/material-issues',$5) ON CONFLICT(event_key) DO NOTHING`,[randomUUID(),`project-mr-submit:${id}`,`Project ${project.project_id}, Job Card ${jobCardNumber}: ${no} is awaiting Project Store approval.`,no,actorEmail(req)]);
+    await notifyEvent(client, req, {
+      eventKey: `project-mr-submit:${id}`,
+      targetDepartment: 'Store Department',
+      targetPermission: 'material_request.approve',
+      sourceDepartment: request.department || 'Production Department',
+      type: 'project_material_request_submitted',
+      category: 'requests',
+      severity: 'warning',
+      title: 'Project Store request awaiting approval',
+      message: `Project ${project.project_id}, Job Card ${jobCardNumber}: ${no} is awaiting Project Store approval.`,
+      referenceId: no,
+      documentType: 'Project Material Request',
+      documentNumber: no,
+      action: 'Review Project Store request',
+      actionRequired: 'Review and approve or reject Project Store request',
+      navigationPath: '/project-store/material-issues',
+      metadata: { requestId: id, projectId: project.project_id, jobCardNumber, salesOrderRef, employeeId: request.employeeId, department: request.department }
+    });
     return row;
   }); res.status(201).json({record:result});
 }));
@@ -1513,16 +1524,71 @@ router.post('/material-requests/:requestNumber/:action', (req,res,next) => {
       const issuedItems=r.items.map(item=>({...item,approvedQty:Number(item.quantity),issuedQty:Number(item.quantity),reservedQty:0}));
       const updated=(await client.query("UPDATE store_material_requests SET status='ISSUED',items=$4::jsonb,approved_by=$2,approved_at=now(),issue_ref=$3,updated_at=now() WHERE request_id=$1 RETURNING *",[r.request_id,actorEmail(req),issueNo,JSON.stringify(issuedItems)])).rows[0];
       await client.query(`INSERT INTO store_material_request_events(event_id,request_id,action,actor_id,details) VALUES($1,$2,'APPROVED_AND_ISSUED',$3,$4::jsonb)`,[randomUUID(),r.request_id,actorId(req),JSON.stringify({issueNumber:issueNo})]);
-      await client.query(`INSERT INTO erp_notifications(id,event_key,target_department,notification_type,title,message,reference_id,navigation_path,created_by) VALUES($1,$2,'Production Department','project_material_request_issued','Project material request issued',$3,$4,'/production/material-requests',$5) ON CONFLICT(event_key) DO NOTHING`,[randomUUID(),`project-mr-issued:${r.request_id}`,`${r.request_number} was approved and issued as ${issueNo}.`,r.request_number,actorEmail(req)]);
+      await notifyEvent(client, req, {
+        eventKey: `project-mr-issued:${r.request_id}`,
+        targetDepartment: normalizeDepartment(r.department || 'Production Department'),
+        sourceDepartment: 'Store Department',
+        type: 'project_material_request_issued',
+        category: 'transfers',
+        severity: 'info',
+        title: 'Project material request issued',
+        message: `${r.request_number} was approved and issued as ${issueNo}.`,
+        referenceId: r.request_number,
+        documentType: 'Project Material Request',
+        documentNumber: r.request_number,
+        action: 'Receive Project Store material',
+        actionRequired: 'Acknowledge receipt of issued material',
+        navigationPath: '/production/material-requests',
+        metadata: { requestId: r.request_id, issueNumber: issueNo, projectId: project.project_id, jobCardNumber: r.job_card_number }
+      });
       return updated;
     }
     for(const item of r.items) await client.query('UPDATE project_store_balances SET reserved_qty=GREATEST(0,reserved_qty-$3),version=version+1,updated_at=now() WHERE project_id=$1 AND item_code=$2',[r.project_id,item.itemCode,item.quantity]);
     const status=action==='reject'?'REJECTED':'CANCELLED';
     const updated=(await client.query('UPDATE store_material_requests SET status=$2,rejected_by=$3,rejected_at=now(),rejection_reason=$4,updated_at=now() WHERE request_id=$1 RETURNING *',[r.request_id,status,actorEmail(req),reason])).rows[0];
     await client.query('INSERT INTO store_material_request_events(event_id,request_id,action,actor_id,reason) VALUES($1,$2,$3,$4,$5)',[randomUUID(),r.request_id,status,actorId(req),reason]);
-    await client.query(`INSERT INTO erp_notifications(id,event_key,target_department,notification_type,title,message,reference_id,navigation_path,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,'/production/material-requests',$8) ON CONFLICT(event_key) DO NOTHING`,[randomUUID(),`project-mr-${status.toLowerCase()}:${r.request_id}`,r.department||'Production Department',`project_material_request_${status.toLowerCase()}`,`Project Store request ${status.toLowerCase()}`,`${r.request_number} was ${status.toLowerCase()}${reason?`: ${reason}`:''}.`,r.request_number,actorEmail(req)]);
+    const rejected = status === 'REJECTED';
+    await notifyEvent(client, req, {
+      eventKey: `project-mr-${status.toLowerCase()}:${r.request_id}`,
+      targetDepartment: normalizeDepartment(r.department || 'Production Department'),
+      targetEmployeeId: text(r.employee_id) || null,
+      sourceDepartment: 'Store Department',
+      type: `project_material_request_${status.toLowerCase()}`,
+      category: 'approvals',
+      severity: rejected ? 'danger' : 'neutral',
+      title: `Project Store request ${status.toLowerCase()}`,
+      message: `${r.request_number} was ${status.toLowerCase()}${reason ? `: ${reason}` : ''}.`,
+      referenceId: r.request_number,
+      documentType: 'Project Material Request',
+      documentNumber: r.request_number,
+      action: rejected ? 'Review rejection reason' : 'Request closed',
+      actionRequired: rejected ? 'Review and correct the rejected request' : '',
+      navigationPath: '/production/material-requests',
+      metadata: { requestId: r.request_id, status, reason, decidedBy: actorEmail(req) }
+    });
     return updated;
   }); res.json({record:row});
+}));
+
+// Get project material issues for Production and QC panels.
+router.get('/production/project-material-issues', requireIssueRead, handle(async (req, res) => {
+  const projectId = text(req.query.projectId);
+  const jobCardNumber = text(req.query.jobCardNumber);
+  const values = [projectId];
+  let jobCardFilter = '';
+  if (jobCardNumber) {
+    values.push(jobCardNumber);
+    jobCardFilter = ` AND lower(job_card_number)=lower($${values.length})`;
+  }
+  const result = await getPool().query(
+    `SELECT issue_number FROM project_store_issues
+      WHERE ($1='' OR lower(project_id)=lower($1))${jobCardFilter}
+      ORDER BY issue_date DESC,created_at DESC,issue_number`,
+    values
+  );
+  const records = [];
+  for (const row of result.rows) records.push(await issueView(getPool(), row.issue_number));
+  res.json({ records });
 }));
 
 export default router;

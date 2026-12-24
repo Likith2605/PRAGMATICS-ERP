@@ -47,3 +47,8 @@ export const decidePurchaseRequest = (id, decision, reason = '') =>
     method: 'POST',
     body: JSON.stringify({ reason })
   });
+export const decidePurchaseRequestItem = (id, itemId, data) =>
+  request(`/vyavastha/purchase-requests/${encodeURIComponent(id)}/items/${encodeURIComponent(itemId)}/decision`, {
+    method: 'POST',
+    body: JSON.stringify(data)
+  });

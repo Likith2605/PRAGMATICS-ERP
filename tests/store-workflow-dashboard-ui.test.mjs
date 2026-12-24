@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const dashboard = readFileSync(path.join(root, 'src/pages/WorkflowDashboardPage.jsx'), 'utf8');
+const purchaseRequestApi = readFileSync(path.join(root, 'src/services/vyavasthaPurchaseRequestApi.js'), 'utf8');
+const app = readFileSync(path.join(root, 'src/App.jsx'), 'utf8');
 const css = readFileSync(path.join(root, 'src/pages/store-dashboard.css'), 'utf8');
 
 const storeStart = dashboard.indexOf('const StoreSummary');
@@ -105,9 +107,20 @@ assert.ok(storeSection.includes("navigate(`/quality-checks?receipt=${encodeURICo
 
 // G. Other department dashboards are deliberately untouched.
 assert.ok(dashboard.includes('const PurchaseDashboardContent'), 'Purchase dashboard branch must remain');
-assert.ok(dashboard.includes('{isPurchase && <PurchaseDashboardContent'), 'Purchase dashboard render must remain');
-assert.ok(dashboard.includes('{(isProduction || isAdmin) && ('), 'Production/admin render must remain');
-assert.ok(dashboard.includes('{!isStore && ('), 'non-Store traceability table must remain');
+assert.ok(dashboard.includes('{isPurchaseDashboard && <PurchaseDashboardContent'), 'Purchase dashboard is shared by Purchase and Admin');
+assert.match(dashboard, /import \{ listPurchaseRequests \} from '\.\.\/services\/vyavasthaPurchaseRequestApi\.js';/, 'dashboard imports the existing Purchase Request API');
+assert.match(purchaseRequestApi, /export const listPurchaseRequests = \(\) => request\('\/vyavastha\/purchase-requests'\)/, 'shared Purchase Request API exports the loader used by the dashboard');
+assert.match(dashboard, /loadDashboardSource\('Purchase Requests',[\s\S]*?listPurchaseRequests\(\)/, 'dashboard loads Purchase Requests using the imported API');
+assert.match(app, /path="\/workflow"\s+element=\{<Guard perm=\{\['store\.module', 'purchase\.order', 'production\.view', 'sales_order\.view', 'indent\.view'\]\}>/, 'existing workflow route allows Purchase Department access through purchase.order');
+const purchaseDashboard=dashboard.slice(dashboard.indexOf('const PurchaseDashboardContent'),dashboard.indexOf('\nconst StoreSummary'));
+for(const metric of ['Purchase Requests','Pending Approval','Approved Requests','Rejected Requests','Purchase Orders','POs Partially Received','POs Fully Received','Pending Receipts','Pending QC','Accepted (QC)','Rejected (QC)','Replacement Orders']) assert.ok(purchaseDashboard.includes(metric),`Purchase dashboard count card remains: ${metric}`);
+for(const period of ['month','lastMonth','year','all']) assert.ok(purchaseDashboard.includes(`value="${period}"`),`Purchase dashboard period filter supports ${period}`);
+assert.ok(purchaseDashboard.includes('This Month')&&purchaseDashboard.includes('Last Month')&&purchaseDashboard.includes('This Year')&&purchaseDashboard.includes('All Time'),'period filter exposes the requested labels');
+assert.ok(purchaseDashboard.includes('listPurchaseRequests')===false,'Purchase request data is supplied from the shared loader');
+assert.ok(!purchaseDashboard.includes('Recent purchase transactions')&&!purchaseDashboard.includes('Purchase orders awaiting receipt'),'Purchase dashboard contains no detailed workflow tables');
+assert.ok(dashboard.includes('{isProduction && ('), 'Production workflow render must remain');
+assert.ok(dashboard.includes('{!isStore && !isPurchaseDashboard && ('), 'document chain stays available outside the Purchase Dashboard');
+assert.ok(dashboard.includes('{!isPurchaseDashboard && <Section title="Recent workflow activity">'), 'Purchase Dashboard hides the recent activity table');
 assert.ok(!dashboard.includes('localStorage'), 'dashboard must not add browser business storage');
 
 console.log('Store workflow dashboard UI checks passed (plain tables; no KPI cards or graphical widgets).');

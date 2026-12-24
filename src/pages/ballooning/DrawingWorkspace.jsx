@@ -58,6 +58,8 @@ import {
 import { drawingNumberFor } from '../../utils/ballooning/balloonUtils';
 import { PDF_MIME, XLSX_MIME, saveBlob, openWebmail, openWhatsAppWeb } from '../../utils/ballooning/shareExport';
 import ShareMenu from './ShareMenu';
+import ButtonLoader from '../../components/loading/ButtonLoader.jsx';
+import DeleteIconButton from '../../components/DeleteIconButton.jsx';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorker;
 
@@ -5627,7 +5629,7 @@ const maskTextBand = (canvas) => {
     try {
       setUploading(true);
       setMessage(
-        'Uploading drawing...'
+        'Uploading drawing'
       );
 
       const formData =
@@ -6969,7 +6971,7 @@ const maskTextBand = (canvas) => {
                             Open PDF
                           </button>
 
-                          <button
+                          <DeleteIconButton
                             type="button"
                             onClick={() => {
                               setConfirmDeleteDrawingId(
@@ -6981,9 +6983,9 @@ const maskTextBand = (canvas) => {
                               );
                             }}
                             className="block w-full px-3 py-2 text-left text-sm text-red-600 hover:bg-slate-50"
-                          >
-                            Delete
-                          </button>
+                            label="Delete drawing"
+                            style={{ width: '100%', height: 'auto', minWidth: 0, justifyContent: 'flex-start' }}
+                           />
 
                         </div>
                       ) : null}
@@ -7052,9 +7054,7 @@ const maskTextBand = (canvas) => {
             ) : loadingPdf ? (
 
               <div className="absolute inset-0 flex items-center justify-center">
-                <div className="rounded-lg bg-white px-5 py-4 shadow">
-                  Loading engineering drawing...
-                </div>
+                <div className="rounded-lg bg-white px-5 py-4 shadow"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div>
               </div>
 
             ) : drawingError ? (
@@ -7715,17 +7715,16 @@ const maskTextBand = (canvas) => {
               ) : (
                 <Save size={14} />
               )}
-              {savingCharacteristicId ? 'Saving...' : 'Save'}
+              {(savingCharacteristicId) && <ButtonLoader />}{savingCharacteristicId ? 'Saving' : 'Save'}
             </button>
 
-            {isAdmin() && <button
+            {isAdmin() && <DeleteIconButton
               onClick={() => deleteBalloon(selectedBalloonId)}
               disabled={!editData}
               className="flex w-full items-center justify-center gap-2 rounded border border-red-300 px-3 py-2 text-sm text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <Trash2 size={14} />
-              Delete Balloon
-            </button>}
+              label="Delete Balloon"
+              style={{ width: '100%', height: 'auto', minWidth: 0 }}
+             />}
 
             <button
               type="button"
@@ -7771,16 +7770,16 @@ const maskTextBand = (canvas) => {
                   Cancel
                 </button>}
 
-                <button
+                <DeleteIconButton
                   onClick={() =>
                     deleteDrawing(
                       confirmDeleteDrawingId
                     )
                   }
                   className="rounded bg-red-600 px-4 py-2 text-sm text-white"
-                >
-                  Delete
-                </button>
+                  label="Delete drawing"
+                  style={{ width: 'auto', height: 'auto', minWidth: 0, padding: '8px 16px' }}
+                 />
 
               </div>
 

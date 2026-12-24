@@ -199,6 +199,8 @@ export const ROLE_PERMISSIONS = {
   administrator: ['*'],
   production_manager: [
     'production.view',
+    'purchase_request.create',
+    'purchase_request.view',
     'inventory.item.lookup',
     'production.requirement.manage',
     'job_card.view',

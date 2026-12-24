@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import * as XLSX from 'xlsx';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { authHeaders, getStoredAuth, isAdmin } from '../utils/auth.js';
 import { hasPermission } from '../utils/permissions.js';
 import { useCompanyBranding, NEUTRAL_LOGO_DATA_URI } from '../utils/companyBranding.js';
 import {
+  listConsumablesRequests,
   getConsumablesPurchaseRequest,
   createConsumablesPurchaseRequest,
   updateConsumablesPurchaseRequest,
@@ -13,12 +15,15 @@ import {
   rejectConsumablesPurchaseRequest,
   uploadConsumablesRequestAttachment,
   removeConsumablesRequestAttachment,
-  downloadConsumablesRequestAttachment
+  downloadConsumablesRequestAttachment,
+  updateConsumablesThresholds
 } from '../services/consumablesApi.js';
 import ConsumablesInwardForm from '../components/ConsumablesInwardForm.jsx';
 import ConsumablesOutwardForm from '../components/ConsumablesOutwardForm.jsx';
 import ConsumablesOutwardRegister from '../components/ConsumablesOutwardRegister.jsx';
 import './consumables-store.css';
+import PageSkeleton from '../components/loading/PageSkeleton.jsx';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
 
 const numeric = (value) => Number.isFinite(Number(value)) ? Number(value) : 0;
 const formatDate = (value) => value ? new Date(value).toLocaleString() : '—';
@@ -114,7 +119,7 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
   }));
   const [prFiles, setPrFiles] = useState([]);
   const [prExistingAttachments, setPrExistingAttachments] = useState([]);
-  const [prLoadedId, setPrLoadedId] = useState('');
+  const [loadedPurchaseRequestId, setLoadedPurchaseRequestId] = useState('');
   const [fetchedRequest, setFetchedRequest] = useState(null);
   const [detailError, setDetailError] = useState('');
   const [shareMessage, setShareMessage] = useState('');
@@ -122,6 +127,7 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [employees, setEmployees] = useState([]);
+  const [employeeDepartments, setEmployeeDepartments] = useState([]);
   const [outwards, setOutwards] = useState([]);
   const [materialRequests, setMaterialRequests] = useState([]);
   const [outwardIssueOpen, setOutwardIssueOpen] = useState(false);
@@ -141,27 +147,99 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
   const [draftFrom, setDraftFrom] = useState('');
   const [draftTo, setDraftTo] = useState('');
   const [movementSearch, setMovementSearch] = useState('');
+  const [importPreview, setImportPreview] = useState(null);
+  const [importBusy, setImportBusy] = useState(false);
+  const inventoryFileRef = useRef(null);
+
+  // Material Inward Register state
+  const [inwardOpen, setInwardOpen] = useState(false);
+  const [inwardForm, setInwardForm] = useState({
+    inwardNumber: '',
+    purchaseRequestNumber: '',
+    poNumber: '',
+    vendorName: '',
+    invoiceNumber: '',
+    invoiceDate: '',
+    materialReceivedDate: '',
+    receivedBy: '',
+    remarks: '',
+    items: []
+  });
+  const [approvedPrList, setApprovedPrList] = useState([]);
+
   const [adjust, setAdjust] = useState({
     itemCode: '',
     quantity: '',
     direction: 'IN',
     reason: ''
   });
+  const [reorderLevelInput, setReorderLevelInput] = useState('');
+  const [thresholdBusy, setThresholdBusy] = useState(false);
+  const [thresholdMessage, setThresholdMessage] = useState('');
 
   const load = async () => {
-    try {
-      const names = ['stock', 'requests', 'movements'];
-      const values = await Promise.all(names.map(async (name) => {
-        const response = await fetch(`/api/consumables/${name}`, { headers: authHeaders() });
-        const body = await response.json();
-        if (!response.ok) throw new Error(body.error || 'Load failed');
+    const results = await Promise.allSettled([
+      fetch('/api/consumables/stock', { headers: authHeaders() }).then(async (response) => {
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(body.error || 'Unable to load Consumables inventory');
         return body.records || [];
-      }));
-      setData({ stock: values[0], requests: values[1], movements: values[2] });
+      }),
+      fetch('/api/consumables/movements', { headers: authHeaders() }).then(async (response) => {
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(body.error || 'Unable to load Consumables stock movements');
+        return body.records || [];
+      })
+    ]);
+    if (results[0].status === 'fulfilled') {
+      setData((previous) => ({ ...previous, stock: results[0].value }));
       setError('');
-    } catch (loadError) {
-      setError(loadError.message);
+    } else {
+      setError(results[0].reason?.message || 'Unable to load Consumables inventory');
     }
+    if (results[1].status === 'fulfilled') setData((previous) => ({ ...previous, movements: results[1].value }));
+    try {
+      const requests = await listConsumablesRequests();
+      setData((previous) => ({ ...previous, requests }));
+    } catch {
+      // Inventory and stock movements remain usable when shared PR access is unavailable.
+    }
+  };
+
+  const parseInventoryFile = async (file) => {
+    if (!file) return;
+    if (!/\.(xlsx|xls)$/i.test(file.name)) { setError('Choose an .xlsx or .xls inventory file.'); return; }
+    setImportBusy(true); setError(''); setImportPreview(null);
+    try {
+      const workbook=XLSX.read(await file.arrayBuffer(),{type:'array'});
+      const sheet=workbook.Sheets[workbook.SheetNames[0]];
+      const rows=XLSX.utils.sheet_to_json(sheet,{defval:''});
+      if(!rows.length)throw new Error('The selected worksheet has no inventory rows.');
+      const response=await fetch('/api/consumables/inventory/import/preview',{method:'POST',headers:{...authHeaders(),'Content-Type':'application/json'},body:JSON.stringify({rows})});
+      const body=await response.json().catch(()=>({}));
+      if(!response.ok)throw new Error(body.error||'Unable to preview inventory import.');
+      setImportPreview({fileName:file.name,rows,records:body.records||[],errors:body.errors||[]});
+    } catch(e) { setError(e.message||'Unable to read the inventory workbook.'); }
+    finally { setImportBusy(false); if(inventoryFileRef.current)inventoryFileRef.current.value=''; }
+  };
+
+  const confirmInventoryImport = async () => {
+    if(!importPreview||importPreview.errors.length)return;
+    setImportBusy(true);setError('');
+    try {
+      const response=await fetch('/api/consumables/inventory/import',{method:'POST',headers:{...authHeaders(),'Content-Type':'application/json'},body:JSON.stringify({rows:importPreview.rows})});
+      const body=await response.json().catch(()=>({}));
+      if(!response.ok)throw new Error(body.error||'Inventory import failed.');
+      setImportPreview(null);await Promise.all([load(),loadReorder()]);
+      setShareMessage(`Imported ${body.imported} inventory row${body.imported===1?'':'s'} successfully.`);
+    } catch(e){setError(e.message||'Inventory import failed.');}
+    finally{setImportBusy(false);}
+  };
+
+  const exportInventory = () => {
+    const rows=filteredStock.map((item,index)=>[index+1,item.part_number||'',item.material||'',item.category||'',numeric(item.available_qty??item.quantity),item.unit||'',numeric(item.minimum_quantity),numeric(item.reorder_level)]);
+    const workbook=XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook,XLSX.utils.aoa_to_sheet([['SL No.','Part Number','Material','Category','Quantity','Unit','Min. Level','Reorder Level Alert'],...rows]),'Consumables Inventory');
+    XLSX.writeFile(workbook,`consumables-inventory-${new Date().toISOString().slice(0,10)}.xlsx`);
   };
 
   const loadOutwards = async () => {
@@ -196,6 +274,14 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
     }
   };
 
+  const loadEmployeeDepartments = async () => {
+    try {
+      const response = await fetch('/api/consumables/employees/departments', { headers: authHeaders() });
+      const body = await response.json();
+      if (response.ok) setEmployeeDepartments(body.records || []);
+    } catch { /* The employee list still provides a usable department fallback. */ }
+  };
+
   const loadReorder = async () => {
     try {
       const response = await fetch('/api/consumables/reorder-alerts', { headers: authHeaders() });
@@ -224,8 +310,21 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
     loadMaterialRequests();
     loadReorder();
     loadEmployees('');
+    loadEmployeeDepartments();
     loadReferenceData('/api/inventory/items', 'Consumables item details', setItems);
   }, []);
+
+  useEffect(() => {
+    if (searchParams.get('lowStock') === '1') setInventoryStockFilter('low');
+    const itemCodeParam = searchParams.get('itemCode');
+    if (itemCodeParam && section === 'adjustments') setAdjust((current) => ({ ...current, itemCode: itemCodeParam }));
+    if (itemCodeParam && section === 'inventory') setInventorySearch(itemCodeParam);
+  }, [section, searchParams]);
+
+  useEffect(() => {
+    const selected = data.stock.find((item) => item.item_code === adjust.itemCode);
+    if (selected) setReorderLevelInput(String(numeric(selected.reorder_level)));
+  }, [adjust.itemCode, data.stock]);
 
   useEffect(() => {
     if (!['request-detail', 'request-edit'].includes(section) || !requestIdParam) return undefined;
@@ -244,8 +343,8 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
   const detailRequest = listRequest || fetchedRequest;
 
   useEffect(() => {
-    if (section !== 'request-edit' || !detailRequest || prLoadedId === detailRequest.id) return;
-    setPrLoadedId(detailRequest.id);
+    if (section !== 'request-edit' || !detailRequest || loadedPurchaseRequestId === detailRequest.id) return;
+    setLoadedPurchaseRequestId(detailRequest.id);
     setPrForm({
       requestDate: String(detailRequest.request_date || '').slice(0, 10) || new Date().toISOString().slice(0, 10),
       department: detailRequest.department || '',
@@ -264,7 +363,7 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
     });
     setPrExistingAttachments(Array.isArray(detailRequest.payload?.attachments) ? detailRequest.payload.attachments : []);
     setPrFiles([]);
-  }, [section, detailRequest, prLoadedId]);
+  }, [section, detailRequest, loadedPurchaseRequestId]);
 
   useEffect(() => {
     if (section !== 'request-detail' || !detailRequest) return;
@@ -307,6 +406,28 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
     finally { setBusy(false); }
   };
 
+  const saveReorderLevel = async () => {
+    const selected = data.stock.find((item) => item.item_code === adjust.itemCode);
+    if (!selected) { setError('Select an item first.'); return; }
+    const reorder = Number(reorderLevelInput);
+    if (reorderLevelInput === '' || !Number.isFinite(reorder) || reorder < 0) {
+      setError('Reorder Level must be a non-negative number.');
+      return;
+    }
+    setThresholdBusy(true);
+    setError('');
+    setThresholdMessage('');
+    try {
+      await updateConsumablesThresholds(selected.item_code, { minimum: reorder, reorder });
+      setThresholdMessage(`Reorder level for ${selected.material || selected.item_code} set to ${reorder}.`);
+      await Promise.all([load(), loadReorder()]);
+    } catch (saveError) {
+      setError(saveError.message || 'Reorder level could not be saved.');
+    } finally {
+      setThresholdBusy(false);
+    }
+  };
+
   const postAdjustment = async (event) => {
     event.preventDefault();
     setBusy(true);
@@ -326,33 +447,13 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
     }
   };
 
-  const createReorderRequest = async (row) => {
-    if (busy || Number(row.suggested) <= 0) return;
-    setBusy(true);
-    setError('');
-    try {
-      const response = await fetch('/api/consumables/requests', {
-        method: 'POST',
-        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          sourceType: 'REORDER_ALERT',
-          purpose: `Reorder for ${row.item_code}`,
-          items: [{
-            itemCode: row.item_code,
-            description: row.material_name,
-            quantity: Number(row.suggested),
-            unit: row.unit
-          }]
-        })
-      });
-      const body = await response.json();
-      if (!response.ok) throw new Error(body.error || 'Unable to create reorder request');
-      await Promise.all([load(), loadReorder()]);
-    } catch (saveError) {
-      setError(saveError.message);
-    } finally {
-      setBusy(false);
-    }
+  const createReorderRequest = (row) => {
+    if (Number(row.suggested) <= 0) return;
+    navigate('/vyavastha/purchase-requests', { state: { consumablesReorder: {
+      requestCategory: 'CONSUMABLES_STORE', requestSource: 'REORDER_ALERT',
+      partNumber: row.part_number || row.item_code, materialName: row.material_name,
+      description: row.material_name, quantity: Number(row.suggested), unit: row.unit || 'Nos'
+    } } });
   };
 
   const createIndentFromRequest = async (request) => {
@@ -580,20 +681,28 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
   };
 
   const lowStockCount = useMemo(() =>
-    data.stock.filter((item) => numeric(item.quantity) <= numeric(item.minimum_quantity)).length,
+    data.stock.filter((item) => {
+      const available = numeric(item.available_qty??item.quantity);
+      const alertLevel = Math.max(numeric(item.minimum_quantity), numeric(item.reorder_level));
+      return alertLevel > 0 && available > 0 && available <= alertLevel;
+    }).length,
   [data.stock]);
+  const outOfStockCount = useMemo(() => data.stock.filter((item) => numeric(item.available_qty??item.quantity) <= 0).length,[data.stock]);
   const filteredStock = useMemo(() => {
     const query = inventorySearch.trim().toLowerCase();
     return data.stock.filter((item) => {
       const available = numeric(item.available_qty ?? item.quantity);
+      const alertLevel = Math.max(numeric(item.minimum_quantity), numeric(item.reorder_level));
       if (inventoryStockFilter === 'in' && available <= 0) return false;
       if (inventoryStockFilter === 'out' && available > 0) return false;
       if (inventoryStockFilter === 'low') {
-        const min = numeric(item.minimum_quantity);
-        if (!(available > 0 && min > 0 && available <= min)) return false;
+        if (!(alertLevel > 0 && available <= alertLevel)) return false;
+      }
+      if (inventoryStockFilter === 'critical') {
+        if (!(alertLevel > 0 && available <= 0)) return false;
       }
       if (!query) return true;
-      return [item.item_code, item.material_name, item.category].some((value) =>
+      return [item.part_number, item.material, item.category, item.item_code].some((value) =>
         String(value || '').toLowerCase().includes(query));
     });
   }, [data.stock, inventorySearch, inventoryStockFilter]);
@@ -604,8 +713,8 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
     const availableQty = rows.reduce((sum, item) => sum + numeric(item.available_qty ?? item.quantity), 0);
     const lowStock = rows.filter((item) => {
       const available = numeric(item.available_qty ?? item.quantity);
-      const min = numeric(item.minimum_quantity);
-      return available > 0 && min > 0 && available <= min;
+      const alertLevel = Math.max(numeric(item.minimum_quantity), numeric(item.reorder_level));
+      return available > 0 && alertLevel > 0 && available <= alertLevel;
     }).length;
     const outOfStock = rows.filter((item) => numeric(item.available_qty ?? item.quantity) <= 0).length;
     return { totalItems, availableQty, lowStock, outOfStock };
@@ -671,7 +780,7 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
     const query = movementSearch.trim().toLowerCase();
     if (!query) return data.movements;
     return data.movements.filter((row) =>
-      [row.movement_type, row.item_code, row.employee_name, row.department, row.reference]
+      [row.movement_type, row.item_code, row.employee_name, row.department, row.reference, row.actor_id, row.payload?.givenByName]
         .some((value) => String(value || '').toLowerCase().includes(query)));
   }, [data.movements, movementSearch]);
 
@@ -694,21 +803,31 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
       <div className="store-summary-grid consumables-inventory-summary-grid">
         <article className="store-summary-card"><span>Total Items</span><strong>{inventorySummary.totalItems}</strong></article>
         <article className="store-summary-card"><span>Total Available Qty</span><strong>{inventorySummary.availableQty.toLocaleString(undefined, { maximumFractionDigits: 2 })}</strong></article>
-        <article className="store-summary-card"><span>Low Stock Items</span><strong>{inventorySummary.lowStock}</strong></article>
-        <article className="store-summary-card"><span>Out of Stock Items</span><strong>{inventorySummary.outOfStock}</strong></article>
+        <article className="store-summary-card"><span>Low Stock Items</span><strong>{lowStockCount}</strong></article>
+        <article className="store-summary-card"><span>Out of Stock Items</span><strong>{outOfStockCount}</strong></article>
       </div>
 
       <section className="consumables-section">
         <div className="consumables-section-header inventory-section-header">
-          <div><h2>Item-wise Stock Balance</h2><p>Available quantities, reorder thresholds and stock status for consumables.</p></div>
+          <div><h2>Item-wise Stock Balance</h2><p>Consumables stock quantities and configured reorder alerts.</p></div>
           <span className="consumables-count">{filteredStock.length} of {data.stock.length} items</span>
+          <div className="inventory-actions">
+            <button type="button" className="button-secondary button-small" onClick={async()=>{try{const response=await fetch('/api/consumables/inventory/template',{headers:authHeaders()});if(!response.ok)throw new Error('Unable to download inventory template.');const blob=await response.blob();const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='consumables-inventory-template.xlsx';a.click();URL.revokeObjectURL(url);}catch(e){setError(e.message);}}}>Download Template</button>
+            <button type="button" className="button-secondary button-small" disabled={importBusy} onClick={()=>inventoryFileRef.current?.click()}>{(importBusy) && <ButtonLoader />}{importBusy ? 'Reading' :'Import Excel'}</button>
+            <input ref={inventoryFileRef} hidden type="file" accept=".xlsx,.xls" onChange={(event)=>void parseInventoryFile(event.target.files?.[0])}/>
+            <button type="button" className="button-secondary button-small" onClick={exportInventory}>Export Excel</button>
+            <button type="button" className="button-primary button-small" onClick={()=>navigate('/store/consumables/adjustments')}>Stock Adjustment</button>
+          </div>
         </div>
+        {lowStockCount>0&&<div className="form-error inventory-alert-banner" role="status">{lowStockCount} item{lowStockCount===1?' is':'s are'} at or below their reorder level.</div>}
+        {outOfStockCount>0&&<div className="form-error inventory-alert-banner" role="alert">{outOfStockCount} item{outOfStockCount===1?' is':'s are'} out of stock.</div>}
+        {shareMessage&&<div className="consumables-success" role="status">{shareMessage}</div>}
         <div className="inventory-toolbar">
           <div className="inventory-toolbar-left">
             <label className="inventory-filter-label">
               <span>Search</span>
               <input type="search" className="inventory-search-input" value={inventorySearch} onChange={(event) => setInventorySearch(event.target.value)}
-                placeholder="Search item, code or category" aria-label="Search Consumables inventory" />
+                placeholder="Search part number, material or category" aria-label="Search Consumables inventory" />
             </label>
           </div>
           <div className="inventory-toolbar-right">
@@ -718,6 +837,7 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
                 <option value="all">All items</option>
                 <option value="in">In stock</option>
                 <option value="low">Low stock</option>
+                <option value="critical">Critical stock</option>
                 <option value="out">Out of stock</option>
               </select>
             </label>
@@ -726,30 +846,32 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
         {filteredStock.length === 0
           ? <div className="inventory-empty-state"><p className="inventory-empty-title">No inventory records found</p><p className="inventory-empty-text">{data.stock.length === 0 ? 'No Consumables inventory records are available.' : 'No items match the current search or filter.'}</p></div>
           : <div className="table-responsive"><table className="inventory-table"><thead><tr>
-            <th>Item Code</th><th>Item Name</th><th>Category</th><th>Available</th><th>Reserved</th><th>On Hand</th><th>Unit</th><th>Min. Level</th><th>Reorder Level</th><th>Status</th>
-          </tr></thead><tbody>{filteredStock.map((item) => {
-            const onHand = numeric(item.quantity);
-            const reserved = numeric(item.reserved_qty);
+            <th>SL No.</th><th>Part Number</th><th>Material</th><th>Category</th><th>Quantity</th><th>Unit</th><th>Min. Level</th><th>Reorder Level Alert</th>
+          </tr></thead><tbody>{filteredStock.map((item, index) => {
             const available = numeric(item.available_qty ?? item.quantity);
             const min = numeric(item.minimum_quantity);
             const reorder = numeric(item.reorder_level ?? item.minimum_quantity);
-            const out = available <= 0;
-            const low = !out && min > 0 && available <= min;
+            const alertLevel=Math.max(min,reorder);
+            const statuses=available<=0?['OUT_OF_STOCK']:alertLevel>0&&available<=alertLevel?['LOW_STOCK']:available<min?['LOW_STOCK']:['IN_STOCK'];
             return (
               <tr key={item.item_code}>
-                <td><span className="inventory-code">{item.item_code}</span></td>
-                <td><strong className="inventory-item-name">{item.material_name || '?'}</strong></td>
-                <td>{item.category || '?'}</td>
+                <td className="inventory-qty">{index + 1}</td>
+                <td>{item.part_number || '—'}</td>
+                <td><strong className="inventory-item-name">{item.material || '—'}</strong></td>
+                <td>{item.category || '—'}</td>
                 <td className="inventory-qty">{available.toLocaleString(undefined, { maximumFractionDigits: 4 })}</td>
-                <td className="inventory-qty">{reserved.toLocaleString(undefined, { maximumFractionDigits: 4 })}</td>
-                <td className="inventory-qty">{onHand.toLocaleString(undefined, { maximumFractionDigits: 4 })}</td>
-                <td>{item.unit || '?'}</td>
+                <td>{item.unit || '—'}</td>
                 <td className="inventory-qty">{min.toLocaleString(undefined, { maximumFractionDigits: 4 })}</td>
-                <td className="inventory-qty">{reorder.toLocaleString(undefined, { maximumFractionDigits: 4 })}</td>
-                <td><span className={`inventory-stock-pill ${out ? 'is-out' : low ? 'is-low' : 'is-in'}`}>{out ? 'Out of stock' : low ? 'Low stock' : 'In stock'}</span></td>
+                <td className="inventory-qty">{reorder.toLocaleString(undefined, { maximumFractionDigits: 4 })} {statuses.map((status)=><span key={status} className={`inventory-stock-pill ${status==='IN_STOCK'?'is-in':status==='OUT_OF_STOCK'?'is-out':'is-low'}`}>{status==='OUT_OF_STOCK'?'Out of Stock':status==='LOW_STOCK'?'Low Stock':'In Stock'}</span>)}</td>
               </tr>
             );
           })}</tbody></table></div>}
+        {importPreview&&<div className="inventory-import-preview" role="dialog" aria-modal="true" aria-label="Preview inventory import">
+          <div className="consumables-section-header"><div><h3>Import Preview: {importPreview.fileName}</h3><p>{Math.max(0,importPreview.records.length-importPreview.errors.length)} valid row(s), {importPreview.errors.length} invalid row(s).</p></div><button type="button" className="button-secondary button-small" onClick={()=>setImportPreview(null)}>Close</button></div>
+          {importPreview.errors.length>0&&<ul className="form-error">{importPreview.errors.map((issue,index)=><li key={`${issue.row}-${index}`}>Row {issue.row}: {issue.reason}</li>)}</ul>}
+          <div className="table-responsive"><table><thead><tr><th>Row</th><th>Part Number</th><th>Material</th><th>Category</th><th>Quantity</th><th>Result</th></tr></thead><tbody>{importPreview.records.map((row,index)=><tr key={`${row.row}-${index}`}><td>{row.row}</td><td>{row['Part Number']||'—'}</td><td>{row.Material||'—'}</td><td>{row.Category||'—'}</td><td>{row.Quantity}</td><td>{importPreview.errors.some((issue)=>issue.row===row.row)?'Invalid':row.isNew?'New item':'Update existing'}</td></tr>)}</tbody></table></div>
+          <div className="consumables-form-actions"><button type="button" className="button-secondary" onClick={()=>setImportPreview(null)}>Cancel</button><button type="button" className="button-primary" disabled={importBusy||importPreview.errors.length>0} onClick={()=>void confirmInventoryImport()}>{(importBusy) && <ButtonLoader />}{importBusy ? 'Importing' :'Confirm Import'}</button></div>
+        </div>}
       </section>
     </>
   );
@@ -769,7 +891,7 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
           {isEdit && detailRequest ? <StatusPill status={detailRequest.status} /> : null}
         </div>
         {isEdit && !detailRequest ? (
-          <EmptyState>{detailError || 'Loading purchase request…'}</EmptyState>
+          <EmptyState>{detailError || <PageSkeleton fields={4} showTable={false} />}</EmptyState>
         ) : notEditable ? (
           <EmptyState>
             This request is {statusMeta(detailRequest.status).label.toLowerCase()} and can no longer be edited.
@@ -1056,7 +1178,7 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
     if (!request) {
       return (
         <section className="consumables-section">
-          <EmptyState>{detailError || 'Loading purchase requisition…'}</EmptyState>
+          <EmptyState>{detailError || <PageSkeleton fields={4} showTable={false} />}</EmptyState>
         </section>
       );
     }
@@ -1219,6 +1341,7 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
         <ConsumablesOutwardForm
           stock={data.stock}
           employees={employees}
+          departments={employeeDepartments}
           onCancel={() => setOutwardIssueOpen(false)}
           onPosted={() => Promise.all([load(), loadOutwards(), loadMaterialRequests()])}
         />
@@ -1241,27 +1364,41 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
   );
 
 
-  const renderAdjustments = () => (
+  const renderAdjustments = () => {
+    const selected=data.stock.find((item)=>item.item_code===adjust.itemCode);
+    const current=numeric(selected?.quantity),amount=numeric(adjust.quantity);
+    const revised=adjust.direction==='OUT'?current-amount:current+amount;
+    return (
     <>
       <section className="consumables-section">
         <div className="consumables-section-header"><div><h2>Stock Adjustment</h2><p>Increase or decrease a selected Consumables item.</p></div></div>
-        <form className="consumables-form" onSubmit={postAdjustment}>
-        <label>Item *<select required value={adjust.itemCode}
+        <form className="consumables-form consumables-adjustment-form" onSubmit={postAdjustment}>
+        <label>Part Number *<select required value={adjust.itemCode}
           onChange={(event) => setAdjust({ ...adjust, itemCode: event.target.value })}>
           <option value="">Select item</option>
           {data.stock.map((item) => <option key={item.item_code} value={item.item_code}>
+            {item.part_number ? `${item.part_number} — ` : ''}
             {item.material_name} ({item.item_code}) · available {item.available_qty}
           </option>)}
         </select></label>
+        <label>Material<input readOnly value={selected?.material||'—'}/></label>
+        <label>Current Quantity<input readOnly value={selected?current.toLocaleString(undefined,{maximumFractionDigits:4}):'—'}/></label>
         <label>Adjustment Type *<select value={adjust.direction}
           onChange={(event) => setAdjust({ ...adjust, direction: event.target.value })}>
           <option value="IN">Increase</option><option value="OUT">Decrease</option>
         </select></label>
         <label>Adjustment Quantity *<input type="number" min="0.0001" step="0.0001" required value={adjust.quantity}
           onChange={(event) => setAdjust({ ...adjust, quantity: event.target.value })} /></label>
+        <label>Revised Quantity<input readOnly value={selected?revised.toLocaleString(undefined,{maximumFractionDigits:4}):'—'}/></label>
+        <label>Current Reorder Level<input readOnly value={selected?numeric(selected.reorder_level).toLocaleString(undefined,{maximumFractionDigits:4}):'—'}/></label>
+        <label>Reorder Level / Minimum Stock Level<input type="number" min="0" step="0.0001" inputMode="decimal" placeholder="e.g. 10" value={reorderLevelInput}
+          onChange={(event) => setReorderLevelInput(event.target.value)} /></label>
+        <label>Adjusted By<input readOnly value={auth?.employeeName||auth?.username||auth?.name||auth?.email||'—'}/></label>
+        <label>Date and Time<input readOnly value={new Date().toLocaleString()}/></label>
         <label className="consumables-form-wide">Reason *<input required value={adjust.reason}
           onChange={(event) => setAdjust({ ...adjust, reason: event.target.value })} /></label>
-        <div className="consumables-form-actions"><button className="button-primary" disabled={busy}>Post Adjustment</button></div>
+        <div className="consumables-form-actions"><button className="button-primary" disabled={busy}>Post Adjustment</button><button type="button" className="button-secondary" disabled={thresholdBusy || !adjust.itemCode} onClick={() => void saveReorderLevel()}>{(thresholdBusy) && <ButtonLoader dark />}{(thresholdBusy) && <ButtonLoader />}{thresholdBusy ? 'Saving' : 'Save Reorder Level'}</button></div>
+        {thresholdMessage && <div className="consumables-success consumables-form-wide" role="status">{thresholdMessage}</div>}
         </form>
       </section>
       <section className="consumables-section">
@@ -1274,7 +1411,8 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
                 <td>{row.quantity}</td><td>{row.balance_after}</td><td>{row.reason || '—'}</td></tr>)}</tbody></table></div>}
       </section>
     </>
-  );
+    );
+  };
 
   const renderReorder = () => (
     <section className="consumables-section">
@@ -1282,11 +1420,11 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
       {reorder.length === 0
         ? <EmptyState>No active low-stock reorder alerts.</EmptyState>
         : <div className="table-responsive"><table><thead><tr>
-          <th>Item</th><th>Available</th><th>Minimum</th><th>Open Requests</th><th>Outstanding Procurement</th><th>Suggested</th><th>Action</th>
+          <th>Item</th><th>Available</th><th>Minimum</th><th>Reorder Level</th><th>Shortage</th><th>Open Requests</th><th>Outstanding Procurement</th><th>Suggested</th><th>Action</th>
         </tr></thead><tbody>{reorder.map((row) => (
           <tr key={row.item_code}>
             <td><strong>{row.material_name}</strong><span className="consumables-cell-meta">{row.item_code}</span></td>
-            <td>{row.available}</td><td>{row.minimum}</td>
+            <td>{row.available}</td><td>{row.minimum}</td><td>{row.reorder_level}</td><td>{row.uncovered_shortage}</td>
             <td>{row.open_request_count} · {row.open_requested_quantity}</td>
             <td>Indent {row.indent_outstanding_quantity} · PO {row.po_outstanding_quantity}</td>
             <td>{row.suggested}</td>
@@ -1307,12 +1445,12 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
       {filteredMovements.length === 0
         ? <EmptyState>No Consumables stock movements are available.</EmptyState>
         : <div className="table-responsive"><table><thead><tr>
-          <th>Date</th><th>Transaction Type</th><th>Item</th><th>Quantity</th><th>Balance</th><th>Recipient</th><th>Department</th><th>Reference</th>
+          <th>Date &amp; Time</th><th>Transaction Type</th><th>Item</th><th>Quantity</th><th>Balance</th><th>Recipient</th><th>Department</th><th>Given By</th><th>Reference</th>
         </tr></thead><tbody>{filteredMovements.map((row) => (
           <tr key={row.id}>
             <td>{formatDate(row.created_at)}</td><td><span className={statusClass(row.movement_type)}>{row.movement_type}</span></td>
             <td>{row.item_code}</td><td>{row.quantity}</td><td>{row.balance_after}</td>
-            <td>{row.employee_name || '—'}</td><td>{row.department || '—'}</td><td>{row.reference || '—'}</td>
+            <td>{row.employee_name || '—'}</td><td>{row.department || '—'}</td><td>{row.payload?.givenByName || row.actor_id || '—'}</td><td>{row.reference || '—'}</td>
           </tr>
         ))}</tbody></table></div>}
     </section>
@@ -1336,7 +1474,7 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
     <section className="page-section store-module-page consumables-store-page">
       <div className="page-header">
         <div><p className="page-eyebrow">Store · Consumables Store</p><h1>{pageTitle}</h1>
-          <p>Consumables inventory, requests, receipts, issues and stock activity from existing APIs.</p></div>
+          {section !== 'inventory' && <p>Consumables inventory, requests, receipts, issues and stock activity from existing APIs.</p>}</div>
         {section === 'requests' && (isAdmin() || hasPermission('purchase_request.create')) && (
           <Link className="button-primary cpr-raise-button" to="/store/consumables/raise-request">+ Raise Purchase Request</Link>
         )}
@@ -1346,7 +1484,7 @@ const ConsumablesStorePage = ({ section = 'inventory' }) => {
             className="button-primary cpr-raise-button"
             onClick={() => setOutwardIssueOpen((open) => !open)}
           >
-            + Issue Consumables
+            + Issue Material to Employee
           </button>
         )}
       </div>

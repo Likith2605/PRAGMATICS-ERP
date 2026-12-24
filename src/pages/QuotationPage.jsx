@@ -8,6 +8,7 @@ import { useCompanyBranding } from '../utils/companyBranding.js';
 import { isAdmin } from '../utils/auth.js';
 import { deleteQuotation, listQuotations } from '../services/quotationApi.js';
 import { getQuotationCustomerDetailsFromEnquiry } from '../utils/customerDetails.js';
+import { TableSkeletonRows } from '../components/loading/TableSkeleton.jsx';
 
 const QuotationPage = () => {
   const { logoUrl, companyName: brandName, company: brandCompany } = useCompanyBranding(defaultLogoUrl);
@@ -212,7 +213,7 @@ const QuotationPage = () => {
                 </thead>
                 <tbody>
                   {loading ? (
-                    <tr><td colSpan="6" className="no-history-row">Loading quotations from PostgreSQL…</td></tr>
+                    <TableSkeletonRows columns={6} rows={6} />
                   ) : history.length === 0 ? (
                     <tr>
                       <td colSpan="6" className="no-history-row">

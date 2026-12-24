@@ -27,7 +27,7 @@ import {
 } from '../services/customerPurchaseOrderApi.js';
 import { isAdmin } from '../utils/auth.js';
 import { CUSTOMER_PO_EXCEL_COLUMNS, validateCustomerPOExcelRecord } from '../utils/customerPOExcelImport.js';
-import { Download, Eye, Trash2, Upload, X } from 'lucide-react';
+import { Download, Eye, Upload, X } from 'lucide-react';
 import { getFinancialYearInfo } from '../utils/financialYear.js';
 import { normalizeCustomerDetails } from '../utils/customerDetails.js';
 import { formatCustomerPhone } from '../../shared/customerPhone.js';
@@ -50,6 +50,8 @@ import {
 } from '../utils/customerPOItems.js';
 import CountryCodePhoneInput from '../components/CountryCodePhoneInput.jsx';
 import SearchableSelect from '../components/SearchableSelect.jsx';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 const emptyItem = {
   itemCode: '',
@@ -319,7 +321,7 @@ const CustomerPurchaseOrderPage = () => {
 
     if (!projectId) return;
 
-    setQuotationLookupMessage({ type: 'status', text: 'Loading Project, Customer and linked Quotation from PostgreSQL...' });
+    setQuotationLookupMessage({ type: 'status', text: '' });
     try {
       const [project, quotations, salesOrders] = await Promise.all([
         getEnquiry(projectId),
@@ -855,7 +857,7 @@ const CustomerPurchaseOrderPage = () => {
                 disabled={customerPoAttachmentBusy}
                 onClick={() => uploadPendingCustomerPoAttachments(activeAttachmentPoNumber)}
               >
-                {customerPoAttachmentBusy ? 'Uploading...' : `Upload ${pendingCustomerPoFiles.length} queued document(s)`}
+                {(customerPoAttachmentBusy) && <ButtonLoader />}{customerPoAttachmentBusy ? 'Uploading' : `Upload ${pendingCustomerPoFiles.length} queued document(s)`}
               </button>
             )}
           </div>
@@ -907,9 +909,11 @@ const CustomerPurchaseOrderPage = () => {
                   <Download size={14} /> Download
                 </button>
                 {canManage && (
-                  <button type="button" className="button-secondary button-small" onClick={() => removeCustomerPoAttachment(attachment)}>
-                    <Trash2 size={14} /> Remove
-                  </button>
+                  <DeleteIconButton
+                    label="Remove attachment"
+                    title="Remove attachment"
+                    onClick={() => removeCustomerPoAttachment(attachment)}
+                  />
                 )}
               </div>
             </div>
@@ -1808,7 +1812,7 @@ const CustomerPurchaseOrderPage = () => {
                     >
                       Edit PO
                     </button>
-                    {isAdmin() && <button className="button-delete" onClick={async () => {
+                    {isAdmin() && <DeleteIconButton className="button-delete" onClick={async () => {
                       if (!window.confirm(`Move Customer PO ${selectedPO.poDetails?.customerPoNumber} to the Recycle Bin?`)) return;
                       try {
                         await deleteCustomerPurchaseOrder(selectedPO.poDetails.customerPoNumber, selectedPOVersion, 'Admin soft-deleted Customer PO');
@@ -1816,7 +1820,7 @@ const CustomerPurchaseOrderPage = () => {
                         setSelectedPO(null);
                         setMode('list');
                       } catch (error) { alert(`Customer PO was not deleted: ${error.message}`); }
-                    }}>Delete PO</button>}
+                    }} />}
                     <button
                       className="button-primary"
                       style={{ background: '#2563eb' }}

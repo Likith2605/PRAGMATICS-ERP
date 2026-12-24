@@ -202,7 +202,7 @@ const VendorQuotationReviewPage = () => {
         {quotation && <span className={`status-badge vq-review-status vq-review-status--${String(quotation.status).toLowerCase().replace(/\s+/g, '-')}`}>{quotation.status}</span>}
       </div>
 
-      {loading ? <div className="content-block" role="status">Loading Vendor Quotation from PostgreSQL...</div>
+      {loading ? <div className="content-block" role="status"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div>
         : error ? <div className="content-block form-error" role="alert">{error}</div>
           : quotation && <>
             {detailsWarning && <div className="content-block vq-review-warning" role="status">{detailsWarning}</div>}

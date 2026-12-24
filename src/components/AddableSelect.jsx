@@ -1,6 +1,8 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { createMaster, deleteMaster, listMasters } from '../services/masterApi.js';
+import ButtonLoader from './loading/ButtonLoader.jsx';
+import DeleteIconButton from './DeleteIconButton.jsx';
 
 const ADD_NEW_OPTION = '__ADDABLE_SELECT_ADD_NEW__';
 const clean = (value) => String(value ?? '').trim();
@@ -283,7 +285,7 @@ const AddableSelect = ({
                   <span>{option.label}</span>
                 </button>
                 {canDelete && (
-                  <button
+                  <DeleteIconButton
                     type="button"
                     className="addable-select__delete"
                     aria-label={`Delete ${option.label}`}
@@ -291,7 +293,7 @@ const AddableSelect = ({
                     onClick={(event) => deleteOption(event, option)}
                     onKeyDown={(event) => event.stopPropagation()}
                     disabled={disabled}
-                  >×</button>
+                   />
                 )}
               </div>
             );
@@ -337,7 +339,7 @@ const AddableSelect = ({
               {masterError && <p className="addable-select__error" role="alert">{masterError}</p>}
               <div className="form-actions addable-select__actions">
                 <button type="button" className="button-secondary" onClick={() => setOpen(false)} disabled={saving}>Cancel</button>
-                <button type="submit" className="button-primary" disabled={saving}>{saving ? 'Saving…' : saveLabel}</button>
+                <button type="submit" className="button-primary" disabled={saving}>{(saving) && <ButtonLoader />}{saving ? 'Saving' : saveLabel}</button>
               </div>
             </form>
           </section>

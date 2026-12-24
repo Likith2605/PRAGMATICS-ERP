@@ -11,6 +11,7 @@ import {
 import { normalizeOperation, viewOperation, pendingOperations } from './routingSupport.js';
 import { moveHtStock } from './productionStock.js';
 import { applyProjectSupplySummary, getProjectSupplySummary } from './projectStoreSupply.js';
+import { notifyEvent } from './notificationService.js';
 
 const router = express.Router();
 const SAFE_NUMBER = /^[A-Za-z0-9._:-]{1,100}$/;
@@ -702,25 +703,48 @@ const requirementTransition = async (req, res, allowed, nextStatus, action, opti
     await writeAudit(client, req, { table: 'erp_audit_log', idColumn: 'record_id', global: false, id: number, action, before: { status: current.rows[0].status }, after: { status: nextStatus }, reason: text(req.body?.reason), module: 'production_requirements' });
     if (action === 'SUBMIT') {
       const projectId = text(current.rows[0].project_id || payload.projectId, 'Project ID not specified');
-      await client.query(
-        `INSERT INTO erp_notifications
-           (id, event_key, target_department, notification_type, title, message, reference_id, navigation_path, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-         ON CONFLICT (event_key) DO NOTHING`,
-        [
-          randomUUID(),
-          `item-requirement-submit:${number}:${Number(current.rows[0].version) + 1}`,
-          payload.purchaseType === 'PROJECT_PO' ? 'Purchase Department' : 'Store Department',
-          payload.purchaseType === 'PROJECT_PO' ? 'project_purchase_requirement_submitted' : 'item_requirement_submitted',
-          payload.purchaseType === 'PROJECT_PO' ? 'New Project PO Requirement' : 'New Item Requirement Request',
-          `${payload.purchaseType === 'PROJECT_PO' ? 'New Project PO Requirement' : 'New Item Requirement Request'} ${number} received from Production for Project ${projectId}.`,
-          number,
-          payload.purchaseType === 'PROJECT_PO'
-            ? `/purchase/project-requirements?req=${encodeURIComponent(number)}`
-            : `/store/item-requirements?req=${encodeURIComponent(number)}`,
-          text(req.user?.email)
-        ]
-      );
+      const projectPo = payload.purchaseType === 'PROJECT_PO';
+      const targetDepartment = projectPo ? 'Purchase Department' : 'Store Department';
+      const title = projectPo ? 'New Project PO Requirement' : 'New Item Requirement Request';
+      await notifyEvent(client, req, {
+        eventKey: `item-requirement-submit:${number}:${Number(current.rows[0].version) + 1}`,
+        targetDepartment,
+        sourceDepartment: 'Production Department',
+        type: projectPo ? 'project_purchase_requirement_submitted' : 'item_requirement_submitted',
+        category: 'requests',
+        severity: 'warning',
+        title,
+        message: `${title} ${number} received from Production for Project ${projectId}.`,
+        referenceId: number,
+        documentType: projectPo ? 'Project PO Requirement' : 'Item Requirement',
+        documentNumber: number,
+        action: projectPo ? 'Create Project PO Purchase Indent' : 'Review Item Requirement',
+        actionRequired: projectPo ? 'Create Purchase Indent for Project PO requirement' : 'Review requirement and confirm stock or purchase',
+        navigationPath: projectPo
+          ? `/purchase/project-requirements?req=${encodeURIComponent(number)}`
+          : `/store/item-requirements?req=${encodeURIComponent(number)}`,
+        metadata: { requirementNumber: number, projectId, purchaseType: payload.purchaseType || '', department: targetDepartment }
+      });
+    } else {
+      const cancelled = action === 'CANCEL';
+      const statusLabel = nextStatus || action;
+      await notifyEvent(client, req, {
+        eventKey: `item-requirement-${String(action).toLowerCase()}:${number}:${Number(current.rows[0].version) + 1}`,
+        targetDepartment: normalizeDepartment(current.rows[0].department || 'Production Department'),
+        sourceDepartment: normalizeDepartment(req.user?.department || (purchaseTypeFor(current.rows[0]) === 'PROJECT_PO' ? 'Purchase Department' : 'Store Department')),
+        type: `item_requirement_${String(action).toLowerCase()}`,
+        category: 'approvals',
+        severity: cancelled ? 'danger' : 'success',
+        title: cancelled ? 'Item Requirement Cancelled' : `Item Requirement ${statusLabel}`,
+        message: `Requirement ${number} status changed to ${statusLabel} by ${req.user?.email || 'an authorised user'}${text(req.body?.reason) ? `. Reason: ${text(req.body?.reason)}` : ''}.`,
+        referenceId: number,
+        documentType: 'Item Requirement',
+        documentNumber: number,
+        action: cancelled ? 'Review cancellation' : 'Review updated requirement status',
+        actionRequired: cancelled ? 'Review requirement and raise a new one if needed' : '',
+        navigationPath: `/production/item-requirements?req=${encodeURIComponent(number)}`,
+        metadata: { requirementNumber: number, action, status: statusLabel, reason: text(req.body?.reason) }
+      });
     }
     await client.query('COMMIT');
     res.json({ record: await viewRequirement(client, { ...current.rows[0], ...payload, version: version + 1 }) });

@@ -24,6 +24,7 @@ import {
   buildVendorEnquiryInviteTemplateWorkbook,
   parseVendorEnquiryInviteWorkbook
 } from '../utils/vendorEnquiryInviteExcel.js';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 const STATUS_COLORS = {
   Draft: { bg: '#f1f5f9', color: '#475569' },
@@ -1195,13 +1196,11 @@ const VendorEnquiryPage = () => {
                             >
                               Edit
                             </button>
-                            <button
+                            <DeleteIconButton
                               type="button"
                               className="button-small danger"
                               onClick={() => removeVendor(v.clientId)}
-                            >
-                              Delete
-                            </button>
+                             />
                           </div>
                         </td>
                       </tr>
@@ -1235,7 +1234,7 @@ const VendorEnquiryPage = () => {
 
           <div className="form-actions vendor-enquiry-sticky-actions">
             <button type="button" className="button-secondary" onClick={handleCancelForm}>Cancel</button>
-            <button type="button" className="button-primary" onClick={handleCreate} disabled={busy}>{busy ? editingEnquiry ? 'Saving...' : 'Creating...' : editingEnquiry ? 'Save Changes' : selectedPR.indentNumber ? 'Create Vendor Enquiries' : 'Create Vendor Enquiry'}</button>
+            <button type="button" className="button-primary" onClick={handleCreate} disabled={busy}>{busy ? editingEnquiry ? 'Saving' : 'Creating' : editingEnquiry ? 'Save Changes' : selectedPR.indentNumber ? 'Create Vendor Enquiries' : 'Create Vendor Enquiry'}</button>
           </div>
           {vendorModal && (
             <VendorFormModal
@@ -1560,13 +1559,11 @@ const VendorEnquiryPage = () => {
                           </button>
                         )}
                         {isAdmin() && enq.status === 'Draft' && (
-                          <button
+                          <DeleteIconButton
                             type="button"
                             className="button-small danger"
                             onClick={() => handleDelete(enq.enquiryNumber)}
-                          >
-                            Delete
-                          </button>
+                           />
                         )}
                       </div>
                     </td>

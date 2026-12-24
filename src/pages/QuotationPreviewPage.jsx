@@ -7,6 +7,7 @@ import QuotationPreview from '../components/QuotationPreview.jsx';
 import WorkflowNavigator from '../components/WorkflowNavigator.jsx';
 import { money } from '../utils/currency.js';
 import { getQuotation } from '../services/quotationApi.js';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
 
 const PdfDownloadIcon = () => (
   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -263,7 +264,7 @@ ${getCompanyProfile().email}`;
           </button>
           <button className="button-primary" onClick={handleDownloadPDF} disabled={downloading}>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-              <PdfDownloadIcon /> {downloading ? 'Downloading...' : 'Download PDF'}
+              <PdfDownloadIcon /> {(downloading) && <ButtonLoader />}{(downloading) && <ButtonLoader />}{downloading ? 'Downloading' : 'Download PDF'}
             </span>
           </button>
         </div>
@@ -290,7 +291,7 @@ ${getCompanyProfile().email}`;
 
       <div className="preview-actions no-print" style={{ marginTop: '20px' }}>
         <button className="button-primary" onClick={handleDownloadPDF} disabled={downloading} style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-          <PdfDownloadIcon /> {downloading ? 'Downloading...' : 'Download PDF'}
+          <PdfDownloadIcon /> {(downloading) && <ButtonLoader />}{(downloading) && <ButtonLoader />}{downloading ? 'Downloading' : 'Download PDF'}
         </button>
         <button className="button-secondary" onClick={handlePrintPDF} style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
           <PrintIcon /> Print Quotation

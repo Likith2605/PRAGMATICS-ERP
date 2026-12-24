@@ -194,13 +194,13 @@ ${buildIsolatedApiMockScript(initialStoreApiState, handleStoreApiRequest)}
 
   const text = () => evaluate('document.body.innerText');
   const buttonLabels = () => evaluate(
-    `[...document.querySelectorAll('button')].map(b => b.textContent.trim()).join('|')`
+    `[...document.querySelectorAll('button')].map(b => b.getAttribute('aria-label') || b.textContent.trim()).join('|')`
   );
   const clickButton = async (label, { exact = true, index = 0 } = {}) => {
     const ok = await evaluate(`
       (() => {
         const all = [...document.querySelectorAll('button')];
-        const matches = all.filter(b => ${exact ? `b.textContent.trim() === ${JSON.stringify(label)}` : `b.textContent.includes(${JSON.stringify(label)})`});
+        const matches = all.filter(b => ${exact ? `(b.textContent.trim() === ${JSON.stringify(label)} || b.getAttribute('aria-label') === ${JSON.stringify(label)} || b.title === ${JSON.stringify(label)})` : `(b.textContent.includes(${JSON.stringify(label)}) || b.getAttribute('aria-label')?.includes(${JSON.stringify(label)}))`});
         if (!matches[${index}]) return false;
         matches[${index}].click();
         return true;

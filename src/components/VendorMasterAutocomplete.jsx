@@ -93,7 +93,7 @@ const VendorMasterAutocomplete = ({
               {error}
             </div>
           ) : loading ? (
-            <div className="vendor-autocomplete-empty">Loading Vendor Master…</div>
+            <div className="vendor-autocomplete-empty"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div>
           ) : matches.length === 0 ? (
             <div className="vendor-autocomplete-empty">
               {String(value || '').trim()

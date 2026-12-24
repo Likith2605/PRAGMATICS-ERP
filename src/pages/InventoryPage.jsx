@@ -20,6 +20,7 @@ import {
 import ExcelImportDialog from '../components/ExcelImportDialog.jsx';
 import { Upload } from 'lucide-react';
 import { INVENTORY_EXCEL_COLUMNS, mapInventoryExcelRow, validateInventoryExcelRow, createInventoryItemsFromExcelRows } from '../utils/inventoryExcelImport.js';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 const DEFAULT_CATEGORIES = DEFAULT_INVENTORY_CATEGORIES;
 
@@ -647,12 +648,10 @@ const InventoryPage = ({ view: viewProp }) => {
                                 </button>
                               )}
                               {(isAdmin() || hasPermission('inventory.manage')) && (
-                                <button
+                                <DeleteIconButton
                                   className="button-small danger"
                                   onClick={() => handleDeleteItem(item.id)}
-                                >
-                                  Delete
-                                </button>
+                                 />
                               )}
                             </div>
                           </td>

@@ -581,12 +581,12 @@ if (
               <Route path="/store/project/:section" element={<ProjectStoreRoute />} />
               <Route path="/store/consumables" element={<Navigate to="/store/consumables/dashboard" replace />} />
               <Route path="/store/consumables/dashboard" element={<StoreTypeGuard perm="store.module"><ConsumablesStoreDashboardPage /></StoreTypeGuard>} />
+              <Route path="/store/consumables/requests" element={<StoreTypeGuard perm="purchase_request.view"><Navigate to="/vyavastha/purchase-requests" replace /></StoreTypeGuard>} />
+              <Route path="/store/consumables/requests/:requestId/edit" element={<StoreTypeGuard perm="purchase_request.view"><Navigate to="/vyavastha/purchase-requests" replace /></StoreTypeGuard>} />
+              <Route path="/store/consumables/requests/:requestId" element={<StoreTypeGuard perm="purchase_request.view"><Navigate to="/vyavastha/purchase-requests" replace /></StoreTypeGuard>} />
               <Route path="/store/consumables/reports" element={<StoreTypeGuard perm={['reports.view', 'store.module']}><ConsumablesStoreReportsPage /></StoreTypeGuard>} />
               <Route path="/store/consumables/inventory" element={<StoreTypeGuard perm="inventory.view"><ConsumablesStoreSectionRoute /></StoreTypeGuard>} />
-              <Route path="/store/consumables/raise-request" element={<StoreTypeGuard perm="purchase_request.create"><ConsumablesStoreSectionRoute /></StoreTypeGuard>} />
-              <Route path="/store/consumables/requests" element={<StoreTypeGuard perm="purchase_request.view"><ConsumablesStoreSectionRoute /></StoreTypeGuard>} />
-              <Route path="/store/consumables/requests/:requestId" element={<StoreTypeGuard perm="purchase_request.view"><ConsumablesStorePage section="request-detail" /></StoreTypeGuard>} />
-              <Route path="/store/consumables/requests/:requestId/edit" element={<StoreTypeGuard perm="purchase_request.create"><ConsumablesStorePage section="request-edit" /></StoreTypeGuard>} />
+              <Route path="/store/consumables/raise-request" element={<StoreTypeGuard perm="purchase_request.create"><Navigate to="/vyavastha/purchase-requests" replace /></StoreTypeGuard>} />
               <Route path="/store/consumables/inward" element={<StoreTypeGuard perm={['receipt.view', 'store.module']}><ConsumablesStoreInwardPage /></StoreTypeGuard>} />
               <Route path="/store/consumables/inward/post" element={<StoreTypeGuard perm="receipt.create"><ConsumablesStoreSectionRoute /></StoreTypeGuard>} />
               <Route path="/store/consumables/outward" element={<StoreTypeGuard perm={['inventory.transaction.view', 'material_issue.create']}><ConsumablesStoreSectionRoute /></StoreTypeGuard>} />
@@ -706,7 +706,7 @@ if (
               <Route path="/vyavastha/assets/machinery" element={<Guard perm="inventory.view"><VyavasthaMachineryAssetsPage /></Guard>} />
               <Route path="/vyavastha/it-assets" element={<Guard perm="inventory.view"><VyavasthaITAssetsPage /></Guard>} />
               <Route path="/vyavastha/equipment-assets" element={<Guard perm="inventory.view"><VyavasthaEquipmentAssetsPage /></Guard>} />
-              <Route path="/vyavastha/purchase-requests" element={<VyavasthaPurchaseRequestsPage />} />
+              <Route path="/vyavastha/purchase-requests" element={<Guard perm="purchase_request.view"><VyavasthaPurchaseRequestsPage /></Guard>} />
               <Route path="/vyavastha/import" element={<Guard perm="import.manage"><DataImportPage /></Guard>} />
               <Route path="/vyavastha/complaints/:mode" element={<VyavasthaComplaintsPage />} />
               <Route path="/vyavastha/complaints" element={<VyavasthaComplaintsPage />} />

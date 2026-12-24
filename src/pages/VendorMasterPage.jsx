@@ -12,6 +12,9 @@ import {
   parseVendorImportWorkbook,
   submitVendorImport
 } from '../utils/vendorExcelImport.js';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
+import { TableSkeletonRows } from '../components/loading/TableSkeleton.jsx';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 const EMPTY_FORM = { product: '', name: '', vendorCode: '', address: '', contactPerson: '', phone: '', email: '' };
 
@@ -414,7 +417,7 @@ const VendorMasterPage = () => {
             </thead>
             <tbody>
               {loading ? (
-                <tr><td colSpan={7} className="no-history-row">Loading vendors from PostgreSQL…</td></tr>
+                <TableSkeletonRows columns={7} rows={6} />
               ) : filtered.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="no-history-row">
@@ -448,9 +451,7 @@ const VendorMasterPage = () => {
                         <button type="button" className="button-secondary button-small" onClick={() => openEdit(v)} disabled={busy || importBusy}>
                           Edit
                         </button>{' '}
-                        {isAdmin() && u.total === 0 && <button type="button" className="button-secondary button-small danger" onClick={() => handleDelete(v)} disabled={busy || importBusy}>
-                          Delete
-                        </button>}
+                        {isAdmin() && u.total === 0 && <DeleteIconButton type="button" className="button-secondary button-small danger" onClick={() => handleDelete(v)} disabled={busy || importBusy} />}
                       </td>
                     </tr>
                   );
@@ -557,7 +558,7 @@ const VendorMasterPage = () => {
 
               <div className="form-field" style={{ gridColumn: '1 / -1', display: 'flex', gap: '10px' }}>
                 <button type="submit" className="button-primary" disabled={busy}>
-                  {busy ? 'Saving…' : editSeq != null ? 'Save Changes' : '+ Add Vendor'}
+                  {(busy) && <ButtonLoader />}{busy ? 'Saving' : editSeq != null ? 'Save Changes' : '+ Add Vendor'}
                 </button>
                 <button type="button" className="button-secondary" onClick={() => setShowModal(false)} disabled={busy}>
                   Cancel
@@ -650,7 +651,7 @@ const VendorMasterPage = () => {
                     onClick={confirmVendorImport}
                     disabled={importBusy || importPreview.valid === 0}
                   >
-                    {importBusy ? 'Importing…' : `Import ${importPreview.valid} Valid Vendor(s)`}
+                    {(importBusy) && <ButtonLoader />}{importBusy ? 'Importing' : `Import ${importPreview.valid} Valid Vendor(s)`}
                   </button>
                 </div>
               </>

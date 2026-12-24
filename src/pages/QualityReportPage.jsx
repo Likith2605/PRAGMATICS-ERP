@@ -26,6 +26,7 @@ import { buildReportWorkbook } from '../utils/reportExports.js';
 import { applyReportFilters, validateReportDateRange } from '../utils/reportFilters.js';
 import ReportFilterPanel from '../components/ReportFilterPanel.jsx';
 import './quality-report.css';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
 
 const TABS = [
   { key: 'overall', label: 'Overall Report' },
@@ -511,7 +512,7 @@ const QualityReportPage = () => {
         <button type="button" className="button-secondary button-small" onClick={exportQualityExcel} disabled={loading || Boolean(error)}>Download Excel</button>
         <button type="button" className="button-secondary button-small" onClick={() => window.print()}>Print</button>
         <button type="button" className="button-secondary button-small" onClick={refresh} disabled={busy}>
-          {busy ? 'Syncing...' : 'Refresh'}
+          {(busy) && <ButtonLoader />}{busy ? 'Syncing' : 'Refresh'}
         </button>
         <label className="field-hint" style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
           <input
@@ -524,7 +525,7 @@ const QualityReportPage = () => {
         {lastSync ? <span className="field-hint">Updated {lastSync.toLocaleTimeString('en-IN')}</span> : null}
       </div>
 
-      {loading ? <p role="status" className="field-hint">Loading quality reports from PostgreSQL...</p> : null}
+      {loading ? <p role="status" className="field-hint"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></p> : null}
       {error ? <p className="form-error">{error}</p> : null}
       {message ? <p className="field-hint">{message}</p> : null}
       {filterError ? <p className="form-error" role="alert">{filterError}</p> : null}

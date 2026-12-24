@@ -6,6 +6,7 @@ import {
   updateQuotationTemplate
 } from '../services/quotationApi.js';
 import { isAdmin } from '../utils/auth.js';
+import ButtonLoader from './loading/ButtonLoader.jsx';
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 const fieldTypes = ['text', 'textarea', 'number', 'select', 'readonly'];
@@ -335,7 +336,7 @@ const QuotationTemplateManager = ({ templates, onClose, onSaved }) => {
             <div className="template-modal-actions">
               <button type="button" className="button-secondary" onClick={() => { setDefinition(null); setEditing(null); }}>Cancel</button>
               <button type="button" className="button-secondary" onClick={() => setPreview(true)}>Preview</button>
-              <button type="button" className="button-primary" onClick={save} disabled={saving}>{saving ? 'Saving…' : 'Save Template'}</button>
+              <button type="button" className="button-primary" onClick={save} disabled={saving}>{(saving) && <ButtonLoader />}{(saving) && <ButtonLoader />}{saving ? 'Saving' : 'Save Template'}</button>
             </div>
           </div>
         )}

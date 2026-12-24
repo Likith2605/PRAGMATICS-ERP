@@ -198,7 +198,7 @@ const EmployeeSearchSelect = ({ value = null, onChange, placeholder = 'Search em
       }
     >
       {loading ? (
-        <div className="employee-search-empty">Loading employees…</div>
+        <div className="employee-search-empty"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div>
       ) : loadError ? (
         <div className="employee-search-empty" role="alert">{loadError}</div>
       ) : filtered.length === 0 ? (

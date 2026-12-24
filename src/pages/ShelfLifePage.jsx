@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { getExpiryStatus, EXPIRY_NEAR_DAYS } from '../utils/storeService.js';
 import { listInventoryItems, listInventoryLots, postInventoryAdjustment } from '../services/inventoryApi.js';
 import { hasPermission } from '../utils/permissions.js';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
 
 /**
  * Shelf Life / Expiry Register (Store module).
@@ -153,7 +154,7 @@ const ShelfLifePage = () => {
       </div>
 
       {error && !writeOff && <div role="alert" className="form-error">{error}</div>}
-      {loading && <div role="status" aria-busy="true">Loading shelf-life records from PostgreSQL…</div>}
+      {loading && <div role="status" aria-busy="true"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div>}
 
       {/* Summary tiles */}
       <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '16px' }}>
@@ -194,7 +195,7 @@ const ShelfLifePage = () => {
               {batches.length === 0 ? (
                 <tr>
                   <td colSpan={canAdjust ? 10 : 9} className="no-history-row">
-                    {loading ? 'Loading batches…' : 'No batches with expiry on record. Receive shelf-life material with a Batch / Lot number and Expiry Date to populate this register.'}
+                    {loading ? <span className="erp-skeleton erp-skeleton-inline" aria-hidden="true" /> : 'No batches with expiry on record. Receive shelf-life material with a Batch / Lot number and Expiry Date to populate this register.'}
                   </td>
                 </tr>
               ) : (
@@ -352,7 +353,7 @@ const ShelfLifePage = () => {
                 disabled={saving}
                 style={{ background: '#b91c1c', borderColor: '#b91c1c' }}
               >
-                {saving ? 'Saving…' : 'Confirm Write-off'}
+                {(saving) && <ButtonLoader />}{(saving) && <ButtonLoader />}{saving ? 'Saving' : 'Confirm Write-off'}
               </button>
             </div>
           </div>

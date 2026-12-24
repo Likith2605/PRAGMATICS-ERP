@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import ReportRegister from '../../components/ReportRegister.jsx';
 import { listAdvances } from '../../services/advanceApi.js';
 import { listSupplierInvoicesApi } from '../../services/procurementIntakeApi.js';
+import PageSkeleton from '../../components/loading/PageSkeleton.jsx';
 import {
   buildSupplierOutstandingPartySummary,
   buildSupplierOutstandingRows,
@@ -43,7 +44,7 @@ const SupplierOutstandingPage = () => {
   const statuses = useMemo(() => [...new Set(rows.map((row) => row.paymentStatus))].sort(), [rows]);
   const buckets = ['0–30 days', '31–60 days', '61–90 days', '90+ days'];
 
-  if (loading) return <div className="page-container" style={{ padding: '20px 24px' }}><div role="status">Loading Supplier Invoice and Advance balances from PostgreSQL…</div></div>;
+  if (loading) return <div className="page-container" style={{ padding: '20px 24px' }}><PageSkeleton fields={0} /></div>;
   if (loadError) return <div className="page-container" style={{ padding: '20px 24px' }}><div role="alert" className="form-error">{loadError}</div></div>;
 
   return (

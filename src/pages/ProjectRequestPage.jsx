@@ -11,6 +11,7 @@ import { filterProjectRequests } from '../utils/historySearch.js';
 import { deleteEnquiry, getEnquiry, listEnquiries } from '../services/enquiryApi.js';
 import { listQuotations } from '../services/quotationApi.js';
 import { formatCustomerPhone } from '../../shared/customerPhone.js';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 const ProjectRequestPage = () => {
   const { logoUrl, companyName: brandName, company: brandCompany } = useCompanyBranding(defaultLogoUrl);
@@ -132,6 +133,7 @@ const ProjectRequestPage = () => {
       await deleteEnquiry(id, project.version, reason);
       const updated = await listEnquiries();
       setProjects(updated);
+      window.alert(`Enquiry ${id} deleted successfully.`);
     } catch (error) {
       window.alert(error.message || 'Enquiry deletion failed.');
       return;
@@ -196,7 +198,7 @@ const ProjectRequestPage = () => {
         />
 
         {loadError && <div className="form-error" role="alert">PostgreSQL enquiry load failed: {loadError}</div>}
-        {routeProjectId && detailLoading && <div className="empty-state" role="status">Loading enquiry details from PostgreSQL…</div>}
+        {routeProjectId && detailLoading && <div className="empty-state" role="status"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div>}
         {routeProjectId && detailError && (
           <div className="empty-state" role="alert">
             <h3>Enquiry details unavailable</h3>
@@ -275,7 +277,7 @@ const ProjectRequestPage = () => {
                         <strong>{totalQty} {firstItem.unit || 'Nos'}</strong>
                       </td>
                       <td>
-                        <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
+        <div className="project-request-row-actions">
                           {alreadyQuoted ? (
                             <span
                               className="status-badge st-quoted"
@@ -309,12 +311,10 @@ const ProjectRequestPage = () => {
                               >
                                 Edit
                               </button>
-                              <button
+                              <DeleteIconButton
                                 className="button-small danger"
                                 onClick={() => deleteProject(project.projectId)}
-                              >
-                                Delete
-                              </button>
+                              />
                             </>
                           )}
                         </div>

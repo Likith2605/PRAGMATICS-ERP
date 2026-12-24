@@ -305,9 +305,7 @@ const ProjectIdAutocomplete = ({
           </div>
 
           {projectLoading ? (
-            <div role="status" style={{ padding: '16px 12px', textAlign: 'center', fontSize: '12px', color: '#64748b' }}>
-              Loading Project IDs...
-            </div>
+            <div role="status" style={{ padding: '16px 12px', textAlign: 'center', fontSize: '12px', color: '#64748b' }}><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div>
           ) : projectLoadError ? (
             <div role="alert" style={{ padding: '16px 12px', textAlign: 'center', fontSize: '12px', color: '#b91c1c' }}>
               Could not load Project IDs: {projectLoadError}

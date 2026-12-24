@@ -34,7 +34,8 @@ try {
   put('supplierPOHistory', [null, {}, { reference: 'PO-STALE-LOCAL-TEST', vendor: 'Stale Supplier', payload: {} }]);
   const html = render();
   assert.match(html, /Purchase Dashboard/, 'purchase dashboard renders');
-  assert.match(html, /Loading dashboard data from PostgreSQL/, 'dashboard waits for authoritative API data');
+  assert.match(html, /erp-skeleton-dashboard/, 'dashboard shows skeleton while authoritative API data loads');
+  assert.doesNotMatch(html, /Loading dashboard data from PostgreSQL/, 'dashboard shows no PostgreSQL loading message');
   assert.doesNotMatch(html, /PO-STALE-LOCAL-TEST/, 'dashboard does not render stale browser PO records');
 
   put('supplierInvoiceHistory', [{ reference: 'SI-STALE-LOCAL-TEST' }]);
@@ -42,7 +43,8 @@ try {
     React.createElement(MemoryRouter, null, React.createElement(DashboardPage))
   );
   assert.match(executiveHtml, /Executive Dashboard/, 'executive dashboard renders');
-  assert.match(executiveHtml, /Loading dashboard data from PostgreSQL/, 'executive dashboard waits for all authoritative sources');
+  assert.match(executiveHtml, /erp-skeleton-dashboard/, 'executive dashboard shows skeleton while all authoritative sources load');
+  assert.doesNotMatch(executiveHtml, /Loading dashboard data from PostgreSQL/, 'executive dashboard shows no PostgreSQL loading message');
   assert.doesNotMatch(executiveHtml, /SI-STALE-LOCAL-TEST/, 'executive dashboard ignores stale browser invoice records');
   assert.doesNotMatch(executiveHtml, /Inventory valuation/, 'dashboard does not present partial totals while data is loading');
   console.log('Workflow and executive dashboard render checks passed (PostgreSQL loading; stale local data ignored).');

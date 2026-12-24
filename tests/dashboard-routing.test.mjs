@@ -25,17 +25,20 @@ const appSource = await readFile(new URL('../src/App.jsx', import.meta.url), 'ut
 const salesDashboardCss = await readFile(new URL('../src/pages/sales-dashboard.css', import.meta.url), 'utf8');
 
 assert.doesNotMatch(sidebarSource, /Store Home/, 'Store Home is absent from sidebar labels and icon mapping');
-for (const storeEntry of ['Inventory', 'Items to Review', 'Purchase Indents', 'Material Receipts', 'Vendor Supplier Record', 'Debit Notes', 'Store Issues', 'HT Outsource', 'Material Returns', 'Inventory Transactions', 'Shelf Life / Expiry', 'Workflow Dashboard']) {
+for (const storeEntry of ['Dashboard', 'Inventory', 'Items to Review', 'Purchase Indents', 'Material Receipts', 'Vendor Supplier Record', 'Debit Notes', 'Store Issues', 'HT Outsource', 'Material Returns', 'Inventory Transactions', 'Shelf Life / Expiry']) {
   assert.ok(sidebarSource.includes(`label: '${storeEntry}'`), `Store submenu retains ${storeEntry}`);
 }
+assert.doesNotMatch(sidebarSource, /label:\s*'Workflow Dashboard'/, 'Workflow Dashboard is absent from Admin and Store sidebar entries');
 assert.match(appSource, /<Route path="\/store" element=\{<Navigate to="\/inventory" replace \/>\} \/>/, 'legacy Store Home URL redirects to Inventory');
+assert.match(appSource, /<Route path="\/store\/regular\/dashboard" element=\{<StoreTypeGuard perm="store\.module"><StoreDashboardPage \/><\/StoreTypeGuard>\} \/>/, 'Regular Store keeps its existing dashboard route');
 assert.doesNotMatch(appSource, /import StorePage from '\.\/pages\/StorePage\.jsx'/, 'Store Home page is not routed directly');
 
 const destinations = [
   [{ department: 'Admin', roleKey: 'admin' }, '/'],
   [{ department: 'Sales Department', roleKey: 'sales_employee' }, '/sales-dashboard'],
   [{ department: 'Purchase Department', roleKey: 'purchase_employee' }, '/workflow'],
-  [{ department: 'Store Department', roleKey: 'store_employee' }, '/workflow'],
+  [{ department: 'Store Department', roleKey: 'store_employee' }, '/store/regular/dashboard'],
+  [{ department: 'Store Department', roleKey: 'admin' }, '/'],
   [{ department: 'Production Department', roleKey: 'production_employee' }, '/production'],
   [{ department: 'Unassigned', roleKey: 'employee' }, '/access-denied']
 ];
@@ -49,6 +52,8 @@ assert.equal(PURCHASE_DASHBOARD_LINK.path, '/workflow');
 assert.equal(PURCHASE_DASHBOARD_LINK.perm, 'purchase.order');
 assert.deepEqual(dashboardNavigationItemFor('Sales Department'), SALES_DASHBOARD_LINK);
 assert.deepEqual(dashboardNavigationItemFor('Admin'), ADMIN_DASHBOARD_LINK);
+assert.equal(STORE_DASHBOARD_LINK.path, '/store/regular/dashboard');
+assert.equal(STORE_DASHBOARD_LINK.label, 'Dashboard');
 const salesGroupStart = sidebarSource.indexOf("{ label: 'Sales',");
 const storeGroupStart = sidebarSource.indexOf("{ label: 'Store',", salesGroupStart);
 const salesGroupSource = sidebarSource.slice(salesGroupStart, storeGroupStart);

@@ -1,0 +1,10 @@
+import 'dotenv/config';
+import { getPool, closeDatabase } from '../server/database.js';
+const p = getPool();
+const q = async (label, sql) => { try { const r = await p.query(sql); console.log('\n###', label); console.log(JSON.stringify(r.rows, null, 2).slice(0, 7000)); } catch(e) { console.log('\n###', label, 'ERR', e.message); } };
+await q('department_catalog cols', `SELECT column_name,data_type FROM information_schema.columns WHERE table_name='department_catalog' ORDER BY ordinal_position`);
+await q('department_catalog', `SELECT * FROM department_catalog ORDER BY 1 LIMIT 30`);
+await q('role_catalog cols', `SELECT column_name,data_type FROM information_schema.columns WHERE table_name='role_catalog' ORDER BY ordinal_position`);
+await q('role_catalog', `SELECT * FROM role_catalog ORDER BY 1 LIMIT 40`);
+await q('employees cols', `SELECT column_name,data_type FROM information_schema.columns WHERE table_name='employees' ORDER BY ordinal_position`);
+await closeDatabase();

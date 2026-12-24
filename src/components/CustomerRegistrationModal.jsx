@@ -5,6 +5,7 @@ import { validateContactField } from '../../shared/fieldValidation.js';
 import { customerPhonePayload, validateCustomerPhone } from '../../shared/customerPhone.js';
 import CountryCodePhoneInput from './CountryCodePhoneInput.jsx';
 import { pushNotification } from '../utils/storeService.js';
+import ButtonLoader from './loading/ButtonLoader.jsx';
 
 const blank = { companyName: '', customerName: '', gstin: '', phone: '', countryIso: 'IN', countryCode: '+91', nationalNumber: '', email: '', address: '' };
 
@@ -49,7 +50,7 @@ const CustomerRegistrationModal = ({ onClose, onSaved }) => {
         <label key={field} className={`form-field ${field === 'address' ? 'full-width' : ''}`}><span>{label}</span>{field === 'address' ? <textarea rows="3" value={form[field]} onChange={(e) => update(field, e.target.value)} /> : <input type={field === 'email' ? 'email' : 'text'} value={form[field]} maxLength={field === 'gstin' ? 15 : undefined} onChange={(e) => update(field, field === 'gstin' ? e.target.value.toUpperCase() : e.target.value)} />}</label>
       ))}</div>
       {error && <div role="alert" style={{ color: '#b91c1c', marginTop: 12 }}>{error}</div>}
-      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 20 }}><button type="button" className="button-secondary" onClick={onClose} disabled={saving}>Cancel</button><button type="submit" className="button-primary" disabled={saving}>{saving ? 'Saving…' : 'Save Customer'}</button></div>
+      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 20 }}><button type="button" className="button-secondary" onClick={onClose} disabled={saving}>Cancel</button><button type="submit" className="button-primary" disabled={saving}>{(saving) && <ButtonLoader />}{(saving) && <ButtonLoader />}{saving ? 'Saving' : 'Save Customer'}</button></div>
     </form>
   </div>, document.body);
 };

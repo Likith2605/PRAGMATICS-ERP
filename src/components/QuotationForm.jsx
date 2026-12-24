@@ -26,6 +26,8 @@ import { validateQuantityTiers } from '../utils/quotationPricing.js';
 import { toSerializableQuotationPayload } from '../utils/quotationSerialization.js';
 import CountryCodePhoneInput from './CountryCodePhoneInput.jsx';
 import { formatCustomerPhone } from '../../shared/customerPhone.js';
+import ButtonLoader from './loading/ButtonLoader.jsx';
+import DeleteIconButton from './DeleteIconButton.jsx';
 
 const emptyItem = {
   partNumber: '',
@@ -1079,7 +1081,7 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
     }
     isSavingRef.current = true;
     setIsSaving(true);
-    setStatusMessage('Saving quotation to PostgreSQL…');
+    setStatusMessage('Saving quotation to PostgreSQL');
     try {
       const saved = initialData?.recordVersion
         ? await updateQuotation(payload.quotationDetails.quotationNumber, payload, initialData.recordVersion)
@@ -1326,7 +1328,7 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
               </div>
             )}
             {templateLoadError && <div role="alert" className="field-hint error">{templateLoadError}</div>}
-            {templateLoading && <div role="status" className="field-hint">Loading quotation templates from PostgreSQL…</div>}
+            {templateLoading && <div role="status" className="field-hint"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div>}
             {!templateLoading && !templateLoadError && selectableQuotationTemplates.length === 0 && (
               <div role="alert" className="field-hint error">No active quotation templates are configured in PostgreSQL. Ask an administrator to activate or configure a template.</div>
             )}
@@ -1708,7 +1710,7 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
                                 + Add Sub Part
                               </button>
                             </div>
-                            {quotationMachineItemsLoading && <div className="field-hint" role="status">Loading Inventory Item Master from PostgreSQL…</div>}
+                            {quotationMachineItemsLoading && <div className="field-hint" role="status"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div>}
                             {quotationMachineItemsError && (
                               <div className="field-hint error" role="alert">
                                 {quotationMachineItemsError}{' '}
@@ -1761,13 +1763,11 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
                                         {itemErrors[`subPart-${subIndex}-quantity`] && <small className="form-error">{itemErrors[`subPart-${subIndex}-quantity`]}</small>}
                                       </td>
                                       <td className="sp-act">
-                                        <button
+                                        <DeleteIconButton
                                           type="button"
                                           className="button-secondary button-small button-delete"
                                           onClick={() => deleteSubPart(index, subIndex)}
-                                        >
-                                          Delete
-                                        </button>
+                                         />
                                       </td>
                                     </tr>
                                   ))}
@@ -2012,15 +2012,13 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
                 Save as Template
               </button>
 
-              <button
+              <DeleteIconButton
                 type="button"
                 className="button-secondary button-small button-delete"
                 onClick={() => deleteTermsTemplate(selectedTemplateId)}
                 disabled={!selectedTemplateId}
-                style={{ height: '40px', padding: '8px 16px', display: 'inline-flex', alignItems: 'center' }}
-              >
-                Delete Template
-              </button>
+                style={{ height: '40px', width: '40px', minWidth: '40px', padding: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
+               />
             </div>
             <textarea
               id="termsAndConditions"
@@ -2118,7 +2116,7 @@ const QuotationForm = ({ initialData = null, onCancel = null }) => {
         )}
 
         <div className="form-actions quotation-actions no-print">
-          <button type="submit" className="button-primary" disabled={isSaving}>{isSaving ? 'Saving…' : 'Save'}</button>
+          <button type="submit" className="button-primary" disabled={isSaving}>{(isSaving) && <ButtonLoader />}{isSaving ? 'Saving' : 'Save'}</button>
         </div>
         {statusMessage && <div className="field-success no-print">{statusMessage}</div>}
         {pdfMessage && <div className="field-success no-print">{pdfMessage}</div>}

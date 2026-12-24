@@ -7,6 +7,7 @@ import {
 } from '../services/erpStateSync.js';
 import { acknowledgeRejectedOperation, flushRecords, getRecordsStatus, pullRecordsFromServer, RECORD_MODULE_KEYS } from '../services/recordsSync.js';
 import '../styles/sync-status.css';
+import ButtonLoader from './loading/ButtonLoader.jsx';
 
 /**
  * PostgreSQL connection banner (bottom-right).
@@ -143,7 +144,7 @@ const SyncStatusBar = () => {
   }, [permissionDenied, permissionMessage, permissionScope]);
 
   let mode = 'connecting';
-  let label = 'Connecting to PostgreSQL…';
+  let label = 'Connecting…';
   if (permissionDenied) {
     mode = 'permission';
     label = pending > 0 ? `Permission required — ${pending} change${pending === 1 ? '' : 's'} retained` : 'Permission required for this operation';
@@ -255,7 +256,7 @@ const SyncStatusBar = () => {
           ))}
           {status.permissionDenied && <div><strong>Permission:</strong> {status.lastError}</div>}
           {hasRetryableError && <button type="button" className="sync-status__retry" onClick={retry} disabled={retrying}>
-            {retrying ? 'Retrying…' : 'Retry now'}
+            {(retrying) && <ButtonLoader />}{retrying ? 'Retrying' : 'Retry now'}
           </button>}
         </div>
       )}

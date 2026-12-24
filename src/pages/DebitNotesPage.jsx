@@ -28,6 +28,7 @@ import {
   buildDebitNoteWhatsAppUrl,
   findDebitNoteVendorMaster
 } from '../utils/debitNoteSharing.js';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
 
 /** Mirrors workflowService.DEBIT_NOTE_STATUS so the UI keeps the same vocabulary. */
 export const DEBIT_NOTE_STATUS = Object.freeze({
@@ -392,7 +393,7 @@ const DebitNoteForm = ({ context, existing, preselectedReceiptLine, onDone, onEr
           ← Cancel
         </button>
         <button type="submit" className="button-primary" disabled={errors.length > 0 || saving}>
-          {saving ? 'Saving…' : existing ? 'Save Debit Note' : 'Create Debit Note'}
+          {(saving) && <ButtonLoader />}{(saving) && <ButtonLoader />}{saving ? 'Saving' : existing ? 'Save Debit Note' : 'Create Debit Note'}
         </button>
       </div>
     </form>
@@ -779,7 +780,7 @@ const DebitNoteDetail = ({ note, pendingReplacement = 0, onBack, onRefresh, flas
           {shareOpen && (
             <div className="debit-note-share-menu" role="menu" aria-label="Share Debit Note">
               {vendorLoading ? (
-                <p className="debit-note-share-feedback">Loading Vendor Master contacts…</p>
+                <p className="debit-note-share-feedback"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></p>
               ) : vendorLoadError ? (
                 <p className="debit-note-share-feedback debit-note-share-error" role="alert">
                   {vendorLoadError}
@@ -1104,7 +1105,7 @@ const DebitNotesPage = () => {
 
       {loading && (
         <div className="content-block">
-          <p className="muted-text">Loading Debit Notes from PostgreSQL…</p>
+          <p className="muted-text"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></p>
         </div>
       )}
       {!loading && loadError && (
@@ -1114,10 +1115,10 @@ const DebitNotesPage = () => {
         </div>
       )}
       {detailLoading && !note && (
-        <div className="content-block"><p className="muted-text">Loading Debit Note…</p></div>
+        <div className="content-block"><p className="muted-text"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></p></div>
       )}
       {contextLoading && !context && (
-        <div className="content-block"><p className="muted-text">Loading rejection details…</p></div>
+        <div className="content-block"><p className="muted-text"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></p></div>
       )}
 
       {note && (

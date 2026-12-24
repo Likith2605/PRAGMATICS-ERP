@@ -95,6 +95,122 @@
   outline: none;
 }
 
+.app-shell .project-store-project-selector {
+  position: relative;
+  width: 100%;
+}
+
+.app-shell .project-store-project-input-wrap {
+  position: relative;
+}
+
+.app-shell .project-store-project-input-wrap input {
+  width: 100%;
+  box-sizing: border-box;
+  padding-right: 62px;
+}
+
+.app-shell .project-store-project-actions {
+  position: absolute;
+  top: 0;
+  right: 7px;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--erp-muted);
+  pointer-events: none;
+}
+
+.app-shell .project-store-project-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px;
+  border: 0;
+  border-radius: 4px;
+  color: var(--erp-muted);
+  background: transparent;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.app-shell .project-store-project-actions button:hover {
+  color: var(--erp-navy);
+  background: #eef3f6;
+}
+
+.app-shell .project-store-project-options {
+  position: absolute;
+  z-index: 30;
+  top: calc(100% + 4px);
+  right: 0;
+  left: 0;
+  max-height: min(320px, 55vh);
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--erp-border);
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 10px 25px rgba(16, 41, 68, .16);
+}
+
+.app-shell .project-store-project-options > button {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--erp-text);
+  background: #fff;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.app-shell .project-store-project-options > button:hover,
+.app-shell .project-store-project-options > button.is-active {
+  background: #f0f6f8;
+}
+
+.app-shell .project-store-project-options > button strong {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--erp-navy);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.app-shell .project-store-project-options > button > span,
+.app-shell .project-store-project-options > button small {
+  overflow-wrap: anywhere;
+}
+
+.app-shell .project-store-project-options > button > span {
+  font-size: 12px;
+}
+
+.app-shell .project-store-project-options > button small,
+.app-shell .project-store-project-empty {
+  color: var(--erp-muted);
+  font-size: 11.5px;
+}
+
+.app-shell .project-store-project-empty {
+  padding: 13px 10px;
+  text-align: center;
+}
+
+.app-shell .project-store-selected-project {
+  display: block;
+  margin-top: 5px;
+  color: var(--erp-muted);
+  font-size: 11.5px;
+}
+
 .app-shell .project-store-page .form-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
@@ -563,4 +679,33 @@
   .app-shell .project-store-page .project-store-section-header {
     flex-direction: column;
   }
+}
+.project-store-issue-search {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 42px;
+  margin: 0 0 14px;
+  padding: 0 12px;
+  color: #64748b;
+  background: #fff;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+}
+
+.project-store-issue-search:focus-within {
+  border-color: #7aa8d5;
+  box-shadow: 0 0 0 3px rgb(62 128 190 / 12%);
+}
+
+.project-store-issue-search input {
+  width: 100%;
+  min-width: 0;
+  height: 40px;
+  padding: 0;
+  color: #1f2937;
+  background: transparent;
+  border: 0;
+  outline: 0;
 }

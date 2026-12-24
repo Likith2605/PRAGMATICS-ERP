@@ -1362,6 +1362,8 @@ button {
 .empty-state h3 { margin: 0 0 6px; }
 .empty-state p { margin: 0 auto 18px; max-width: 520px; color: #6b7280; }
 .project-request-table th, .project-request-table td { vertical-align: middle; }
+.project-request-row-actions { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+.history-table.project-request-table th:last-child, .history-table.project-request-table td:last-child { min-width: 260px; }
 .table-actions { display: flex; gap: 7px; }
 .button-small { border: 1px solid #d1d5db; background: #fff; border-radius: 6px; padding: 6px 10px; cursor: pointer; font-size: 12px; }
 .button-small:hover { background: #f3f4f6; }

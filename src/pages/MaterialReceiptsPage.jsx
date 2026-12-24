@@ -32,6 +32,8 @@ import { flushErpStateSync } from '../services/erpStateSync.js';
 import { listModuleRecords } from '../services/moduleRecordsApi.js';
 import { buildMaterialReceiptRejectionReports } from '../utils/rejectionReportView.js';
 import { buildReplacementOptions, getReceiptTypeOptions } from '../utils/replacementEligibility.js';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 const badgeClass = (status) => `status-badge st-${String(status || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}`;
 const num = (v) => Number(v) || 0;
@@ -205,7 +207,7 @@ const MaterialReceiptsPage = () => {
   const refreshReceipts = async () => {
     setReceiptsLoading(true);
     try {
-      const [records, orders] = await Promise.all([listMaterialReceiptsApi(), listPurchaseOrders()]);
+      const [records, orders] = await Promise.all([listMaterialReceiptsApi(), listPurchaseOrders({ storeType: 'REGULAR_STORE' })]);
       setServerReceipts(records);
       setServerPOs(orders);
       setPoLoadError('');
@@ -323,6 +325,10 @@ const MaterialReceiptsPage = () => {
           return {
             poNumber: po.reference,
             ...progress,
+            projectId: progress.projectId || po.projectRef || po.payload?.payload?.poDetails?.projectId || po.payload?.poDetails?.projectId || '',
+            soNumber: progress.soNumber || po.soRef || po.payload?.payload?.poDetails?.soNumber || po.payload?.poDetails?.soNumber || '',
+            vendor: progress.vendor || po.vendor || '',
+            dueDate: progress.dueDate || (po.dueDate && po.dueDate !== '-' ? po.dueDate : ''),
             poStatus: po.status,
             poDocuments: Array.isArray(po.payload?.poDocuments) ? po.payload.poDocuments : []
           };
@@ -382,12 +388,12 @@ const MaterialReceiptsPage = () => {
             refreshReceipts().catch(() => {});
             refreshRejectionData();
           }}>
-            Rejection Reports ({receiptsLoading || rejectionDataLoading ? 'Loading…' : rejections.length})
+            Rejection Reports ({rejectionDataLoading ? <span className="erp-skeleton erp-skeleton-inline" aria-hidden="true" /> : rejections.length})
           </button>
         )}
       </div>
 
-      {receiptsLoading && <p role="status">Loading Material Receipts from PostgreSQL…</p>}
+      {receiptsLoading && <p role="status"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></p>}
 
       {message && (
         <div
@@ -747,7 +753,7 @@ export const ReceiptForm = ({
   const [formPOs, setFormPOs] = useState([]);
   useEffect(() => {
     let active = true;
-    listPurchaseOrders()
+    listPurchaseOrders({ storeType: 'REGULAR_STORE' })
       .then((orders) => { if (active) setFormPOs(orders); })
       .catch(() => { if (active) setFormPOs([]); });
     return () => { active = false; };
@@ -1188,8 +1194,8 @@ export const ReceiptForm = ({
         </div>
       )}
       {refreshingReplacement && (
-        <div role="status" style={{ padding: '10px 12px', marginBottom: 12, border: '1px solid #bfdbfe', borderRadius: 8, background: '#eff6ff', color: '#1e40af' }}>
-          Refreshing replacement availability from PostgreSQL…
+        <div role="status" aria-label="Loading" style={{ padding: '10px 12px', marginBottom: 12, border: '1px solid #bfdbfe', borderRadius: 8, background: '#eff6ff' }}>
+          <span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" />
         </div>
       )}
       {replacementRefreshNotice && (
@@ -1600,7 +1606,7 @@ export const ReceiptForm = ({
           disabled={uploading || savingVendorRecord || refreshingReplacement || Boolean(replacementRefreshError)}
         >
           {mode === 'vendorRecord'
-            ? savingVendorRecord ? 'Saving Vendor Delivery Record…' : 'Save Vendor Delivery Record'
+            ? savingVendorRecord ? 'Saving Vendor Delivery Record' : 'Save Vendor Delivery Record'
             : editing
             ? 'Save Changes'
             : isReplacement
@@ -1667,16 +1673,14 @@ const ReceiptDetail = ({ receipt, qcRecord, qcLoadError, onBack, onEdit, onDelet
               </button>
             )}
             {mode !== 'view' && canCreate && (
-              <button
+              <DeleteIconButton
                 type="button"
                 className="button-secondary button-small"
                 disabled={locked}
                 title={locked || 'Delete this receipt (it is not yet in inventory)'}
                 style={{ color: '#b91c1c', borderColor: '#fecaca' }}
                 onClick={handleDelete}
-              >
-                🗑 Delete
-              </button>
+               />
             )}
             <button
               type="button"
@@ -1952,7 +1956,7 @@ const ReceiptDetail = ({ receipt, qcRecord, qcLoadError, onBack, onEdit, onDelet
                     }
                   }}
                 >
-                  <FileText size={14} aria-hidden="true" /> {reportLoading ? 'Preparing report…' : 'Download QC Report'}
+                  {reportLoading ? <ButtonLoader /> : <FileText size={14} aria-hidden="true" />} {reportLoading ? 'Preparing report' : 'Download QC Report'}
                 </button>
               )}
             {canPost && (
@@ -2253,7 +2257,7 @@ const RejectionsTab = ({ flash, debitNoteLoadError, reports, loading, loadErrors
         <span className="muted-text">PostgreSQL Quality Checks with rejected material</span>
       </div>
       <RecordSearchBar value={search} onChange={setSearch} placeholder="Search rejection report, PO, QC, receipt, vendor..." label="Search rejection reports" />
-      {loading && <p role="status">Loading rejection data from PostgreSQL…</p>}
+      {loading && <p role="status"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></p>}
       {loadErrors.length > 0 && (
         <p role="alert" style={{ color: '#b91c1c', fontWeight: 600 }}>
           Rejection report data is incomplete: {loadErrors.join(' ')}
@@ -2276,7 +2280,7 @@ const RejectionsTab = ({ flash, debitNoteLoadError, reports, loading, loadErrors
             <tbody>
               {visibleRows.length === 0 ? (
                 <tr><td colSpan="14" className="no-history-row">
-                  {loading ? 'Loading rejection data…' : reports.length ? 'No rejection reports match your search.' : 'No completed Quality Checks with rejected material.'}
+                  {loading ? <span className="erp-skeleton erp-skeleton-inline" aria-hidden="true" /> : reports.length ? 'No rejection reports match your search.' : 'No completed Quality Checks with rejected material.'}
                 </td></tr>
               ) : (
                 visibleRows.map(({ record, item, key }) => {

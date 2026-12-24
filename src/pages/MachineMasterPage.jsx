@@ -3,6 +3,9 @@ import { isAdmin } from '../utils/auth.js';
 import { createMachineBatch, createMaster, deleteMaster, getMasterReferences, listMasters, newMasterToken, updateMaster } from '../services/masterApi.js';
 import * as XLSX from 'xlsx';
 import { buildMachineImportTemplateWorkbook, isMachineExcelFile, parseMachineImportWorkbook, submitMachineImport } from '../utils/machineExcelImport.js';
+import { TableSkeletonRows } from '../components/loading/TableSkeleton.jsx';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 const EMPTY_FORM = {
   machineId: '',
@@ -265,7 +268,7 @@ const MachineMasterPage = () => {
             </thead>
             <tbody>
               {loading ? (
-                <tr><td colSpan={admin ? 9 : 8} className="no-history-row">Loading machines from PostgreSQL…</td></tr>
+                <TableSkeletonRows columns={admin ? 9 : 8} rows={6} />
               ) : filtered.length === 0 ? (
                 <tr><td colSpan={admin ? 9 : 8} className="no-history-row">{machines.length === 0 ? 'No machines on record. Add the first machine.' : 'No machines match the search.'}</td></tr>
               ) : (
@@ -288,7 +291,7 @@ const MachineMasterPage = () => {
                           <button type="button" className="button-secondary button-small" onClick={() => toggleStatus(m)} disabled={busy || importBusy}>
                             {m.status === 'Inactive' ? 'Activate' : 'Deactivate'}
                           </button>
-                          <button type="button" className="button-secondary button-small danger" onClick={() => handleDelete(m)} disabled={busy || importBusy}>Delete</button>
+                          <DeleteIconButton type="button" className="button-secondary button-small danger" onClick={() => handleDelete(m)} disabled={busy || importBusy} />
                         </div>
                       </td>
                     )}
@@ -354,7 +357,7 @@ const MachineMasterPage = () => {
 
             <div className="template-modal-actions">
               <button type="button" className="button-secondary" onClick={() => setShowModal(false)} disabled={busy}>Cancel</button>
-              <button type="submit" className="button-primary" disabled={busy}>{busy ? 'Saving…' : 'Save Machine'}</button>
+              <button type="submit" className="button-primary" disabled={busy}>{(busy) && <ButtonLoader />}{busy ? 'Saving' : 'Save Machine'}</button>
             </div>
           </form>
         </div>
@@ -492,9 +495,7 @@ const MachineMasterPage = () => {
                   onClick={confirmImport}
                   disabled={importBusy || importPreview.valid === 0}
                 >
-                  {importBusy
-                    ? 'Importing…'
-                    : `Import ${importPreview.valid} Valid Record${importPreview.valid === 1 ? '' : 's'}${importPreview.total > importPreview.valid ? ` · Skip ${importPreview.total - importPreview.valid} Invalid` : ''}`}
+                  {(importBusy) && <ButtonLoader />}{importBusy ? 'Importing' : `Import ${importPreview.valid} Valid Record${importPreview.valid === 1 ? '' : 's'}${importPreview.total > importPreview.valid ? ` · Skip ${importPreview.total - importPreview.valid} Invalid` : ''}`}
                 </button>
               )}
               <button type="button" className="button-secondary" onClick={() => setShowImportDialog(false)} disabled={importBusy}>

@@ -21,6 +21,8 @@ import {
   getReceiptInvoiceValue,
   getSupplierInvoicePrefill,
 } from '../utils/workflowService.js';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
+import { TableSkeletonRows } from '../components/loading/TableSkeleton.jsx';
 
 const parseINR = (v) => Number(String(v || '').replace(/[^0-9.-]/g, '')) || 0;
 
@@ -539,7 +541,9 @@ const SupplierInvoicePage = () => {
                   </tr>
                 </thead>
                 <tbody>
-                  {filterMaterialRecords(history, invoiceSearch, ['reference','poRef','vendor','date','dueDate','total','balanceDue','status']).length > 0 ? (
+                  {!historyReady && !historyError ? (
+                    <TableSkeletonRows columns={8} rows={6} />
+                  ) : filterMaterialRecords(history, invoiceSearch, ['reference','poRef','vendor','date','dueDate','total','balanceDue','status']).length > 0 ? (
                     filterMaterialRecords(history, invoiceSearch, ['reference','poRef','vendor','date','dueDate','total','balanceDue','status']).map((inv, idx) => (
                       <tr key={idx}>
                         <td>{inv.date}</td>
@@ -1099,7 +1103,7 @@ const SupplierInvoicePage = () => {
                 Cancel
               </button>
               <button type="submit" className="button-primary" disabled={savingInvoice || !historyReady}>
-                {savingInvoice ? 'Saving to PostgreSQL…' : 'Save Supplier Invoice'}
+                {(savingInvoice) && <ButtonLoader />}{(savingInvoice) && <ButtonLoader />}{savingInvoice ? 'Saving' : 'Save Supplier Invoice'}
               </button>
             </div>
           </form>

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { authHeaders } from '../utils/auth.js';
 import './data-import.css';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
 
 const baseApi = () => window.location.port === '5173'
   ? `http://${window.location.hostname || 'localhost'}:3001/api`
@@ -251,10 +252,10 @@ export default function DataImportPage() {
           <div className="data-import-actions">
             {preview
               ? <button type="button" className="button-primary" disabled={working} onClick={() => requestImport(false)}>
-                  {working ? 'Importing...' : `Confirm Import (${preview.summary.imported})`}
+                  {(working) && <ButtonLoader />}{working ? 'Importing' : `Confirm Import (${preview.summary.imported})`}
                 </button>
               : <button type="button" className="button-primary" disabled={working || !file} onClick={() => requestImport(true)}>
-                  {working ? 'Validating...' : 'Import Data'}
+                  {(working) && <ButtonLoader />}{working ? 'Validating' : 'Import Data'}
                 </button>}
             <button type="button" className="button-secondary" onClick={closePage} disabled={working}>Close</button>
           </div>

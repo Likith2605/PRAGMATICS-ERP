@@ -126,7 +126,7 @@ const ReadyToDespatchPage = () => {
   return (
     <div className="page-container" style={{ padding: '20px 24px' }}>
       <div className="content-block" style={{ marginBottom: 14, color: '#475569', fontSize: 13 }}>
-        {loading ? 'Loading sales orders, delivery challans and job cards from PostgreSQL...' : 'Tracks Sales Order items, QC-accepted quantities, dispatches, and Job Card link exceptions.'}
+        {loading ? <span className="erp-skeleton erp-skeleton-inline" aria-hidden="true" /> : 'Tracks Sales Order items, QC-accepted quantities, dispatches, and Job Card link exceptions.'}
       </div>
       {error && <div role="alert" className="form-error">{error}</div>}
       <ReportRegister

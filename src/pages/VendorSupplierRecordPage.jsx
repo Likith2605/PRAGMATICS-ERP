@@ -109,7 +109,7 @@ const VendorSupplierRecordPage = () => {
 
   useEffect(() => {
     let active = true;
-    listPurchaseOrders().then((rows) => { if (active) { setServerPOs(rows); setPoLoadError(''); } })
+    listPurchaseOrders({ storeType: 'REGULAR_STORE' }).then((rows) => { if (active) { setServerPOs(rows); setPoLoadError(''); } })
       .catch((error) => { if (active) { setServerPOs([]); setPoLoadError(`Purchase Orders could not be loaded from PostgreSQL: ${error.message}`); } });
     listMaterialReceiptsApi().then((rows) => { if (active) { setServerReceipts(rows); setReceiptLoadError(''); } })
       .catch((error) => { if (active) { setServerReceipts([]); setReceiptLoadError(`Material Receipts could not be loaded from PostgreSQL: ${error.message}`); } });

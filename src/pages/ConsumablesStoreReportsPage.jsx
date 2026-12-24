@@ -58,7 +58,7 @@ const ConsumablesStoreReportsPage = () => {
       <section className="consumables-section">
         <h2>Material Inward Register</h2>
         {inwards === null
-          ? <p role="status">Loading inward report…</p>
+          ? <p role="status"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></p>
           : errors.some((error) => error.startsWith('Inward report:'))
             ? <p role="status">The inward report could not be loaded.</p>
           : inwards.length === 0
@@ -73,7 +73,7 @@ const ConsumablesStoreReportsPage = () => {
       <section className="consumables-section">
         <h2>Stock Position Report</h2>
         {stock === null
-          ? <p role="status">Loading stock position…</p>
+          ? <p role="status"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></p>
           : errors.some((error) => error.startsWith('Stock position:'))
             ? <p role="status">The stock position report could not be loaded.</p>
           : stock.length === 0
@@ -88,7 +88,7 @@ const ConsumablesStoreReportsPage = () => {
       <section className="consumables-section">
         <h2>Stock Movement Report</h2>
         {movements === null
-          ? <p role="status">Loading stock movements…</p>
+          ? <p role="status"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></p>
           : errors.some((error) => error.startsWith('Stock movement:'))
             ? <p role="status">The stock movement report could not be loaded.</p>
           : movements.length === 0
@@ -103,7 +103,7 @@ const ConsumablesStoreReportsPage = () => {
       <section className="consumables-section">
         <h2>Material Outward Summary</h2>
         {outwards === null
-          ? <p role="status">Loading outward report…</p>
+          ? <p role="status"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></p>
           : errors.some((error) => error.startsWith('Outward report:'))
             ? <p role="status">The outward report could not be loaded.</p>
           : outwards.length === 0

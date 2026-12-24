@@ -6,7 +6,6 @@ import {
   FileCheck2,
   Eye,
   PencilLine,
-  Trash2,
   Copy,
   CheckCircle2,
   ChevronDown,
@@ -19,6 +18,8 @@ import { isAdmin } from '../../utils/auth.js';
 import { drawingNumberFor } from '../../utils/ballooning/balloonUtils';
 import RecordSearchBar from '../../components/RecordSearchBar.jsx';
 import { filterBallooningProjects } from '../../utils/historySearch.js';
+import { TableSkeletonRows } from '../../components/loading/TableSkeleton.jsx';
+import DeleteIconButton from '../../components/DeleteIconButton.jsx';
 
 const getProjectNumber = (project) => project?.projectNumber || project?.projectId || '-';
 const getPartNumber = (project) => project?.partNumber || project?.partName || '-';
@@ -372,14 +373,7 @@ export default function Dashboard() {
 
               {loading ? (
 
-                <tr>
-                  <td
-                    colSpan="9"
-                    className="px-4 py-8 text-center text-slate-500"
-                  >
-                    Loading projects...
-                  </td>
-                </tr>
+                <TableSkeletonRows columns={9} rows={6} />
 
               ) : loadError ? (
                 <tr><td colSpan="9" role="alert" className="px-4 py-8 text-center text-red-700">{loadError}</td></tr>
@@ -511,14 +505,11 @@ export default function Dashboard() {
                         </button>
 
                         {/* DELETE */}
-                        <button
+                        <DeleteIconButton
+                          label="Delete project"
                           onClick={() => deleteProject(project)}
-                          title="Delete project"
                           disabled={actionLoading === project._id}
-                          className="rounded border p-2 text-red-600 hover:bg-red-50 disabled:opacity-50"
-                        >
-                          <Trash2 size={14} />
-                        </button>
+                        />
 
                         {/* COPY */}
                         <button
@@ -541,9 +532,7 @@ export default function Dashboard() {
                     <tr className="border-t bg-slate-50">
                       <td colSpan="9" className="px-4 py-3">
                         {details?.loading ? (
-                          <div className="text-sm text-slate-500">
-                            Loading drawings...
-                          </div>
+                          <div className="text-sm text-slate-500"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div>
                         ) : details?.error ? (
                           <div role="alert" className="text-sm text-red-700">Drawing status could not be loaded from PostgreSQL: {details.error}</div>
                         ) : !details || details.drawings.length === 0 ? (

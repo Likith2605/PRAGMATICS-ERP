@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import SearchableSelect from './SearchableSelect.jsx';
 import { validateQuantityTiers } from '../utils/quotationPricing.js';
+import ButtonLoader from './loading/ButtonLoader.jsx';
 
 const QuantityPricingEntryTable = ({
   items,
@@ -199,7 +200,7 @@ const QuantityPricingEntryTable = ({
                       disabled={inventoryLoading}
                       allowFreeText={true}
                     />
-                    {inventoryLoading && <small>Loading inventory items…</small>}
+                    {inventoryLoading && <small><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></small>}
                     {rowError.partNumber && <div className="field-hint error">{rowError.partNumber}</div>}
                   </td>
                   <td>
@@ -256,7 +257,7 @@ const QuantityPricingEntryTable = ({
             {tierError && <div role="alert" className="form-error">{tierError}</div>}
             <div className="template-modal-actions">
               <button type="button" className="button-secondary" onClick={() => setAddingTier(false)}>Cancel</button>
-              <button type="button" className="button-primary" onClick={saveTier} disabled={savingTier}>{savingTier ? 'Adding…' : 'Add PCS'}</button>
+              <button type="button" className="button-primary" onClick={saveTier} disabled={savingTier}>{(savingTier) && <ButtonLoader />}{savingTier ? 'Adding' : 'Add PCS'}</button>
             </div>
           </div>
         </div>
@@ -278,7 +279,7 @@ const QuantityPricingEntryTable = ({
             {tierError && <div role="alert" className="form-error">{tierError}</div>}
             <div className="template-modal-actions">
               <button type="button" className="button-secondary" onClick={() => setEditingTier(null)}>Cancel</button>
-              <button type="button" className="button-primary" onClick={saveTierEdit} disabled={savingTier}>{savingTier ? 'Saving…' : 'Update Quantity Tier'}</button>
+              <button type="button" className="button-primary" onClick={saveTierEdit} disabled={savingTier}>{(savingTier) && <ButtonLoader />}{(savingTier) && <ButtonLoader />}{savingTier ? 'Saving' : 'Update Quantity Tier'}</button>
             </div>
           </div>
         </div>

@@ -111,7 +111,7 @@ const SalesRegisterPage = () => {
       )}
       <ReportRegister
         title="Sales Register"
-        subTitle={loading ? 'Loading authoritative sales data from PostgreSQL...' : 'Customer-wise invoice register with taxable amounts, GST, and totals'}
+        subTitle="Customer-wise invoice register with taxable amounts, GST, and totals"
         filename={`Sales-Register-${new Date().toISOString().slice(0, 10)}`}
         dateField="date"
         dateFilters={true}

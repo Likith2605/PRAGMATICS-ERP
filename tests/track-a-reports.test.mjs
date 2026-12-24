@@ -123,7 +123,8 @@ try {
       assert.match(html, /Download Excel/, `${name} retains its export controls`);
       assert.match(html, />Print</, `${name} retains its print control`);
     } else {
-      assert.match(html, /Loading report data from PostgreSQL/, `${name} waits for authoritative data`);
+      assert.match(html, /erp-skeleton/, `${name} shows a table skeleton while authoritative data loads`);
+      assert.doesNotMatch(html, /Loading report data from PostgreSQL/, `${name} shows no PostgreSQL loading message`);
     }
     checks.push(`${name} view and PDF/XLSX/Print controls`);
 

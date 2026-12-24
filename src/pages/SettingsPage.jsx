@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { NEUTRAL_LOGO_DATA_URI as defaultLogoUrl } from '../utils/companyBranding.js';
 import { useCompanyBranding, notifyCompanyBrandingUpdated } from '../utils/companyBranding.js';
 import { getCompanySettings, saveCompanySettings } from '../services/masterApi.js';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
 
 export const DEFAULT_COMPANY_SETTINGS = {
   // No company-specific defaults: every company configures its own identity.
@@ -169,12 +170,12 @@ const SettingsPage = () => {
             Reset Defaults
           </button>
           <button className="button-primary" type="button" onClick={handleSaveSettings} disabled={loading || saving}>
-            {saving ? 'Saving…' : 'Save All Settings'}
+            {(saving) && <ButtonLoader />}{(saving) && <ButtonLoader />}{saving ? 'Saving' : 'Save All Settings'}
           </button>
         </div>
       </div>
 
-      {loading && <div role="status" style={{ padding: '10px 14px', marginBottom: 16, color: '#475569' }}>Loading company settings from PostgreSQL…</div>}
+      {loading && <div role="status" style={{ padding: '10px 14px', marginBottom: 16, color: '#475569' }}><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div>}
       {loadError && (
         <div role="alert" style={{ background: '#fef2f2', color: '#991b1b', padding: '12px 18px', borderRadius: 8, marginBottom: 20, border: '1px solid #fecaca' }}>
           {loadError}{' '}

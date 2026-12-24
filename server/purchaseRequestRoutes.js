@@ -3,6 +3,7 @@ import { getPool } from './database.js';
 import { requireAdmin, safeAuditValues } from './auth.js';
 import { hasPermissionForRole, normalizeDepartment } from './departmentAccess.js';
 import { isVyavasthaAdminRole, isVyavasthaManagerRole } from '../shared/vyavasthaRoleMapping.js';
+import { notifyEvent } from './notificationService.js';
 
 const router = express.Router();
 const bad = (message) => Object.assign(new Error(message), { status: 400 });
@@ -170,6 +171,25 @@ router.post('/', async (req, res) => {
     );
     await insertItems(client, id, record.items);
     await audit(client, req, id, 'CREATE', null, record);
+    const sourceDepartment = normalizeDepartment(record.department || record.requestedByDepartment || req.user?.department || 'Store Department');
+    await notifyEvent(client, req, {
+      eventKey: `purchase-request-submitted:${id}`,
+      targetDepartment: 'Purchase Department',
+      targetPermission: 'purchase_request.approve',
+      sourceDepartment,
+      type: 'purchase_request_pending_approval',
+      category: 'approvals',
+      severity: 'warning',
+      title: 'Purchase Request Pending Approval',
+      message: `Purchase Request ${id} from ${sourceDepartment} by ${req.user?.email || record.requestedBy || 'a user'} is awaiting approval.`,
+      referenceId: id,
+      documentType: 'Purchase Request',
+      documentNumber: id,
+      action: 'Approve or reject Purchase Request',
+      actionRequired: 'Review and approve Purchase Request',
+      navigationPath: `/purchase-requests?pr=${encodeURIComponent(id)}`,
+      metadata: { sourceDepartment, requestedBy: record.requestedBy, mrNumber }
+    });
     await client.query('COMMIT');
     res.status(201).json({ record: await rowView(client, saved.rows[0]) });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
@@ -202,6 +222,26 @@ async function transition(req, res, status, action) {
       [row.pr_number, status, JSON.stringify(payload), req.user?.email || '']
     );
     await audit(client, req, row.pr_number, action, row.payload, payload, reason);
+    const sourceDepartment = normalizeDepartment(payload.department || payload.requestedByDepartment || '');
+    const approved = status === 'Approved';
+    await notifyEvent(client, req, {
+      eventKey: `purchase-request-${approved ? 'approved' : 'rejected'}:${row.pr_number}:${Number(row.version) + 1}`,
+      targetDepartment: sourceDepartment || 'Store Department',
+      targetEmployeeId: text(payload.requestedByEmployeeId) || null,
+      sourceDepartment: normalizeDepartment(req.user?.department || 'Purchase Department'),
+      type: approved ? 'purchase_request_approved' : 'purchase_request_rejected',
+      category: 'approvals',
+      severity: approved ? 'success' : 'danger',
+      title: approved ? 'Purchase Request Approved' : 'Purchase Request Rejected',
+      message: `Purchase Request ${row.pr_number} was ${approved ? 'approved' : 'rejected'} by ${req.user?.email || 'an approver'}${reason ? `. Reason: ${reason}` : ''}.`,
+      referenceId: row.pr_number,
+      documentType: 'Purchase Request',
+      documentNumber: row.pr_number,
+      action: approved ? 'Proceed with procurement' : 'Review rejection reason',
+      actionRequired: approved ? 'Proceed with Vendor Enquiry or Purchase Order' : 'Review and correct the rejected request',
+      navigationPath: `/purchase-requests?pr=${encodeURIComponent(row.pr_number)}`,
+      metadata: { status, reason, decidedBy: req.user?.email || '' }
+    });
     await client.query('COMMIT');
     res.json({ record: await rowView(client, saved.rows[0]) });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }

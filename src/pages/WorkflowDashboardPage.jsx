@@ -6,6 +6,7 @@ import {
   ShoppingCart, Users
 } from 'lucide-react';
 import NotificationsPanel from '../components/NotificationsPanel.jsx';
+import DashboardSkeleton from '../components/loading/DashboardSkeleton.jsx';
 import { getCurrentUserInfo, hasPermission } from '../utils/permissions.js';
 import { listProcurementRecords, listPurchaseOrders } from '../services/procurementIntakeApi.js';
 import { listMaterialReceiptQualityChecksApi, listMaterialReceiptsApi } from '../services/materialReceiptApi.js';
@@ -17,6 +18,7 @@ import { getStoreIssues } from '../services/storeApi.js';
 import { listSalesOrders } from '../services/salesOrderApi.js';
 import { listModuleRecords } from '../services/moduleRecordsApi.js';
 import { listAvailabilityChecks } from '../services/availabilityCheckApi.js';
+import { listPurchaseRequests } from '../services/vyavasthaPurchaseRequestApi.js';
 import { listRequirements } from '../services/productionApi.js';
 import { listDispatchRequests } from '../services/productionApi.js';
 import { listPostgresNotifications, markPostgresNotificationsRead } from '../services/notificationApi.js';
@@ -125,8 +127,7 @@ const PurchaseMetric = ({ icon: Icon, label, value, note, tone = 'default', onCl
   return (
     <div className={`purchase-metric purchase-metric--${tone}${onClick ? ' is-clickable' : ''}`} role={onClick ? 'button' : undefined} tabIndex={onClick ? 0 : undefined} onClick={onClick} onKeyDown={onKeyDown}>
       <div className="purchase-metric-heading"><span>{label}</span><Icon size={17} strokeWidth={1.75} aria-hidden="true" /></div>
-      <div className="purchase-metric-value">{value}</div>
-      <div className="purchase-metric-note">{note}</div>
+      <div className="purchase-metric-value">{Number.isFinite(Number(value)) ? Number(value) : 0}</div>
     </div>
   );
 };
@@ -140,124 +141,43 @@ const PurchasePanel = ({ icon: Icon, title, note, children, className = '' }) =>
   </section>
 );
 
-const PurchaseDashboardContent = ({ dash, indents, recentTransactions, supplierCount, navigate }) => {
-  const purchaseOrders = dash.purchase.sections.purchaseOrders || [];
-  const pendingPOs = purchaseOrders.filter((po) => Number(po.pending) > 0 && !/cancel/i.test(String(po.status || '')));
-  const metrics = [
-    { label: 'Indents awaiting procurement', value: dash.purchase.newIndents, note: 'Ready for purchase action', icon: ClipboardList, path: '/purchase-indents', tone: dash.purchase.newIndents ? 'attention' : 'default' },
-    { label: 'Awaiting production', value: dash.purchase.awaitingProduction, note: 'Indent clarification in progress', icon: FileClock, path: '/purchase-indents' },
-    { label: 'Ready to convert', value: dash.purchase.readyToConvert, note: 'Submitted indents', icon: FileCheck2, path: '/purchase-indents', tone: dash.purchase.readyToConvert ? 'attention' : 'default' },
-    { label: 'Purchase orders', value: dash.purchase.posTotal, note: 'Orders on record', icon: ShoppingCart, path: '/purchase-order' },
-    { label: 'Pending receipt', value: dash.purchase.posOpen, note: 'Open quantity remaining', icon: PackageOpen, path: '/material-receipts', tone: dash.purchase.posOpen ? 'attention' : 'default' },
-    { label: 'Partially received', value: dash.purchase.posPartial, note: 'Orders with balance due', icon: PackageCheck, path: '/material-receipts' },
-    { label: 'Fully received', value: dash.purchase.posFull, note: 'Orders received in full', icon: Archive, path: '/material-receipts', tone: 'positive' },
-    { label: 'Tax invoices and receipts', value: dash.purchase.receipts, note: 'Material receipts on record', icon: ReceiptText, path: '/material-receipts' },
-    { label: 'Vendor enquiries', value: dash.purchase.enquiries, note: 'Sourcing requests on record', icon: FileText, path: '/vendor-enquiry' },
-    { label: 'Vendor quotations', value: dash.purchase.quotations, note: 'Supplier offers on record', icon: ReceiptText, path: '/vendor-quotations' },
-    { label: 'Suppliers quoted', value: supplierCount, note: 'Distinct suppliers on quotations', icon: Users, path: '/vendor-master' },
-    { label: 'Rejections awaiting replacement', value: dash.purchase.replacementsPending, note: 'Replacement purchase required', icon: RotateCcw, path: '/material-receipts', tone: dash.purchase.replacementsPending ? 'attention' : 'default' },
-    { label: 'Rejections to send to vendor', value: dash.purchase.rejectionsForVendor, note: 'Vendor follow-up required', icon: CircleAlert, path: '/material-receipts', tone: dash.purchase.rejectionsForVendor ? 'attention' : 'default' }
+const PurchaseDashboardContent = ({ purchaseRequests = [], purchaseOrders = [], qualityChecks = [], indents = [] }) => {
+  const [period,setPeriod]=useState('month');
+  const rowDate=(row)=>row?.requestDate||row?.request_date||row?.poDate||row?.date||row?.submittedAt||row?.createdAt||row?.created_at||row?.receiptDate||row?.dateReceived||row?.inspectionDate||row?.updatedAt||row?.updated_at||row?.indentDate||'';
+  const inPeriod=(row)=>{
+    const raw=rowDate(row);if(!raw)return period==='all';const date=new Date(raw);if(!Number.isFinite(date.getTime()))return false;date.setHours(0,0,0,0);
+    const today=new Date();today.setHours(0,0,0,0);
+    if(period==='month')return date.getFullYear()===today.getFullYear()&&date.getMonth()===today.getMonth();
+    if(period==='lastMonth'){const start=new Date(today.getFullYear(),today.getMonth()-1,1);const end=new Date(today.getFullYear(),today.getMonth(),0);return date>=start&&date<=end;}
+    if(period==='year')return date.getFullYear()===today.getFullYear();
+    return true;
+  };
+  const requests=(Array.isArray(purchaseRequests)?purchaseRequests:[]).filter((row)=>inPeriod(row)&&!/cancel|deleted/i.test(String(row?.status||'')));
+  const pos=(Array.isArray(purchaseOrders)?purchaseOrders:[]).filter((po)=>inPeriod(po)&&!/(cancel|deleted)/i.test(String(po?.status||'')));
+  const qcs=(Array.isArray(qualityChecks)?qualityChecks:[]).filter(inPeriod);
+  const replacements=(Array.isArray(indents)?indents:[]).filter((row)=>inPeriod(row)&&Boolean(row?.replacementFor));
+  const partial=pos.filter((po)=>Number(po?.progress?.received||0)>0&&Number(po?.progress?.pending||0)>0);
+  const fully=pos.filter((po)=>Number(po?.progress?.ordered||0)>0&&Number(po?.progress?.pending||0)<=0);
+  const pendingReceipts=pos.filter((po)=>Number(po?.progress?.pending??po?.pending??0)>0);
+  const pendingQC=pos.filter((po)=>Number(po?.progress?.qcPending||0)>0);
+  const hasQty=(record,key)=>Array.isArray(record?.items)&&record.items.some((item)=>Number(item?.[key]||0)>0);
+  const accepted=qcs.filter((row)=>hasQty(row,'acceptedQty')||/accept/i.test(String(row?.status||row?.result||row?.overallStatus||'')));
+  const rejected=qcs.filter((row)=>hasQty(row,'rejectedQty')||/reject/i.test(String(row?.status||row?.result||row?.overallStatus||'')));
+  const metrics=[
+    {label:'Purchase Requests',value:requests.length,icon:FileText},
+    {label:'Pending Approval',value:requests.filter((row)=>/pending|submitted|awaiting.*approval/i.test(String(row?.status||''))&&!/reject/i.test(String(row?.status||''))).length,icon:FileClock,tone:'attention'},
+    {label:'Approved Requests',value:requests.filter((row)=>/approved/i.test(String(row?.status||''))&&!/partial/i.test(String(row?.status||''))).length,icon:FileCheck2,tone:'positive'},
+    {label:'Rejected Requests',value:requests.filter((row)=>/reject/i.test(String(row?.status||''))).length,icon:CircleAlert,tone:'attention'},
+    {label:'Purchase Orders',value:pos.length,icon:ShoppingCart},
+    {label:'POs Partially Received',value:partial.length,icon:PackageOpen},
+    {label:'POs Fully Received',value:fully.length,icon:PackageCheck,tone:'positive'},
+    {label:'Pending Receipts',value:pendingReceipts.length,icon:ReceiptText,tone:'attention'},
+    {label:'Pending QC',value:pendingQC.length,icon:ClipboardList,tone:'attention'},
+    {label:'Accepted (QC)',value:accepted.length,icon:Archive,tone:'positive'},
+    {label:'Rejected (QC)',value:rejected.length,icon:CircleAlert,tone:'attention'},
+    {label:'Replacement Orders',value:replacements.length,icon:RotateCcw}
   ];
-
-  return (
-    <div className="purchase-dashboard-content">
-      <section className="purchase-metric-section" aria-labelledby="purchase-overview-title">
-        <div className="purchase-section-heading"><div><h2 id="purchase-overview-title">Purchase position</h2><p>Current procurement, receipt, and supplier totals</p></div></div>
-        <div className="purchase-metric-grid">{metrics.map((metric) => <PurchaseMetric key={metric.label} {...metric} onClick={() => navigate(metric.path)} />)}</div>
-      </section>
-
-      <PurchasePanel icon={PackageOpen} title="Purchase orders awaiting receipt" note="Open quantities from current purchase order progress">
-        <div className="history-table-wrapper"><table className="history-table purchase-table purchase-pending-table">
-          <thead><tr><th>PO</th><th>Project ID</th><th>Sales order</th><th>Indent</th><th>Supplier</th><th>Ordered</th><th>Received</th><th>Balance</th><th>Status</th><th>Action</th></tr></thead>
-          <tbody>{pendingPOs.length ? pendingPOs.map((po) => <tr key={po.poNumber}>
-            <td><strong>{po.poNumber}</strong></td><td>{po.projectId || '—'}</td><td>{po.soNumber || '—'}</td><td>{po.indentNumber || '—'}</td><td>{po.vendor || '—'}</td><td>{po.ordered}</td><td>{po.received}</td><td>{po.pending}</td><td><span className={badgeClass(po.status)}>{po.status || 'Pending'}</span></td>
-            <td><button type="button" className="button-small button-secondary" onClick={() => navigate('/purchase-order', { state: { openPO: po.poNumber } })}>Open PO</button></td>
-          </tr>) : <tr><td colSpan="10" className="no-history-row">No purchase orders are awaiting receipt.</td></tr>}</tbody>
-        </table></div>
-      </PurchasePanel>
-
-      <PurchasePanel icon={ArrowDownLeft} title="Recent purchase transactions" note="Latest recorded procurement and receipt activity" className="purchase-recent-panel">
-        <div className="history-table-wrapper"><table className="history-table purchase-table">
-          <thead><tr><th>Date</th><th>Document</th><th>Reference</th><th>Supplier</th><th>Status</th><th>Action</th></tr></thead>
-          <tbody>{recentTransactions.length ? recentTransactions.map((row) => <tr key={row.key}>
-            <td>{row.date || '—'}</td><td>{row.type}</td><td><strong>{row.reference}</strong></td><td>{row.supplier || '—'}</td><td><span className={badgeClass(row.status)}>{row.status || '—'}</span></td>
-            <td><button type="button" className="button-small button-secondary" onClick={() => navigate(row.path, row.state ? { state: row.state } : undefined)}>Open</button></td>
-          </tr>) : <tr><td colSpan="6" className="no-history-row">No purchase transactions are available.</td></tr>}</tbody>
-        </table></div>
-      </PurchasePanel>
-
-      <PurchasePanel icon={Building2} title="Supplier activity" note="Vendor sourcing requests and quotations">
-        <div className="purchase-supplier-grid">
-          <div className="purchase-supplier-table"><h3>Vendor enquiries</h3><QueueTable
-            navigate={navigate} actionRoute="/vendor-enquiry" stateKey="indentNumber"
-            columns={['Enquiry', 'Indent', 'Project ID', 'Materials', 'Suppliers', 'Status']}
-            rows={toRows(dash.purchase.sections.vendorEnquiries, 'enquiryNumber', {
-              Enquiry: 'enquiryNumber', Indent: 'indentNumber', 'Project ID': 'projectId', Materials: 'materialCount', Suppliers: 'vendors', Status: 'status'
-            })}
-            empty="No vendor enquiries are on record."
-          /></div>
-          <div className="purchase-supplier-table"><h3>Vendor quotations</h3><QueueTable
-            navigate={navigate} actionRoute="/vendor-quotations" stateKey="quotationNumber"
-            columns={['Quotation', 'Supplier', 'Enquiry', 'Quantity', 'Total', 'Status']}
-            rows={toRows(dash.purchase.sections.vendorQuotations, 'quotationNumber', {
-              Quotation: 'quotationNumber', Supplier: 'vendor', Enquiry: 'enquiryNumber', Quantity: 'quantity', Total: (row) => row.totalAmount, Status: 'status'
-            })}
-            empty="No vendor quotations are on record."
-          /></div>
-        </div>
-      </PurchasePanel>
-
-      <PurchasePanel icon={ClipboardList} title="Purchase indents awaiting procurement">
-        <QueueTable navigate={navigate} actionRoute="/purchase-indents" stateKey="indentNumber"
-          columns={['Indent', 'Date', 'SO', 'Project ID', 'Customer', 'Materials', 'Purchase Qty', 'Required Date', 'Status']}
-          rows={toRows(dash.purchase.sections.indentsAwaitingProcurement, 'indentNumber', {
-            Indent: 'indentNumber', Date: 'indentDate', SO: 'soNumber', 'Project ID': 'projectId', Customer: 'customer', Materials: 'materialCount', 'Purchase Qty': 'purchaseQty', 'Required Date': 'requiredDate', Status: 'status'
-          })}
-          empty="No purchase indent is waiting for procurement action."
-        />
-      </PurchasePanel>
-
-      <PurchasePanel icon={ShoppingCart} title="Purchase order status" note="Ordered, received, quality, and fulfillment quantities">
-        <QueueTable navigate={navigate} actionRoute="/purchase-order" stateKey="poNumber"
-          columns={['PO', 'Project ID', 'SO', 'Indent', 'Supplier', 'Ordered', 'Original Received', 'Original Accepted', 'Rejected', 'Replacement Received', 'Replacement Accepted', 'Total Accepted', 'Physical Receipt Balance', 'Accepted Quantity Shortage', 'QC Pending', 'Status', 'Fulfillment']}
-          rows={toRows(purchaseOrders, 'poNumber', {
-            PO: 'poNumber', 'Project ID': 'projectId', SO: 'soNumber', Indent: 'indentNumber', Supplier: 'vendor', Ordered: 'ordered', 'Original Received': 'originalArrived', 'Original Accepted': 'originalAccepted', Rejected: 'rejected', 'Replacement Received': 'replacementArrived', 'Replacement Accepted': 'replacementAccepted', 'Total Accepted': 'totalAccepted', 'Physical Receipt Balance': 'physicalReceiptBalance', 'Accepted Quantity Shortage': 'acceptedQuantityShortage', 'QC Pending': 'qcPending', Status: 'status', Fulfillment: 'fulfillmentStatus'
-          })}
-          empty="No purchase orders raised yet."
-        />
-      </PurchasePanel>
-
-      <PurchasePanel icon={RotateCcw} title="Rejections awaiting replacement purchase">
-        <QueueTable navigate={navigate} actionRoute="/material-receipts" stateKey="rejectionNumber"
-          columns={['Rejection report', 'PO', 'Project ID', 'Supplier', 'Rejected Qty', 'Status']}
-          rows={toRows(dash.purchase.sections.rejectionsAwaitingReplacement, 'rejectionNumber', {
-            'Rejection report': 'rejectionNumber', PO: 'poNumber', 'Project ID': 'projectId', Supplier: 'vendor', 'Rejected Qty': 'rejectedQty', Status: 'status'
-          })}
-          empty="Every rejection has a replacement order in progress."
-        />
-      </PurchasePanel>
-
-      <PurchasePanel icon={PackageCheck} title="Replacement orders">
-        <QueueTable navigate={navigate} actionRoute="/purchase-indents" stateKey="indentNumber"
-          columns={['Replacement indent', 'Project ID', 'SO', 'Replacement PO', 'Purchase Qty', 'Status']}
-          rows={toRows(dash.purchase.sections.replacementOrders, 'indentNumber', {
-            'Replacement indent': 'indentNumber', 'Project ID': 'projectId', SO: 'soNumber', 'Replacement PO': 'poNumber', 'Purchase Qty': 'purchaseQty', Status: 'status'
-          })}
-          empty="No replacement order has been raised yet."
-        />
-      </PurchasePanel>
-
-      <PurchasePanel icon={FileText} title="All purchase indents">
-        <div className="history-table-wrapper"><table className="history-table purchase-table">
-          <thead><tr><th>Indent</th><th>Project ID</th><th>SO</th><th>Customer</th><th>Materials</th><th>Status</th><th>PO</th><th>Action</th></tr></thead>
-          <tbody>{indents.length ? indents.map((indent) => <tr key={indent.indentNumber}>
-            <td><strong>{indent.indentNumber}</strong></td><td>{indent.projectId || '—'}</td><td>{indent.soNumber || '—'}</td><td>{indent.customer || '—'}</td><td>{indent.items?.length || 0}</td><td><span className={badgeClass(indent.status)}>{indent.status}</span></td><td>{indent.poNumber || '—'}</td>
-            <td><button type="button" className="button-small button-secondary" onClick={() => navigate('/purchase-indents', { state: { openIndent: indent.indentNumber } })}>Open</button></td>
-          </tr>) : <tr><td colSpan="8" className="no-history-row">No purchase indents are on record.</td></tr>}</tbody>
-        </table></div>
-      </PurchasePanel>
-    </div>
-  );
+  return <div className="purchase-dashboard-content"><div className="purchase-period-filter"><label>Period <select value={period} onChange={(event)=>setPeriod(event.target.value)}><option value="month">This Month</option><option value="lastMonth">Last Month</option><option value="year">This Year</option><option value="all">All Time</option></select></label></div><section className="purchase-metric-section" aria-label="Purchase dashboard metrics"><div className="purchase-metric-grid">{metrics.map((metric)=><PurchaseMetric key={metric.label} {...metric}/>)}</div></section></div>;
 };
 
 const StoreSummary = ({ items }) => (
@@ -496,7 +416,7 @@ const StoreDashboardContent = ({ dash, awaitingReqs, indents, receipts, inventor
 };
 
 const EMPTY_WORKFLOW_DATA = {
-  indents: [], enquiries: [], quotations: [], purchaseOrders: [], receipts: [],
+  indents: [], enquiries: [], quotations: [], purchaseOrders: [], purchaseRequests: [], receipts: [],
   salesOrders: [], availabilityChecks: [], qualityChecks: [], rejections: [],
   inventoryItems: [], stockTransactions: [], storeIssues: [], requirements: [], dispatchRequests: [], loadErrors: []
 };
@@ -516,13 +436,17 @@ const loadWorkflowDashboardData = async () => {
   const errors = [];
   const canReadInventory = canRead('store.module', 'inventory.view', 'inventory.transaction.view', 'inventory.adjust');
   const canReadProductionInventory = !canReadInventory && hasPermission('production.view');
-  const [indents, enquiries, quotations, purchaseOrders, receipts, salesOrders,
+  const [indents, enquiries, quotations, purchaseOrders, purchaseRequests, receipts, salesOrders,
     availabilityChecks, recordChecks, receiptChecks, rejections,
     inventoryRows, ledgerRows, storeIssues, requirements, dispatchRequests] = await Promise.all([
     loadDashboardSource('Purchase Indents', hasPermission('indent.view'), () => listProcurementRecords('purchaseIndent'), errors),
     loadDashboardSource('Vendor Enquiries', hasPermission('purchase_request.view'), () => listProcurementRecords('vendorEnquiry'), errors),
     loadDashboardSource('Vendor Quotations', hasPermission('purchase_request.view'), () => listProcurementRecords('vendorQuotation'), errors),
     loadDashboardSource('Purchase Orders', canRead('purchase.order', 'purchase.order.receipt.view'), listPurchaseOrders, errors),
+    loadDashboardSource('Purchase Requests', hasPermission('purchase_request.view'), async()=>{
+      const result = await listPurchaseRequests();
+      return Array.isArray(result?.records) ? result.records : [];
+    }, errors),
     loadDashboardSource('Material Receipts', hasPermission('receipt.view'), listMaterialReceiptsApi, errors),
     loadDashboardSource('Sales Order references', hasPermission('sales_order.view'), listSalesOrders, errors)
       .then(async (records) => records.length || !hasPermission('production.view')
@@ -542,9 +466,9 @@ const loadWorkflowDashboardData = async () => {
     loadDashboardSource('Production Dispatch Requests', hasPermission('delivery.view'), listDispatchRequests, errors)
   ]);
   return {
-    indents, enquiries, quotations, purchaseOrders, receipts, salesOrders,
+    indents, enquiries, quotations, purchaseOrders, purchaseRequests, receipts, salesOrders,
     availabilityChecks: Array.isArray(availabilityChecks) ? availabilityChecks : [],
-    qualityChecks: [...new Map([...recordChecks, ...receiptChecks]
+    qualityChecks: [...new Map([...(Array.isArray(recordChecks) ? recordChecks : []), ...(Array.isArray(receiptChecks) ? receiptChecks : [])]
       .map((record) => [String(record.qcNumber || record.id || ''), record])).values()],
     rejections,
     inventoryItems: inventoryRows.map(normalizeInventoryItem),
@@ -696,27 +620,29 @@ const WorkflowDashboardPage = () => {
 
   const isStore = dept === 'Store Department';  const isPurchase = dept === 'Purchase Department';
   const isProduction = dept === 'Production Department';
-  const isAdmin = !isStore && !isPurchase && !isProduction;
+  const isAdmin = dept === 'Admin';
+  const isPurchaseDashboard = isPurchase || isAdmin;
 
-  const title = isStore ? 'Store Dashboard' : isPurchase ? 'Purchase Dashboard' : isProduction ? 'Production Dashboard' : 'Workflow Dashboard';
+  const title = isStore ? 'Store Dashboard' : isPurchaseDashboard ? 'Purchase Dashboard' : isProduction ? 'Production Dashboard' : 'Workflow Dashboard';
 
   return (
-    <section className={`page-section${isPurchase ? ' purchase-dashboard' : ''}${isStore ? ' store-dashboard' : ''}`}>
-      <div className={`page-header${isPurchase ? ' purchase-dashboard-header' : ''}${isStore ? ' store-dashboard-header' : ''}`}>
+    <section className={`page-section${isPurchaseDashboard ? ' purchase-dashboard' : ''}${isStore ? ' store-dashboard' : ''}`}>
+      <div className={`page-header${isPurchaseDashboard ? ' purchase-dashboard-header' : ''}${isStore ? ' store-dashboard-header' : ''}`}>
         <div>
           <h1 className="page-title">{title}</h1>
+          {isPurchaseDashboard&&<p className="page-description">Purchase activity and fulfillment counts for the selected period.</p>}
         </div>
         <div className="header-actions">
           <NotificationsPanel />
-          <button className={`button-secondary${isPurchase ? ' purchase-refresh' : ''}${isStore ? ' store-refresh' : ''}`} onClick={() => setTick((t) => t + 1)}>{(isPurchase || isStore) && <RotateCcw size={15} aria-hidden="true" />}Refresh</button>
+          <button className={`button-secondary${isPurchaseDashboard ? ' purchase-refresh' : ''}${isStore ? ' store-refresh' : ''}`} onClick={() => setTick((t) => t + 1)}>{(isPurchaseDashboard || isStore) && <RotateCcw size={15} aria-hidden="true" />}Refresh</button>
         </div>
       </div>
 
-      {loading ? <div role="status" className="content-block">Loading dashboard data from PostgreSQL...</div>
+      {loading ? <DashboardSkeleton kpis={8} columns={6} rows={5} tables={2} />
         : <>
       {dashboardLoadError && <div role="alert" className="form-error">{dashboardLoadError}</div>}
 
-      {isAdmin && (
+      {isAdmin && !isPurchaseDashboard && (
         <>
           <Section title="Store — Item Requirements, Indents, Receipts, Quality">
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px' }}>
@@ -869,9 +795,9 @@ const WorkflowDashboardPage = () => {
 
       {isStore && <StoreDashboardContent dash={dash} awaitingReqs={awaitingReqs} indents={indents} receipts={receipts} inventory={storeInventory} issues={storeIssues} transactions={stockTransactions} dispatchRequests={sourceData.dispatchRequests} navigate={navigate} />}
 
-      {isPurchase && <PurchaseDashboardContent dash={dash} indents={indents} recentTransactions={purchaseActivity} supplierCount={supplierCount} navigate={navigate} />}
+      {isPurchaseDashboard && <PurchaseDashboardContent purchaseRequests={sourceData.purchaseRequests} purchaseOrders={purchaseOrders} qualityChecks={qcs} indents={indents} />}
 
-      {isAdmin && (
+      {isAdmin && !isPurchaseDashboard && (
         <Section title="Purchase — Indents, POs, Receipts, Rejections">
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px' }}>
             <StatCard label="New Purchase Indents" value={dash.purchase.newIndents} tone="warn" onClick={() => navigate('/purchase-indents')} />
@@ -1019,7 +945,7 @@ const WorkflowDashboardPage = () => {
         </Section>
       )}
 
-      {(isProduction || isAdmin) && (
+      {isProduction && (
         <>
           <Section title="Production — Additional requirements, Quality inspections, Material readiness">
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px' }}>
@@ -1113,7 +1039,7 @@ const WorkflowDashboardPage = () => {
         </>
       )}
 
-      {!isStore && (
+      {!isStore && !isPurchaseDashboard && (
       <Section title="Document chain traceability (Project → SO → Indent → Enquiry → Quotation → PO → Receipt → QC)">
         <p style={{ margin: '0 0 12px', color: '#4b5563', fontSize: '13px' }}>
           Project ID is inherited automatically through every document. Rejected material re-enters procurement as a
@@ -1152,7 +1078,7 @@ const WorkflowDashboardPage = () => {
       </Section>
 
       )}
-      <Section title="Recent workflow activity">
+      {!isPurchaseDashboard && <Section title="Recent workflow activity">
         <div className="history-table-wrapper">
           <table className="history-table">
             <thead>
@@ -1176,7 +1102,7 @@ const WorkflowDashboardPage = () => {
             </tbody>
           </table>
         </div>
-      </Section>
+      </Section>}
       </>}
     </section>
   );

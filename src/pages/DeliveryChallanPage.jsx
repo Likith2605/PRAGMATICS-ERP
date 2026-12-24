@@ -23,6 +23,8 @@ import {
   getEligibleDeliveryChallanSalesOrders
 } from '../utils/deliveryChallanSalesOrders.js';
 import { deliveryQuantityRow, findInvoiceByNumber, invoiceChallanDetails, invoiceCustomerForChallan, invoiceLineToChallanItem, normalizeDeliveryQuantity, validateDispatchQuantity } from '../utils/deliveryChallanInvoice.js';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 const generateDCNumber = () => {
   const now = new Date();
@@ -220,7 +222,7 @@ const DeliveryChallanPage = () => {
     [salesOrderList, dcDetails.projectId]
   );
   const salesOrderPlaceholder = salesOrdersLoading
-    ? 'Loading Sales Orders from PostgreSQL…'
+    ? '-- Select Existing Sales Order --'
     : salesOrderError
       ? 'Sales Orders unavailable'
       : eligibleSalesOrders.length
@@ -910,7 +912,7 @@ const DeliveryChallanPage = () => {
                             >
                               Edit
                             </button>}
-                            {isAdmin() && <button type="button" className="button-small" style={{ color: '#b91c1c' }} onClick={async () => {
+                            {isAdmin() && <DeleteIconButton type="button" className="button-small" style={{ color: '#b91c1c' }} onClick={async () => {
                               if (!window.confirm(`Move Delivery Challan ${dc.reference} to the Recycle Bin?`)) return;
                               try {
                                 await deleteDeliveryChallan(dc.reference, dc.version, 'Admin deletion');
@@ -918,7 +920,7 @@ const DeliveryChallanPage = () => {
                                 setDispatchRequests(await refreshProductionDispatchRequests());
                               }
                               catch (error) { setHistoryError(`Delete was not confirmed: ${error.message}`); }
-                            }}>Delete</button>}
+                            }} />}
                             <button
                               className="button-small"
                               style={{ color: '#86198f', borderColor: '#f5d0fe' }}
@@ -1044,7 +1046,7 @@ const DeliveryChallanPage = () => {
                       return <option key={invoice.reference} value={number}>{invoice.company || invoice.payload?.customerDetails?.companyName || invoice.payload?.customerDetails?.customerName || ''}</option>;
                     })}
                   </datalist>
-                  {invoicesLoading && <div role="status" className="muted-text" style={{ marginTop: 8 }}>Loading invoices...</div>}
+                  {invoicesLoading && <div role="status" className="muted-text" style={{ marginTop: 8 }}><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div>}
                   {invoiceError && <div role="alert" className="alert alert-error" style={{ marginTop: 8 }}>{invoiceError}</div>}
                   {invoiceValidation && <div role="status" className="alert alert-warning" style={{ marginTop: 8 }}>{invoiceValidation}</div>}
                 </div>                <div className="field-group">
@@ -1450,7 +1452,7 @@ const DeliveryChallanPage = () => {
                 disabled={savingDC}
                 onClick={() => traceDeliverySave('save button click', { disabled: savingDC, type: 'submit' })}
               >
-                {savingDC ? 'Saving Delivery Challan…' : 'Save & Generate Delivery Challan'}
+                {(savingDC) && <ButtonLoader />}{savingDC ? 'Saving Delivery Challan' : 'Save & Generate Delivery Challan'}
               </button>
             </div>
           </form>

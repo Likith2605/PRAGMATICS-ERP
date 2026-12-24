@@ -10,6 +10,7 @@ import {
   updateComplaint
 } from '../services/vyavasthaComplaintApi.js';
 import './vyavastha-complaints.css';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 const newDraft = () => ({
   date: new Date().toISOString().slice(0, 10),
@@ -183,7 +184,7 @@ const VyavasthaComplaintsPage = () => {
             <label>Drawing Attachment (Image, PDF or Excel)<input type="file" accept=".jpg,.jpeg,.png,.gif,.webp,.pdf,.xls,.xlsx,.csv" onChange={(e) => setDrawingAttachment(e.target.files?.[0] || null)} /><span className="muted-text">{drawingAttachment?.name || 'No file selected'}</span></label>
           </div></section>
           <section><div className="vy-complaint-section-heading"><div><h2>Additional Complaint Fields</h2><p className="muted-text">Add custom fields specific to this complaint.</p></div><button type="button" className="button" onClick={addCustomField}>Add Field</button></div>
-            {draft.customFields.map((field) => <div className="vy-complaint-custom-field" key={field.id}><input aria-label="Field name" placeholder="Field name" value={field.name} onChange={(e) => updateCustomField(field.id, 'name', e.target.value)} /><input aria-label="Field value" placeholder="Field value" value={field.value} onChange={(e) => updateCustomField(field.id, 'value', e.target.value)} /><button type="button" className="button" onClick={() => removeCustomField(field.id)}>Delete</button></div>)}
+            {draft.customFields.map((field) => <div className="vy-complaint-custom-field" key={field.id}><input aria-label="Field name" placeholder="Field name" value={field.name} onChange={(e) => updateCustomField(field.id, 'name', e.target.value)} /><input aria-label="Field value" placeholder="Field value" value={field.value} onChange={(e) => updateCustomField(field.id, 'value', e.target.value)} /><DeleteIconButton type="button" className="button" onClick={() => removeCustomField(field.id)} /></div>)}
           </section>
           <div className="vy-complaint-footer"><button type="button" className="button" onClick={() => navigate('/vyavastha/complaints')}>Close</button><button type="submit" className="button-primary" disabled={working}>Add Complaint</button></div>
         </form>
@@ -198,7 +199,7 @@ const VyavasthaComplaintsPage = () => {
       {error && <div className="alert alert-error" role="alert">{error}</div>}
       <div className="content-block">
         <div className="vy-complaint-filters"><input placeholder="Search complaints..." value={search} onChange={(e) => setSearch(e.target.value)} /><select value={status} onChange={(e) => setStatus(e.target.value)}><option value="">All Status</option>{['Open','In Progress','Resolved','Closed'].map((value) => <option key={value}>{value}</option>)}</select><select value={priority} onChange={(e) => setPriority(e.target.value)}><option value="">All Priority</option>{['Low','Medium','High','Critical'].map((value) => <option key={value}>{value}</option>)}</select></div>
-        {loading ? <p>Loading complaints...</p> : records.length === 0 ? <div className="vy-complaint-empty"><h2>No Complaints Found</h2><p>No complaint records are available for this view.</p></div> : (
+        {loading ? <p><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></p> : records.length === 0 ? <div className="vy-complaint-empty"><h2>No Complaints Found</h2><p>No complaint records are available for this view.</p></div> : (
           <div className="vy-complaint-table-wrapper"><table className="history-table"><thead><tr><th>Complaint ID</th><th>Date</th><th>Customer</th><th>Department</th><th>Details</th><th>Attachments</th><th>Remarks</th><th>Status</th><th>Priority</th><th>Actions</th></tr></thead><tbody>{records.map((record) => <tr key={record.id}><td>{record.complaintId}</td><td>{record.date || record.complaintDate || '-'}</td><td>{record.customerName || record.customer || '-'}</td><td>{record.department || '-'}</td><td>{record.detailsOfComplaint || record.details || '-'}</td><td>{Number(record.attachments?.length || 0)}</td><td>{record.remarks || '-'}</td><td>{record.status}</td><td>{record.priority}</td><td><button type="button" className="button" onClick={() => openDetail(record)}>View</button></td></tr>)}</tbody></table></div>
         )}
       </div>

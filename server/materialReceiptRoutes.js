@@ -1,11 +1,12 @@
 import express from 'express';
 import { createHash, randomUUID } from 'node:crypto';
 import { getPool } from './database.js';
-import { hasPermissionForRole } from './departmentAccess.js';
+import { hasPermissionForRole, normalizeDepartment } from './departmentAccess.js';
 import { safeAuditValues } from './auth.js';
 import { measurePurchaseOrder, reconcilePurchaseOrderProgress } from './purchaseOrderReconciliation.js';
 import { postStockMovement } from './stockLedger.js';
 import { reconcileDebitNoteNotifications } from './debitNoteNotifications.js';
+import { notifyEvent } from './notificationService.js';
 
 const router = express.Router();
 const bad = (message) => Object.assign(new Error(message), { status: 400 });
@@ -47,6 +48,34 @@ const inspectionSignature = (value) => {
 const firstPresent = (...values) => values.find((value) =>
   value !== null && value !== undefined && String(value).trim() !== ''
 );
+// Regular Store receipt APIs must use the persisted PO/Indent type. The
+// Project Store has its own receipt and QC tables and inventory posting path.
+const projectPOJoin = `LEFT JOIN purchase_indents indent ON indent.indent_number=po.indent_number AND indent.deleted_at IS NULL`;
+// Persisted PO payloads nest the authoritative poDetails under payload.payload
+// (payload->'payload'->'poDetails'); check every persisted source so a Project
+// PO can never be hidden by an empty/regular value at a shallower level.
+const projectPOPredicate = `(
+  upper(replace(replace(COALESCE(NULLIF(po.payload->>'purchaseType',''),NULLIF(po.payload->'poDetails'->>'purchaseType',''),NULLIF(po.payload->'payload'->'poDetails'->>'purchaseType',''),NULLIF(po.payload->'payload'->>'purchaseType',''),''),' ', '_'),'-','_'))='PROJECT_PO'
+  OR upper(replace(replace(COALESCE(NULLIF(po.payload->'payload'->'poDetails'->>'purchaseType',''),''),' ', '_'),'-','_'))='PROJECT_PO'
+  OR upper(replace(replace(COALESCE(NULLIF(indent.purchase_type,''),NULLIF(indent.payload->>'purchaseType',''),''),' ', '_'),'-','_'))='PROJECT_PO'
+  OR upper(COALESCE(po.payload->'poDetails'->>'storeDestination',po.payload->>'storeDestination',po.payload->'payload'->'poDetails'->>'storeDestination',po.payload->'payload'->>'storeDestination',''))='PROJECT_STORE'
+  OR (NULLIF(trim(COALESCE(indent.purchase_type,'')),'') IS NULL
+      AND NULLIF(trim(COALESCE(indent.payload->>'purchaseType','')),'') IS NULL
+      AND (indent.payload->>'sourceType'='productionProjectRequirement'
+        OR EXISTS (SELECT 1 FROM production_requirements pr
+          WHERE pr.requirement_number=COALESCE(NULLIF(indent.source_production_requirement_number,''),indent.payload->>'sourceProductionRequirementNumber',indent.payload->>'requirementNumber')
+            AND pr.purchase_type='PROJECT_PO')))
+)`;
+const ensureRegularPurchaseOrder = async (client, poNumber) => {
+  const result = await client.query(
+    `SELECT po.po_number, ${projectPOPredicate} AS is_project_po
+       FROM purchase_orders po ${projectPOJoin}
+      WHERE po.po_number=$1 AND po.deleted_at IS NULL`, [poNumber]
+  );
+  if (!result.rowCount) throw conflict(`Purchase Order ${poNumber} is not present in PostgreSQL.`);
+  if (result.rows[0].is_project_po) throw conflict(`Purchase Order ${poNumber} is a Project PO and must use the Project Store workflow.`);
+  return result.rows[0];
+};
 const addHistory = (record, action, details, req) => ({
   ...record,
   history: [...(record.history || []), { action, details, at: new Date().toISOString(), by: req.user?.name || req.user?.email || 'ERP user' }],
@@ -720,6 +749,7 @@ const validateQCReplacement = async (client, poNumber, record, previous, poItems
   }
 };
 const validateQuantities = async (client, poNumber, record, excludeId = '') => {
+  await ensureRegularPurchaseOrder(client, poNumber);
   const po = await getPurchaseOrder(client, poNumber);
   if (!po) throw conflict(`Purchase Order ${poNumber} is not present in PostgreSQL.`);
   if (String(po.status || '').toLowerCase() === 'cancelled') throw conflict(`Purchase Order ${poNumber} is cancelled.`);
@@ -815,12 +845,25 @@ router.get('/material-receipts/sequences/next', async (req, res) => {
 });
 router.get('/material-receipts', async (req, res) => {
   authorize(req, 'receipt.view');
-  const result = await getPool().query('SELECT * FROM material_receipts WHERE deleted_at IS NULL ORDER BY created_at DESC,receipt_number');
+  const result = await getPool().query(
+    `SELECT receipt.* FROM material_receipts receipt
+       LEFT JOIN purchase_orders po ON po.po_number=receipt.po_number
+       ${projectPOJoin}
+      WHERE receipt.deleted_at IS NULL AND NOT ${projectPOPredicate}
+      ORDER BY receipt.created_at DESC,receipt.receipt_number`
+  );
   res.json({ records: await receiptViewsWithLines(result.rows) });
 });
 router.get('/material-receipt-quality-checks', async (req, res) => {
   authorizeAny(req, ['production.qc.view', 'receipt.view']);
-  const result = await getPool().query('SELECT * FROM material_receipt_inspections ORDER BY updated_at DESC,qc_number');
+  const result = await getPool().query(
+    `SELECT inspection.* FROM material_receipt_inspections inspection
+       JOIN material_receipts receipt ON receipt.receipt_number=inspection.receipt_number AND receipt.deleted_at IS NULL
+       LEFT JOIN purchase_orders po ON po.po_number=receipt.po_number
+       ${projectPOJoin}
+      WHERE NOT ${projectPOPredicate}
+      ORDER BY inspection.updated_at DESC,inspection.qc_number`
+  );
   const records = result.rows.map(inspectionView);
   const qcNumbers = records.map((record) => record.qcNumber);
   const itemRows = qcNumbers.length
@@ -898,6 +941,7 @@ router.put('/material-receipts/:id/quality-check', async (req, res) => {
     const receiptResult = await client.query('SELECT * FROM material_receipts WHERE receipt_number=$1 AND deleted_at IS NULL FOR UPDATE', [req.params.id]);
     const receipt = receiptResult.rows[0];
     if (!receipt) throw Object.assign(new Error('Material Receipt not found.'), { status: 404 });
+    await ensureRegularPurchaseOrder(client, receipt.po_number);
     const inspectionResult = await client.query('SELECT * FROM material_receipt_inspections WHERE receipt_number=$1 FOR UPDATE', [req.params.id]);
     const current = inspectionResult.rows[0];
     const token = `receipt-inspection:${req.params.id}:${input.qcNumber}`;
@@ -1014,6 +1058,44 @@ router.put('/material-receipts/:id/quality-check', async (req, res) => {
       receiptNumber: req.params.id,
       actorEmail: req.user.email
     });
+    const rejectedTotal = Number(totalRejected || 0);
+    const acceptedTotal = Number(totalAccepted || 0);
+    const qcSeverity = status === 'Rejected' ? 'danger' : (rejectedTotal > 0 ? 'warning' : 'success');
+    const qcMessage = `Quality Check ${input.qcNumber} for Receipt ${req.params.id} (PO ${receipt.po_number}) is ${status}. Accepted ${acceptedTotal}, rejected ${rejectedTotal}.`;
+    await notifyEvent(client, req, {
+      eventKey: `material-receipt-qc:${input.qcNumber}:${Number(saved.version || 1)}`,
+      targetDepartment: 'Store Department',
+      sourceDepartment: normalizeDepartment(req.user?.department || 'Production Department'),
+      type: 'material_receipt_qc_completed',
+      category: rejectedTotal > 0 ? 'alerts' : 'approvals',
+      severity: qcSeverity,
+      title: rejectedTotal > 0 ? 'Material Quality Check Completed with Rejections' : 'Material Quality Check Completed',
+      message: qcMessage,
+      referenceId: req.params.id,
+      documentType: 'Material Receipt QC',
+      documentNumber: input.qcNumber,
+      action: rejectedTotal > 0 ? 'Review rejected quantity and post accepted stock' : 'Post accepted stock to inventory',
+      actionRequired: rejectedTotal > 0 ? 'Review rejection and Debit Note eligibility' : 'Post accepted material to inventory',
+      navigationPath: '/store/regular/quality-inspection',
+      metadata: { qcNumber: input.qcNumber, receiptNumber: req.params.id, poNumber: receipt.po_number, status, acceptedQty: acceptedTotal, rejectedQty: rejectedTotal, lines: qcItems.length }
+    });
+    await notifyEvent(client, req, {
+      eventKey: `material-receipt-qc-purchase:${input.qcNumber}:${Number(saved.version || 1)}`,
+      targetDepartment: 'Purchase Department',
+      sourceDepartment: normalizeDepartment(req.user?.department || 'Production Department'),
+      type: 'material_receipt_qc_completed',
+      category: 'approvals',
+      severity: qcSeverity,
+      title: 'Material Quality Check Updated',
+      message: qcMessage,
+      referenceId: req.params.id,
+      documentType: 'Material Receipt QC',
+      documentNumber: input.qcNumber,
+      action: 'Review Quality Check outcome',
+      actionRequired: rejectedTotal > 0 ? 'Follow up with vendor on rejected quantity' : '',
+      navigationPath: '/quality-checks',
+      metadata: { qcNumber: input.qcNumber, receiptNumber: req.params.id, poNumber: receipt.po_number, status, acceptedQty: acceptedTotal, rejectedQty: rejectedTotal }
+    });
     await client.query('COMMIT');
     res.status(current ? 200 : 201).json({ record: inspectionView(saved), receipt: view(receiptUpdated.rows[0]), duplicate: false });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
@@ -1038,6 +1120,9 @@ router.post('/material-receipt-quality-checks/:qcNumber/report', async (req, res
     );
     const current = inspectionResult.rows[0];
     if (!current) throw Object.assign(new Error(`Quality Check ${qcNumber} was not found.`), { status: 404 });
+    const linkedReceipt = await client.query('SELECT po_number FROM material_receipts WHERE receipt_number=$1 AND deleted_at IS NULL', [current.receipt_number]);
+    if (!linkedReceipt.rowCount) throw conflict('Quality Check receipt is unavailable.');
+    await ensureRegularPurchaseOrder(client, linkedReceipt.rows[0].po_number);
     const currentPayload = current.payload || {};
     if (currentPayload.reportDocument?.id === input.id &&
         Number(currentPayload.reportDocument?.version) === Number(input.version)) {
@@ -1105,6 +1190,7 @@ router.post('/material-receipt-quality-checks/:qcNumber/post-stock', async (req,
     const receiptResult = await client.query('SELECT * FROM material_receipts WHERE receipt_number=$1 AND deleted_at IS NULL FOR UPDATE', [inspection.receipt_number]);
     const receipt = receiptResult.rows[0];
     if (!receipt) throw conflict('Receipt was deleted or is unavailable; stock posting is blocked.');
+    await ensureRegularPurchaseOrder(client, receipt.po_number);
     const linesResult = await client.query('SELECT * FROM material_receipt_inspection_items WHERE qc_number=$1 ORDER BY line_number FOR UPDATE', [inspection.qc_number]);
     const acceptedLines = linesResult.rows.filter((line) => Number(line.accepted_qty) > 0);
     if (!acceptedLines.length) throw conflict('No accepted quantity is available to post.');
@@ -1174,13 +1260,53 @@ router.post('/material-receipt-quality-checks/:qcNumber/post-stock', async (req,
     await inspectionAudit(client, req, inspection.qc_number, inspection.receipt_number, 'POST_STOCK', inspection.payload, qcPayload);
     await audit(client, req, inspection.receipt_number, 'STOCK_POSTED', receipt.payload, receiptPayload);
     await reconcilePurchaseOrderProgress(client, req, receipt.po_number, `Stock posted for ${inspection.qc_number}`);
+    await notifyEvent(client, req, {
+      eventKey: `material-receipt-stock-posted-store:${inspection.qc_number}`,
+      targetDepartment: 'Store Department',
+      sourceDepartment: 'Production Department',
+      type: 'material_receipt_stock_posted',
+      category: 'transfers',
+      severity: 'success',
+      title: 'Accepted Stock Posted to Inventory',
+      message: `${postedQty} accepted unit(s) from Receipt ${inspection.receipt_number} (QC ${inspection.qc_number}, PO ${receipt.po_number}) were posted to inventory.`,
+      referenceId: inspection.receipt_number,
+      documentType: 'Material Receipt',
+      documentNumber: inspection.receipt_number,
+      action: 'Verify inventory balance and store location',
+      actionRequired: '',
+      navigationPath: '/store/regular/inventory',
+      metadata: { qcNumber: inspection.qc_number, receiptNumber: inspection.receipt_number, poNumber: receipt.po_number, postedQty, movementCount: movements.length }
+    });
+    await notifyEvent(client, req, {
+      eventKey: `material-receipt-stock-posted-purchase:${inspection.qc_number}`,
+      targetDepartment: 'Purchase Department',
+      sourceDepartment: 'Store Department',
+      type: 'material_receipt_stock_posted',
+      category: 'transfers',
+      severity: 'success',
+      title: 'Purchase Receipt Stock Posted',
+      message: `Accepted material for Receipt ${inspection.receipt_number} against PO ${receipt.po_number} has been posted to inventory (${postedQty} unit(s)).`,
+      referenceId: inspection.receipt_number,
+      documentType: 'Material Receipt',
+      documentNumber: inspection.receipt_number,
+      action: 'Review PO receipt progress',
+      actionRequired: '',
+      navigationPath: '/material-receipts',
+      metadata: { qcNumber: inspection.qc_number, receiptNumber: inspection.receipt_number, poNumber: receipt.po_number, postedQty, movementCount: movements.length }
+    });
     await client.query('COMMIT');
     res.json({ record: inspectionView(qcUpdated.rows[0]), receipt: view(receiptUpdated.rows[0]), movements, inventoryItems: movements.map((movement) => movement.inventoryItem), stockTransactions: movements.map((movement) => movement.transaction), duplicate: false });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
 });
 router.get('/material-receipts/:id', async (req, res) => {
   authorize(req, 'receipt.view');
-  const result = await getPool().query('SELECT * FROM material_receipts WHERE receipt_number=$1 AND deleted_at IS NULL', [req.params.id]);
+  const result = await getPool().query(
+    `SELECT receipt.* FROM material_receipts receipt
+       LEFT JOIN purchase_orders po ON po.po_number=receipt.po_number
+       ${projectPOJoin}
+      WHERE receipt.receipt_number=$1 AND receipt.deleted_at IS NULL AND NOT ${projectPOPredicate}`,
+    [req.params.id]
+  );
   if (!result.rowCount) return res.status(404).json({ error: 'Material Receipt not found.' });
   res.json({ record: (await receiptViewsWithLines(result.rows))[0] });
 });
@@ -1223,6 +1349,23 @@ router.post('/material-receipts', async (req, res) => {
     await audit(client, req, id, 'CREATE', null, savedReceipt.payload || record);
     await reconcilePurchaseOrderProgress(client, req, po, `Material Receipt ${id}`);
     const receiptView = savedReceipt.payload ? savedReceipt.record : view(inserted.rows[0]);
+    await notifyEvent(client, req, {
+      eventKey: `material-receipt-recorded:${id}`,
+      targetDepartment: 'Purchase Department',
+      sourceDepartment: 'Store Department',
+      type: 'material_receipt_recorded',
+      category: 'transfers',
+      severity: 'info',
+      title: 'Material Receipt Recorded',
+      message: `Material Receipt ${id} for PO ${po} (Invoice ${invoice}, Vendor ${vendor}) was recorded${record.qcNumber ? ` with Quality Check ${record.qcNumber}` : ''}.`,
+      referenceId: id,
+      documentType: 'Material Receipt',
+      documentNumber: id,
+      action: 'Track PO receipt and quality inspection',
+      actionRequired: '',
+      navigationPath: `/material-receipts?receipt=${encodeURIComponent(id)}`,
+      metadata: { receiptNumber: id, poNumber: po, invoiceNumber: invoice, vendorName: vendor, qcNumber: record.qcNumber || '', itemCount: (record.items || []).length }
+    });
     await client.query('COMMIT'); res.status(201).json({ record: receiptView, ...(replacementUpdates || {}) });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
 });
@@ -1254,6 +1397,7 @@ router.post('/vendor-delivery-records', async (req, res) => {
     );
     const po = found.rows[0];
     if (!po) throw conflict(`Purchase Order ${poNumber} is not present in PostgreSQL.`);
+    await ensureRegularPurchaseOrder(client, poNumber);
     const currentPayload = po.payload || {};
     const existing = Array.isArray(currentPayload.vendorDeliveryRecords) ? currentPayload.vendorDeliveryRecords : [];
     const duplicate = existing.find((record) => record.createToken === createToken);
@@ -1375,6 +1519,23 @@ router.put('/material-receipts/:id', async (req, res) => {
       actorEmail: req.user.email
     });
     const receiptView = savedReceipt.payload ? savedReceipt.record : view(updated.rows[0]);
+    await notifyEvent(client, req, {
+      eventKey: `material-receipt-updated:${req.params.id}:${Number(old.version) + 1}`,
+      targetDepartment: 'Purchase Department',
+      sourceDepartment: 'Store Department',
+      type: 'material_receipt_updated',
+      category: 'transfers',
+      severity: 'info',
+      title: 'Material Receipt Updated',
+      message: `Material Receipt ${req.params.id} for PO ${po} was updated by ${req.user?.email || 'Store'}.`,
+      referenceId: req.params.id,
+      documentType: 'Material Receipt',
+      documentNumber: req.params.id,
+      action: 'Review updated receipt',
+      actionRequired: '',
+      navigationPath: `/material-receipts?receipt=${encodeURIComponent(req.params.id)}`,
+      metadata: { receiptNumber: req.params.id, poNumber: po, invoiceNumber: invoice, version: Number(old.version) + 1 }
+    });
     await client.query('COMMIT'); res.json({ record: receiptView, ...(replacementUpdates || {}) });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
 });
@@ -1387,6 +1548,7 @@ router.delete('/material-receipts/:id', async (req, res) => {
     await client.query('BEGIN');
     const found = await client.query('SELECT * FROM material_receipts WHERE receipt_number=$1 FOR UPDATE', [req.params.id]); const old = found.rows[0];
     if (!old || old.deleted_at) throw Object.assign(new Error('Material Receipt not found.'), { status: 404 });
+    await ensureRegularPurchaseOrder(client, old.po_number);
     if (Number(old.version) !== expected) throw conflict('Material Receipt changed in PostgreSQL. Reload before deleting.', view(old));
     if (old.payload.postedToInventory || old.payload.inventoryPosted) throw conflict('Receipt has already been posted to inventory and cannot be deleted.');
     const [invoice, debitNote] = await Promise.all([

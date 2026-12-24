@@ -46,6 +46,8 @@ import MaterialNameSelector from '../components/MaterialNameSelector.jsx';
 import SearchableSelect from '../components/SearchableSelect.jsx';
 import { listProjectStoreBalances, createProjectStoreMaterialRequest, listProjectStoreMaterialRequests, actOnProjectStoreMaterialRequest } from '../services/projectStoreApi.js';
 import { listConsumablesStock, createConsumablesMaterialRequest, listConsumablesMaterialRequests, actOnConsumablesMaterialRequest } from '../services/consumablesApi.js';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 const EMPTY_LINE = {
   materialId: '',
@@ -1239,10 +1241,10 @@ const ProductionMaterialRequestsPage = () => {
 
           <div className="template-modal-actions start-actions">
             {canSaveDraft && issueFromStore === 'REGULAR' && <button type="button" className="button-secondary" onClick={handleSaveAsDraft} disabled={busy}>
-              {busy ? 'Saving...' : (mode === 'edit' ? 'Save Changes' : 'Save as Draft')}
+              {(busy) && <ButtonLoader />}{busy ? 'Saving' : (mode === 'edit' ? 'Save Changes' : 'Save as Draft')}
             </button>}
             {canSubmitForm && <button type="button" className="button-primary" onClick={handleSubmitDirect} disabled={busy}>
-              {busy ? 'Submitting...' : 'Save & Submit to Store'}
+              {(busy) && <ButtonLoader />}{busy ? 'Submitting' : 'Save & Submit to Store'}
             </button>}
           </div>
 
@@ -1435,7 +1437,7 @@ const ProductionMaterialRequestsPage = () => {
                           <div className="table-actions">
                             <button type="button" className="button-secondary button-small" onClick={() => { setMode('view'); setViewMrNumber(mr.mrNumber); }}>View</button>
                             {canEditRequest(mr) && <button type="button" className="button-secondary button-small" onClick={() => handleEdit(mr)}>Edit</button>}
-                            {isAdmin() && <button type="button" className="button-secondary button-small" style={{ color: '#dc2626', borderColor: '#fca5a5' }} onClick={() => handleDelete(mr)}>Delete</button>}
+                            {isAdmin() && <DeleteIconButton type="button" className="button-secondary button-small" style={{ color: '#dc2626', borderColor: '#fca5a5' }} onClick={() => handleDelete(mr)} />}
                             {canSubmit && mr.status === 'Draft' && (
                               <button type="button" className="button-primary button-small" onClick={() => handleSubmit(mr)}>Submit</button>
                             )}

@@ -668,6 +668,487 @@ export const generateRFQPDF = async ({
 };
 
 /* ============================================================================
+   PURCHASE REQUEST PDF — A4 request document with RFQ-style company header
+   ========================================================================== */
+
+const purchaseRequestText = (value, fallback = '-') => {
+  const text = value === undefined || value === null ? '' : String(value).trim();
+  return text || fallback;
+};
+
+// Standard PDF fonts cannot encode the rupee glyph or typographic punctuation
+// reliably, so normalise them before writing to the document.
+const purchaseRequestSafe = (value) => String(value ?? '')
+  .replace(/\u20b9/g, 'INR')
+  .replace(/[\u2013\u2014]/g, '-')
+  .replace(/[\u2018\u2019]/g, "'")
+  .replace(/[\u201c\u201d]/g, '"')
+  .replace(/\u2026/g, '...')
+  .replace(/\u00a0/g, ' ');
+
+const purchaseRequestMoney = (value) => {
+  if (value === undefined || value === null || value === '') return '-';
+  const amount = Number(value);
+  if (!Number.isFinite(amount)) return '-';
+  return amount.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+};
+
+const purchaseRequestItemStatus = (item, requestStatus) => {
+  if (item && item.status) return item.status;
+  if (requestStatus === 'Approved' || requestStatus === 'Rejected') return requestStatus;
+  return 'Pending Approval';
+};
+
+const purchaseRequestOverallStatus = (record) => {
+  const items = Array.isArray(record.items) ? record.items : [];
+  if (!items.length) return record.status || 'Pending Approval';
+  const statuses = items.map((item) => purchaseRequestItemStatus(item, record.status));
+  if (statuses.every((status) => status === 'Approved')) return 'Approved';
+  if (statuses.every((status) => status === 'Rejected')) return 'Rejected';
+  if (statuses.some((status) => status === 'Approved' || status === 'Rejected' || status === 'Partially Approved')) {
+    return 'Partially Approved';
+  }
+  return record.status || 'Pending Approval';
+};
+
+const purchaseRequestUnit = (item) => purchaseRequestText(
+  item?.unit || item?.unitName || item?.unit_name || item?.uom || item?.unitOfMeasure,
+  'Nos'
+);
+
+export const generatePurchaseRequestPDF = async (input, options = {}) => {
+  const records = (Array.isArray(input) ? input : [input]).filter(Boolean);
+  if (!records.length) throw new Error('Select at least one Purchase Request to print.');
+
+  const company = getStandardDocumentCompany();
+  const companyName = company.companyName || getCompanyLegalName() || '';
+  const logoSource = getCompanyLogoDataUri() || company.logoDataUrl || company.logoUrl || '';
+  const logo = logoSource ? await loadImage(logoSource) : null;
+
+  const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const W = pdf.internal.pageSize.getWidth();
+  const H = pdf.internal.pageSize.getHeight();
+  const M = 9;
+  const contentW = W - M * 2;
+  const pageRanges = [];
+  const continuationDrawn = new Set();
+
+  const itemHeaders = [
+    'SL No.', 'Part Number', 'Description', 'Quantity', 'Material', 'Unit',
+    'Unit Price (INR)', 'Total Price (INR)', 'Remarks', 'Status',
+    'Approved Quantity', 'Rejected Quantity'
+  ];
+  const itemWidths = [7, 15, 31, 12, 20, 10, 16, 19, 19, 15, 14, 14];
+  const itemAlign = ['center', 'left', 'left', 'right', 'left', 'center', 'right', 'right', 'left', 'center', 'center', 'center'];
+
+  records.forEach((record, recordIndex) => {
+    if (recordIndex > 0) pdf.addPage();
+    const startPage = pdf.internal.getNumberOfPages();
+
+    const drawContinuationHeader = () => {
+      const pageNumber = pdf.internal.getCurrentPageInfo().pageNumber;
+      if (pageNumber - startPage + 1 <= 1 || continuationDrawn.has(pageNumber)) return;
+      continuationDrawn.add(pageNumber);
+      pdf.setTextColor(0, 0, 0);
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(7.5);
+      pdf.text(`PURCHASE REQUEST  |  PR No: ${purchaseRequestSafe(purchaseRequestText(record.prNumber))}  (continued)`, M, 9);
+      pdf.setDrawColor(0, 0, 0);
+      pdf.setLineWidth(0.2);
+      pdf.line(M, 11.5, W - M, 11.5);
+    };
+
+    pdf.setTextColor(0, 0, 0);
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(14.5);
+    pdf.text('PURCHASE REQUEST', W / 2, 13, { align: 'center' });
+
+    /* ---- RFQ-style company header box ---- */
+    const boxY = 18;
+    const leftX = M + 3;
+    const middleX = M + contentW * 0.58;
+    const leftMaxW = middleX - leftX - 4;
+    const middleMaxW = W - M - 3 - 26 - middleX - 2;
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(7.2);
+    const addressLines = company.address
+      ? pdf.splitTextToSize(purchaseRequestSafe(company.address), leftMaxW)
+      : [];
+    const middleLines = [];
+    if (company.email) {
+      middleLines.push(...pdf.splitTextToSize(purchaseRequestSafe(`Email: ${company.email}`), middleMaxW));
+    }
+    if (company.state) middleLines.push(purchaseRequestSafe(`State: ${company.state}`));
+
+    const gstinText = company.gstin ? purchaseRequestSafe(`GSTIN: ${company.gstin}`) : '';
+    const phoneText = company.phone ? purchaseRequestSafe(`Phone: ${company.phone}`) : '';
+    const leftBottom = boxY + 6.2 + 4.2 + addressLines.length * 3.1
+      + (gstinText ? 3.3 : 0) + (phoneText ? 3.3 : 0) + 2;
+    const middleBottom = boxY + 10.4 + middleLines.length * 3.1 + 2;
+
+    const maxLogoW = 24;
+    const maxLogoH = 15;
+    let logoW = 0;
+    let logoH = 0;
+    if (logo?.dataUrl) {
+      logoW = Math.min(maxLogoW, maxLogoH / Math.max(logo.ratio || 1, 0.01));
+      logoH = logoW * (logo.ratio || 1);
+    }
+    const boxH = Math.max(24, leftBottom - boxY, middleBottom - boxY, logo ? logoH + 6 : 0);
+
+    pdf.setDrawColor(0, 0, 0);
+    pdf.setLineWidth(0.35);
+    pdf.rect(M, boxY, contentW, boxH);
+
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(11.5);
+    pdf.text(purchaseRequestSafe(companyName), leftX, boxY + 6.2);
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(7.2);
+    let leftY = boxY + 10.4;
+    addressLines.forEach((line) => {
+      pdf.text(line, leftX, leftY);
+      leftY += 3.1;
+    });
+    if (gstinText) {
+      pdf.text(gstinText, leftX, leftY);
+      leftY += 3.3;
+    }
+    if (phoneText) pdf.text(phoneText, leftX, leftY);
+
+    let middleY = boxY + 10.4;
+    middleLines.forEach((line) => {
+      pdf.text(line, middleX, middleY);
+      middleY += 3.1;
+    });
+
+    if (logo?.dataUrl) {
+      const logoX = W - M - 3 - logoW;
+      const logoY = boxY + (boxH - logoH) / 2;
+      pdf.addImage(logo.dataUrl, 'PNG', logoX, logoY, logoW, logoH);
+    }
+
+    /* ---- Bordered request information ---- */
+    const requesterName = record.requester?.name || record.requestedBy || '-';
+    const requesterId = record.requester?.employeeId || record.requestedByEmployeeId || '-';
+    const requestDate = formatDateDMY(record.requestDate || record.createdAt) || '-';
+    const overallStatus = purchaseRequestOverallStatus(record);
+    const infoY = boxY + boxH + 3.2;
+    const leftW = contentW * 0.56;
+    const rightW = contentW - leftW;
+    const rowH = 6.4;
+    const infoRowsLeft = [
+      ['Vendor', record.vendorName],
+      ['Department', record.department || record.requester?.department],
+      ['Requested By', requesterName],
+      ['Employee ID', requesterId]
+    ];
+    const infoRowsRight = [
+      ['PR Number', record.prNumber, true],
+      ['Request Date', requestDate],
+      ['Overall Status', overallStatus]
+    ];
+    const infoH = Math.max(infoRowsLeft.length, infoRowsRight.length) * rowH;
+
+    pdf.setDrawColor(0, 0, 0);
+    pdf.setLineWidth(0.3);
+    pdf.rect(M, infoY, contentW, infoH);
+    pdf.line(M + leftW, infoY, M + leftW, infoY + infoH);
+
+    const drawInfoRow = (x, y, label, value, valueX, maxW, prominent = false) => {
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(6.6);
+      pdf.setTextColor(0, 0, 0);
+      pdf.text(`${label}:`, x, y);
+      pdf.setFont('helvetica', prominent ? 'bold' : 'normal');
+      const fitted = fitLine(pdf, purchaseRequestSafe(purchaseRequestText(value)), maxW, prominent ? 9.4 : 7.6, prominent ? 6.4 : 5.4);
+      pdf.text(fitted.text, valueX, y);
+    };
+
+    infoRowsLeft.forEach(([label, value], index) => {
+      const baseline = infoY + index * rowH + 4.2;
+      drawInfoRow(M + 2.5, baseline, label, value, M + 26, leftW - 29, false);
+    });
+    infoRowsRight.forEach(([label, value, prominent], index) => {
+      const baseline = infoY + index * rowH + 4.2;
+      drawInfoRow(M + leftW + 2.5, baseline, label, value, M + leftW + 29, rightW - 32, Boolean(prominent));
+    });
+
+    /* ---- Item table ---- */
+    const items = Array.isArray(record.items) ? record.items : [];
+    const itemRows = items.length
+      ? items.map((item, index) => {
+          const quantity = item.quantity;
+          const unitPrice = item.unitPrice;
+          const total = item.totalPrice !== undefined && item.totalPrice !== null
+            ? item.totalPrice
+            : Number(quantity || 0) * Number(unitPrice || 0);
+          const status = purchaseRequestItemStatus(item, record.status);
+          const approvedQty = item.approvedQty !== undefined && item.approvedQty !== null ? item.approvedQty : '-';
+          const rejectedQty = item.rejectedQty !== undefined && item.rejectedQty !== null ? item.rejectedQty : '-';
+          return [
+            String(item.lineNumber || index + 1),
+            purchaseRequestSafe(purchaseRequestText(item.partNumber)),
+            purchaseRequestSafe(purchaseRequestText(item.description)),
+            purchaseRequestSafe(purchaseRequestText(quantity)),
+            purchaseRequestSafe(purchaseRequestText(item.materialName)),
+            purchaseRequestSafe(purchaseRequestUnit(item)),
+            purchaseRequestMoney(unitPrice),
+            purchaseRequestMoney(total),
+            purchaseRequestSafe(purchaseRequestText(item.remarks)),
+            purchaseRequestSafe(status),
+            purchaseRequestSafe(purchaseRequestText(approvedQty)),
+            purchaseRequestSafe(purchaseRequestText(rejectedQty))
+          ];
+        })
+      : [['-', '-', 'No items recorded.', '-', '-', '-', '-', '-', '-', '-', '-', '-']];
+
+    const tableStartY = infoY + infoH + 4;
+    autoTable(pdf, {
+      startY: tableStartY,
+      head: [itemHeaders],
+      body: itemRows,
+      theme: 'grid',
+      margin: { left: M, right: M, top: 18, bottom: 16 },
+      showHead: 'everyPage',
+      rowPageBreak: 'avoid',
+      styles: {
+        font: 'helvetica',
+        fontSize: 6.4,
+        cellPadding: 1.2,
+        lineColor: [0, 0, 0],
+        lineWidth: 0.15,
+        textColor: [0, 0, 0],
+        valign: 'middle',
+        overflow: 'linebreak'
+      },
+      headStyles: {
+        fillColor: [219, 234, 254],
+        textColor: [0, 0, 0],
+        fontStyle: 'bold',
+        fontSize: 6.2,
+        valign: 'middle',
+        minCellHeight: 8.5
+      },
+      columnStyles: itemWidths.reduce((acc, width, index) => {
+        acc[index] = { cellWidth: width };
+        return acc;
+      }, {}),
+      didParseCell: (data) => {
+        data.cell.styles.halign = itemAlign[data.column.index] || 'left';
+        if (data.section === 'head') data.cell.styles.valign = 'middle';
+      },
+      didDrawPage: () => drawContinuationHeader()
+    });
+
+    let cursorY = (pdf.lastAutoTable?.finalY || tableStartY) + 4.5;
+
+    const addSectionTable = ({
+      head,
+      body,
+      columnStyles = {},
+      headAlign = ['left'],
+      bodyAlign = ['left'],
+      title = ''
+    }) => {
+      if (cursorY > H - (title ? 34 : 28)) {
+        pdf.addPage();
+        cursorY = 20;
+      }
+      if (title) {
+        pdf.setFont('helvetica', 'bold');
+        pdf.setFontSize(8);
+        pdf.setTextColor(0, 0, 0);
+        pdf.text(purchaseRequestSafe(title), M, cursorY + 2.2);
+        cursorY += 3.6;
+      }
+      autoTable(pdf, {
+        startY: cursorY,
+        head,
+        body,
+        theme: 'grid',
+        margin: { left: M, right: M, top: 18, bottom: 16 },
+        showHead: 'everyPage',
+        rowPageBreak: 'avoid',
+        styles: {
+          font: 'helvetica',
+          fontSize: 7.2,
+          cellPadding: 1.8,
+          lineColor: [0, 0, 0],
+          lineWidth: 0.15,
+          textColor: [0, 0, 0],
+          valign: 'top',
+          overflow: 'linebreak'
+        },
+        headStyles: {
+          fillColor: [241, 245, 249],
+          textColor: [0, 0, 0],
+          fontStyle: 'bold',
+          fontSize: 7.2,
+          valign: 'middle'
+        },
+        columnStyles,
+        didParseCell: (data) => {
+          if (data.section === 'head') {
+            data.cell.styles.halign = headAlign[data.column.index] || 'left';
+          } else {
+            data.cell.styles.halign = bodyAlign[data.column.index] || 'left';
+          }
+        },
+        didDrawPage: () => drawContinuationHeader()
+      });
+      cursorY = (pdf.lastAutoTable?.finalY || cursorY) + 4.5;
+    };
+
+    const remarks = String(record.remarks || '').trim();
+    if (remarks) {
+      addSectionTable({
+        head: [['Purchase Request Remarks']],
+        body: [[purchaseRequestSafe(remarks)]]
+      });
+    }
+
+    const notes = String(record.notes || '').trim();
+    if (notes) {
+      addSectionTable({
+        head: [['Notes']],
+        body: [[purchaseRequestSafe(notes)]]
+      });
+    }
+
+    const additionalLines = [];
+    if (String(record.rejectionReason || '').trim()) {
+      additionalLines.push(`Rejection Reason: ${String(record.rejectionReason).trim()}`);
+    }
+    if (Array.isArray(record.customFields)) {
+      record.customFields.forEach((field) => {
+        const name = String(field?.name || '').trim();
+        if (!name) return;
+        const value = String(field?.value ?? '').trim();
+        additionalLines.push(`${name}: ${value || '-'}`);
+      });
+    }
+    if (Array.isArray(record.attachments) && record.attachments.length) {
+      const names = record.attachments
+        .map((attachment) => String(attachment?.fileName || attachment?.name || '').trim())
+        .filter(Boolean);
+      if (names.length) additionalLines.push(`Attachments: ${names.join(', ')}`);
+    }
+    if (additionalLines.length) {
+      addSectionTable({
+        head: [['Additional Information']],
+        body: additionalLines.map((line) => [purchaseRequestSafe(line)])
+      });
+    }
+
+    const history = Array.isArray(record.approvalHistory) ? record.approvalHistory : [];
+    const approvalRows = [];
+    items.forEach((item, index) => {
+      const lineNumber = item.lineNumber || index + 1;
+      const matchingHistory = history.filter((entry) => (
+        (entry?.itemId && item.id && entry.itemId === item.id)
+        || (!entry?.itemId && Number(entry?.lineNumber) === Number(lineNumber))
+      ));
+      const latest = matchingHistory.length ? matchingHistory[matchingHistory.length - 1] : null;
+      const resolvedStatus = purchaseRequestItemStatus(item, record.status);
+      const itemStatus = item.status || latest?.status || resolvedStatus;
+      const approvedQty = item.approvedQty ?? latest?.approvedQty;
+      const rejectedQty = item.rejectedQty ?? latest?.rejectedQty;
+      const reason = item.decisionReason || item.reason || latest?.reason || '';
+      const decisionNotes = item.decisionNotes || item.notes || latest?.notes || '';
+      const decidedBy = item.decidedBy || item.approvedBy || item.rejectedBy
+        || latest?.decidedBy || latest?.actor || '';
+      const decidedAt = item.decidedAt || item.approvedAt || item.rejectedAt
+        || latest?.decidedAt || latest?.createdAt || '';
+      const explicitDecision = Boolean(
+        (item.status && item.status !== 'Pending Approval')
+        || item.decisionReason || item.reason || item.decidedBy || item.decidedAt
+        || item.approvedBy || item.rejectedBy || item.approvedAt || item.rejectedAt
+        || (item.approvedQty !== undefined && item.approvedQty !== null)
+        || (item.rejectedQty !== undefined && item.rejectedQty !== null)
+        || latest
+      );
+      if (!explicitDecision && resolvedStatus === 'Pending Approval') return;
+      if (itemStatus === 'Pending Approval' && !explicitDecision) return;
+      const reasonNotes = [
+        reason ? `Reason: ${reason}` : '',
+        decisionNotes ? `Notes: ${decisionNotes}` : ''
+      ].filter(Boolean).join('\n') || '-';
+      const recorded = [
+        decidedBy ? `By: ${decidedBy}` : '',
+        decidedAt ? `Date: ${formatDateTimeDMY(decidedAt)}` : ''
+      ].filter(Boolean).join('\n') || '-';
+      approvalRows.push([
+        purchaseRequestSafe(`${lineNumber}. ${purchaseRequestText(item.partNumber)}${item.materialName ? ` - ${item.materialName}` : ''}`),
+        purchaseRequestSafe(itemStatus),
+        approvedQty !== undefined && approvedQty !== null ? purchaseRequestSafe(approvedQty) : '-',
+        rejectedQty !== undefined && rejectedQty !== null ? purchaseRequestSafe(rejectedQty) : '-',
+        purchaseRequestSafe(reasonNotes),
+        purchaseRequestSafe(recorded)
+      ]);
+    });
+
+    if (approvalRows.length) {
+      addSectionTable({
+        title: 'Approval / Rejection Details',
+        head: [['Item', 'Status', 'Approved Qty', 'Rejected Qty', 'Reason / Notes', 'Recorded By & Date']],
+        body: approvalRows,
+        columnStyles: {
+          0: { cellWidth: 36 },
+          1: { cellWidth: 20 },
+          2: { cellWidth: 18 },
+          3: { cellWidth: 18 },
+          4: { cellWidth: 56 },
+          5: { cellWidth: 44 }
+        },
+        headAlign: ['left', 'left', 'center', 'center', 'left', 'left'],
+        bodyAlign: ['left', 'left', 'center', 'center', 'left', 'left']
+      });
+    }
+
+    pageRanges.push({ startPage, endPage: pdf.internal.getNumberOfPages() });
+  });
+
+  /* ---- Exact attribution and page numbering on every page of each document ---- */
+  for (const { startPage, endPage } of pageRanges) {
+    const pageCount = endPage - startPage + 1;
+    for (let page = startPage; page <= endPage; page += 1) {
+      pdf.setPage(page);
+      const localPage = page - startPage + 1;
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(7);
+      pdf.setTextColor(0, 0, 0);
+      pdf.text(ERP_REPORT_FOOTER, M, H - 5);
+      pdf.text(`Page ${localPage} of ${pageCount}`, W - M, H - 5, { align: 'right' });
+    }
+  }
+
+  if (options.print || options.autoPrint) pdf.autoPrint();
+  const pdfBlob = pdf.output('blob');
+  if (options.blob) return pdfBlob;
+  if (options.returnBase64) return pdf.output('datauristring').split(',')[1];
+
+  const fileName = records.length === 1
+    ? `PurchaseRequest-${String(records[0].prNumber || 'Request').replace(/[\\/:*?"<>|]+/g, '-')}.pdf`
+    : `PurchaseRequests-${records.length}.pdf`;
+  const pdfUrl = URL.createObjectURL(pdfBlob);
+  if (options.print) {
+    const printWindow = window.open(pdfUrl, '_blank');
+    if (!printWindow) window.location.href = pdfUrl;
+    window.setTimeout(() => URL.revokeObjectURL(pdfUrl), 60000);
+    return;
+  }
+
+  const link = document.createElement('a');
+  link.href = pdfUrl;
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(pdfUrl), 60000);
+};
+
+/* ============================================================================
    GENERIC REGISTER / REPORT PDF � any ERP report (AP, AR, sales, purchase, etc.)
    ========================================================================== */
 

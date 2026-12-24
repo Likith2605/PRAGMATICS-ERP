@@ -53,6 +53,8 @@ import {
 import NotificationsPanel from '../components/NotificationsPanel.jsx';
 import StoreAuditLogView from '../components/StoreAuditLogView.jsx';
 import EmployeeSearchSelect from '../components/EmployeeSearchSelect.jsx';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 /* ---------------------------------------------------------------------------
    PostgreSQL row adapters + page-local calculations.
@@ -1317,7 +1319,7 @@ const StoreMaterialRequestsPage = () => {
                           {canEditMR && isMRStatusEditable(mr.status) && (
                             <>
                               <button type="button" className="button-secondary button-small" onClick={() => startEdit(mr)}>Edit</button>
-                              {isAdmin() && <button type="button" className="button-secondary button-small" style={{ color: '#dc2626', borderColor: '#fca5a5' }} onClick={() => handleDeleteMR(mr)}>Delete</button>}
+                              {isAdmin() && <DeleteIconButton type="button" className="button-secondary button-small" style={{ color: '#dc2626', borderColor: '#fca5a5' }} onClick={() => handleDeleteMR(mr)} />}
                             </>
                           )}
                         </div>
@@ -1699,7 +1701,7 @@ const DetailView = ({
         <div className="template-modal-actions start-actions">
           {canIssue && !completed && (
             <button type="button" className="button-primary" disabled={busy || !anyIssuable} onClick={onIssue}>
-              {busy ? 'Processing...' : `Issue Material ${receiver ? `to ${receiver.name}` : ''}`}
+              {(busy) && <ButtonLoader />}{busy ? 'Processing' : `Issue Material ${receiver ? `to ${receiver.name}` : ''}`}
             </button>
           )}
           {canCreatePR && totalShortages.length > 0 && (
@@ -1859,7 +1861,7 @@ const PurchaseRequestsView = ({ canApprovePR, onApprovePR, onRejectPR, refreshTi
       </div>
       {loadError && <div className="status-badge st-out" role="alert">{loadError}</div>}
       {loading ? (
-        <p style={{ color: '#6b7280', padding: '20px' }}>Loading Purchase Requests from PostgreSQL…</p>
+        <p style={{ color: '#6b7280', padding: '20px' }}><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></p>
       ) : filtered.length === 0 ? (
         <p style={{ color: '#6b7280', padding: '20px' }}>No purchase requests found.</p>
       ) : (
@@ -2316,7 +2318,7 @@ const AckScreen = ({
           </button>
           {canAcknowledge && (
             <button type="button" className="button-primary" disabled={busy || rows.length === 0} onClick={handleSubmit}>
-              {busy ? 'Submitting...' : `Submit Acknowledgement (${nextStatus})`}
+              {(busy) && <ButtonLoader />}{busy ? 'Submitting' : `Submit Acknowledgement (${nextStatus})`}
             </button>
           )}
           {canIndent && totalShortage > 0 && !indentNumber && (

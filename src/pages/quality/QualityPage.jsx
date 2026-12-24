@@ -8,6 +8,8 @@ import * as qa from '../../services/qualityApi';
 import api from '../../services/ballooningApi';
 import { isAdmin } from '../../utils/auth.js';
 import './quality-page.css';
+import TableSkeleton from '../../components/loading/TableSkeleton.jsx';
+import DeleteIconButton from '../../components/DeleteIconButton.jsx';
 
 /* ================================================================== */
 /* Theme — mirrors QualityApp/src/theme.ts                             */
@@ -422,7 +424,7 @@ function HomeView({ onNavigate, onOpenCheck }) {
         <div className="quality-panel-heading"><div><h2>Drawing and part selection</h2><p>Select a drawing to review its details or begin inspection</p></div><span className="quality-record-count">{filtered.length} drawings</span></div>
 
       {loading ? (
-        <EmptyState message="Loading..." />
+        <TableSkeleton columns={5} rows={5} />
       ) : drawings.length === 0 ? (
         <EmptyState message="No drawings available. Import from ballooning or create drawings first." />
       ) : (
@@ -445,7 +447,7 @@ function HomeView({ onNavigate, onOpenCheck }) {
                 <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
                   <Btn title="Start Inspection" onClick={() => startInspection(d)} variant="success" icon={Play} style={{ padding: '8px 14px', fontSize: 13 }} />
                   <Btn title="Check Again" onClick={() => openExistingCheck(d)} variant="outline" icon={Eye} style={{ padding: '8px 14px', fontSize: 13 }} />
-                  {isAdmin() && <Btn title="Delete unused drawing" onClick={() => handleDelete(d)} variant="danger" style={{ padding: '8px 14px', fontSize: 13 }} />}
+                  {isAdmin() && <DeleteIconButton label="Delete unused drawing" onClick={() => handleDelete(d)} />}
                 </div>
               </Card>
             ))
@@ -455,7 +457,7 @@ function HomeView({ onNavigate, onOpenCheck }) {
       </section>
       <section className="quality-content-panel">
         <div className="quality-panel-heading"><div><h2>Recent inspection records</h2><p>Latest checks across drawings and parts</p></div><button type="button" className="quality-text-button" onClick={() => onNavigate('history')}>View history<ChevronRight size={15} aria-hidden="true" /></button></div>
-        {loading ? <EmptyState message="Loading inspection records..." /> : checks.length === 0 ? <EmptyState message="No inspection records yet." /> : (
+        {loading ? <TableSkeleton columns={5} rows={5} /> : checks.length === 0 ? <EmptyState message="No inspection records yet." /> : (
           <div className="quality-table-wrap"><table className="quality-table"><thead><tr><th>Drawing</th><th>Part</th><th>Inspector</th><th>Checked</th><th>Result</th></tr></thead><tbody>
             {checks.slice(0, 8).map((check) => <tr key={check.id}><td><strong>{check.drawing_no || '—'}</strong></td><td>{check.part_name || '—'}</td><td>{check.inspector_name || '—'}</td><td>{check.checked_at ? new Date(check.checked_at).toLocaleString() : '—'}</td><td><Badge text={check.result || 'Pending'} tone={check.result === 'Pass' ? 'success' : check.result === 'Fail' ? 'danger' : 'neutral'} /></td></tr>)}
           </tbody></table></div>
@@ -584,7 +586,7 @@ function CheckView({ checkData, onBack }) {
     finally { setSaving(false); }
   };
 
-  if (loading) return <EmptyState message="Loading..." />;
+  if (loading) return <TableSkeleton columns={5} rows={5} />;
 
   return (
     <>
@@ -726,7 +728,7 @@ function CheckView({ checkData, onBack }) {
 
       {/* Save button */}
       <div style={{ margin: '0 16px 24px' }}>
-        <Btn title={saving ? 'Saving...' : 'Save & Generate Report'} onClick={handleSubmit} loading={saving} variant="success" style={{ width: '100%', padding: 14, fontSize: 15 }} />
+        <Btn title={saving ? 'Saving' : 'Save & Generate Report'} onClick={handleSubmit} loading={saving} variant="success" style={{ width: '100%', padding: 14, fontSize: 15 }} />
       </div>
     </>
   );
@@ -751,7 +753,7 @@ function HistoryView({ onBack }) {
       </button>
       <SectionTitle>Inspection History</SectionTitle>
       {loading ? (
-        <EmptyState message="Loading..." />
+        <TableSkeleton columns={5} rows={5} />
       ) : checks.length === 0 ? (
         <EmptyState message="No inspections yet." />
       ) : (
@@ -838,7 +840,7 @@ function DispatchView({ onBack }) {
       )}
 
       {loading ? (
-        <EmptyState message="Loading..." />
+        <TableSkeleton columns={5} rows={5} />
       ) : dispatches.length === 0 ? (
         <EmptyState message="No dispatches yet." />
       ) : (
@@ -903,7 +905,7 @@ function InstrumentsView({ onBack }) {
         </div>
 
         {loading ? (
-          <EmptyState message="Loading..." />
+          <TableSkeleton columns={5} rows={5} />
         ) : (
           <div style={{ marginTop: 12 }}>
             {instruments.map((i) => (

@@ -186,5 +186,4 @@ assert.match(consumablesCss, /\.consumables-store-page \.consumables-form/,
   'Consumables forms use scoped ERP-native styling');
 assert.match(consumablesCss, /\.consumables-store-page table th/,
   'Consumables tables use scoped ERP-native styling');
-
 console.log('Store type navigation and routing tests passed.');

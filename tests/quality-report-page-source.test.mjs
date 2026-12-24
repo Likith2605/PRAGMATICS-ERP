@@ -32,7 +32,8 @@ try {
   const html = renderToStaticMarkup(
     React.createElement(MemoryRouter, null, React.createElement(QualityReportPage))
   );
-  assert.match(html, /Loading quality reports from PostgreSQL/);
+  assert.match(html, /erp-skeleton/, 'quality report shows a skeleton while data loads');
+  assert.doesNotMatch(html, /Loading quality reports from PostgreSQL/, 'quality report shows no PostgreSQL loading message');
   assert.doesNotMatch(html, /STALE-LOCAL-QUALITY-REPORT/);
   const appSource = readFileSync('src/App.jsx', 'utf8');
   assert.match(appSource, /path="\/quality-report"\s+element=\{<Guard perm=\{\['production\.qc\.view', 'production\.qc\.manage', 'reports\.view'\]\}><QualityReportPage \/><\/Guard>\}/,

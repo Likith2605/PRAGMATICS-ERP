@@ -41,6 +41,7 @@ import {
   normalizeWhatsAppPhone
 } from '../utils/purchaseOrderSharing.js';
 import { saveBlob } from '../utils/ballooning/shareExport.js';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
 
 const parseINR = (v) => Number(String(v || '').replace(/[^0-9.-]/g, '')) || 0;
 
@@ -193,7 +194,7 @@ const PurchaseOrderPage = () => {
     const po = String(row['PO Number'] || '').trim().toLowerCase();
     if (po && history.some((entry) => String(entry.reference || '').trim().toLowerCase() === po)) errors.push('Duplicate PO Number');
     const itemCode = String(row['Item Code'] || '').trim().toLowerCase();
-    if (itemCode && inventoryLoading) errors.push('Inventory Master is still loading from PostgreSQL.');
+    if (itemCode && inventoryLoading) errors.push('Inventory Master has not finished loading yet.');
     else if (itemCode && inventoryLoadError) errors.push(`Inventory Master could not be loaded from PostgreSQL: ${inventoryLoadError}`);
     else if (itemCode && !inventoryList.some((item) => String(item.itemCode).trim().toLowerCase() === itemCode)) errors.push('Invalid Item Code');
     const vendorList = vendorMasterList;
@@ -1993,7 +1994,7 @@ const PurchaseOrderPage = () => {
                   onClick={handleRefreshAndOpenStorePDF}
                   title="Regenerate from the current Purchase Order preview, send the updated PDF to Store, and open it"
                 >
-                  <FileText size={14} aria-hidden="true" /> {storePdfBusy ? 'Updating Store PDF…' : 'PO PDF sent to Store'}
+                  <FileText size={14} aria-hidden="true" /> {(storePdfBusy) && <ButtonLoader />}{(storePdfBusy) && <ButtonLoader />}{storePdfBusy ? 'Updating Store PDF' : 'PO PDF sent to Store'}
                 </button>
               ))}
               {(selectedPO.sourceQuotationDocuments || []).map((document) => (
@@ -2353,7 +2354,7 @@ const PurchaseOrderPage = () => {
               <div className="template-modal-actions">
                 <button type="button" className="button-secondary" disabled={shareBusy} onClick={() => setShareDialog(null)}>Cancel</button>
                 <button type="submit" className="button-primary" disabled={shareBusy}>
-                  {shareBusy ? 'Preparing PDF…' : shareDialog === 'whatsapp' ? 'Continue to WhatsApp' : 'Open Email App'}
+                  {(shareBusy) && <ButtonLoader />}{shareBusy ? 'Preparing PDF' : shareDialog === 'whatsapp' ? 'Continue to WhatsApp' : 'Open Email App'}
                 </button>
               </div>
             </form>

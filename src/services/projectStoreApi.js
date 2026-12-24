@@ -42,7 +42,6 @@ export const listProjectStorePurchaseOrders = async (projectId = '') =>
 export const listProjectStoreBalances = async (projectId = '') =>
   (await request(`/balances${query({ projectId })}`)).records || [];
 export const listProjectStoreItems = async () => (await request('/items')).records || [];
-export const mapProjectStoreItem = (data) => mutate('/items/map', data);
 export const listProjectStoreMaterialRequests = async () => (await request('/material-requests')).records || [];
 export const createProjectStoreMaterialRequest = (data) => mutate('/material-requests', data);
 export const actOnProjectStoreMaterialRequest = (requestNumber, action, data = {}) =>

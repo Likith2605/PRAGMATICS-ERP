@@ -20,6 +20,7 @@ import {
   getSalesDashboardPendingActions
 } from '../utils/salesDashboard.js';
 import './sales-dashboard.css';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
 
 const displayStatus = (status) => status
   ? <span className={`status-badge st-${String(status).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}`}>{status}</span>
@@ -117,8 +118,8 @@ const SalesDashboardPage = () => {
           <h1>Sales Dashboard</h1>
           <p className="page-description">Live Sales workflow from customer enquiry through customer invoice.</p>
         </div>
-        <button type="button" className="button-secondary sales-refresh" onClick={() => setRefreshKey((key) => key + 1)}>
-          Refresh
+        <button type="button" className="button-secondary sales-refresh" disabled={loading} onClick={() => setRefreshKey((key) => key + 1)}>
+          {(loading) && <ButtonLoader dark />}{loading ? 'Refreshing' : 'Refresh'}
         </button>
       </div>
 
@@ -143,7 +144,7 @@ const SalesDashboardPage = () => {
               <span className="sales-kpi-icon" aria-hidden="true"><Icon size={17} strokeWidth={1.9} /></span>
               <span className="sales-kpi-copy">
                 <span className="sales-kpi-label">{stage.label}</span>
-                <strong>{loading ? '…' : count.toLocaleString('en-IN')}</strong>
+                <strong>{loading ? <span className="erp-skeleton erp-skeleton-inline" aria-hidden="true" /> : count.toLocaleString('en-IN')}</strong>
               </span>
             </Link>
           );
@@ -160,7 +161,7 @@ const SalesDashboardPage = () => {
             <span className="sales-panel-count">{pendingActions.length}</span>
           </div>
           {pendingActions.length === 0 ? (
-            <p className="sales-panel-empty">{loading ? 'Loading pending actions…' : 'No pending Sales actions.'}</p>
+            <p className="sales-panel-empty">{loading ? <span className="erp-skeleton erp-skeleton-inline" aria-hidden="true" /> : 'No pending Sales actions.'}</p>
           ) : (
             <div className="history-table-wrapper sales-compact-table">
               <table className="history-table sales-table">
@@ -198,7 +199,7 @@ const SalesDashboardPage = () => {
             <Link className="sales-view-all" to="/project-request">View All</Link>
           </div>
           {activities.length === 0 ? (
-            <p className="sales-panel-empty">{loading ? 'Loading recent activity…' : 'No Sales activity found.'}</p>
+            <p className="sales-panel-empty">{loading ? <span className="erp-skeleton erp-skeleton-inline" aria-hidden="true" /> : 'No Sales activity found.'}</p>
           ) : (
             <div className="history-table-wrapper sales-compact-table">
               <table className="history-table sales-table">

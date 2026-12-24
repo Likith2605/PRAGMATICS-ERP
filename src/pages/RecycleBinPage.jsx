@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { listRecycleBin, getRecycleBinEntry, restoreRecycleBinEntry, purgeRecycleBinEntry } from '../services/recycleBinApi.js';
+import { TableSkeletonRows } from '../components/loading/TableSkeleton.jsx';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 const EMPTY_FILTERS = { module: '', search: '', deletedBy: '', from: '', to: '' };
 
@@ -115,7 +118,7 @@ const RecycleBinPage = () => {
         <div className="block-header">
           <h3 className="block-title">Deleted records</h3>
           <span className="muted-text">
-            {loading ? 'Loading…' : `${data.total} record(s)`}
+            {loading ? <span className="erp-skeleton erp-skeleton-inline" aria-hidden="true" /> : `${data.total} record(s)`}
             {activeFilterCount ? ` · ${activeFilterCount} filter(s)` : ''}
           </span>
         </div>
@@ -185,7 +188,7 @@ const RecycleBinPage = () => {
             </thead>
             <tbody>
               {loading && data.entries.length === 0 ? (
-                <tr><td colSpan="7" className="no-history-row">Loading deleted records…</td></tr>
+                <TableSkeletonRows columns={7} rows={6} />
               ) : data.entries.length === 0 ? (
                 <tr><td colSpan="7" className="no-history-row">No deleted records match the current filters.</td></tr>
               ) : data.entries.map((entry) => (
@@ -203,7 +206,7 @@ const RecycleBinPage = () => {
                         <button type="button" className="button-secondary button-small" onClick={() => openAction('restore', entry)}>Restore</button>
                       )}
                       {entry.canPurge && (
-                        <button type="button" className="button-secondary button-small" onClick={() => openAction('purge', entry)}>Delete permanently</button>
+                        <DeleteIconButton type="button" className="button-secondary button-small" onClick={() => openAction('purge', entry)} />
                       )}
                     </div>
                   </td>
@@ -257,13 +260,24 @@ const RecycleBinPage = () => {
             )}
             <div className="form-actions" style={{ justifyContent: 'flex-end', marginTop: 16 }}>
               <button type="button" className="button-secondary" onClick={closeAction} disabled={saving}>Cancel</button>
-              <button
-                type="submit"
-                className="button-primary"
-                disabled={saving || !reason.trim() || (action.mode === 'purge' && !confirmMatches)}
-              >
-                {saving ? 'Working…' : action.mode === 'restore' ? 'Restore' : 'Delete permanently'}
-              </button>
+              {action.mode === 'restore' ? (
+                <button
+                  type="submit"
+                  className="button-primary"
+                  disabled={saving || !reason.trim()}
+                >
+                  {(saving) && <ButtonLoader />}{saving ? 'Working' : 'Restore'}
+                </button>
+              ) : (
+                <DeleteIconButton
+                  type="submit"
+                  busy={saving}
+                  label="Delete permanently"
+                  className="button-primary"
+                  disabled={saving || !reason.trim() || !confirmMatches}
+                  style={{ width: 38, height: 38, minWidth: 38 }}
+                />
+              )}
             </div>
           </form>
         </div>

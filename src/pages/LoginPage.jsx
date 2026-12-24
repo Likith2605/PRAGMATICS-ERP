@@ -4,6 +4,7 @@ import officialLogoUrl from '../assets/logo.png';
 import { useCompanyBranding } from '../utils/companyBranding.js';
 
 import { setStoredAuth } from '../utils/auth.js';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
 
 export const getStoredAuth = () => {
   try {
@@ -362,7 +363,7 @@ const LoginPage = ({ onLoginSuccess }) => {
               fontFamily: 'Inter, "Segoe UI", system-ui, sans-serif'
             }}
           >
-            {isLoading ? 'Signing In...' : 'Sign In'}
+            {(isLoading) && <ButtonLoader />}{isLoading ? 'Signing In' : 'Sign In'}
           </button>
         </form>
       </div>

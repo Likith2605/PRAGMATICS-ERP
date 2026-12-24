@@ -9,7 +9,9 @@ import {
   getPurchaseRequestMasters,
   listPurchaseRequests
 } from '../services/vyavasthaPurchaseRequestApi.js';
+import { generatePurchaseRequestPDF } from '../services/pdfGenerator.js';
 import './vyavastha-purchase-requests.css';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
 
 const blankItem = () => ({
   id: crypto.randomUUID(),
@@ -94,6 +96,19 @@ const VyavasthaPurchaseRequestsPage = () => {
     setDialog(null);
     setDetail(null);
     setReason('');
+  };
+
+  const printIndividual = async (record) => {
+    setWorking(true);
+    setError('');
+    try {
+      const result = await getPurchaseRequest(record.id);
+      await generatePurchaseRequestPDF(result.record || record);
+    } catch (printError) {
+      setError(printError.message || 'Purchase Request PDF could not be generated.');
+    } finally {
+      setWorking(false);
+    }
   };
 
   const openDetail = async (record) => {
@@ -208,7 +223,7 @@ const VyavasthaPurchaseRequestsPage = () => {
       </div>
       {error && <div className="alert alert-error" role="alert">{error}</div>}
       <div className="content-block">
-        {loading ? <p className="muted-text">Loading purchase requests…</p> : records.length === 0 ? (
+        {loading ? <p className="muted-text"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></p> : records.length === 0 ? (
           <div className="vy-purchase-empty">
             <h2>No Purchase Requests Yet</h2>
             <p>Employees can submit their first purchase request.</p>
@@ -222,7 +237,7 @@ const VyavasthaPurchaseRequestsPage = () => {
                 <tr key={record.id}>
                   <td>{record.prNumber}</td><td>{record.vendorName || '—'}</td><td>{record.department}</td><td>{record.status}</td>
                   <td>{record.requestDate || String(record.createdAt || '').slice(0, 10)}</td>
-                  <td><button type="button" className="button-secondary button-small" onClick={() => openDetail(record)}>View</button></td>
+                  <td><button type="button" className="button-secondary button-small" onClick={() => openDetail(record)}>View</button>{' '}<button type="button" className="button-secondary button-small" onClick={() => printIndividual(record)}>Print</button></td>
                 </tr>
               ))}</tbody>
             </table>
@@ -250,7 +265,7 @@ const VyavasthaPurchaseRequestsPage = () => {
                   </label>
                   <label>Department <span className="required-mark">*</span>
                     <select required disabled={departmentsLoading || Boolean(departmentError)} value={draft.departmentId} onChange={(event) => updateDraft('departmentId', event.target.value)}>
-                      <option value="">{departmentsLoading ? 'Loading departments…' : departmentError ? 'Unable to load departments' : departments.length ? 'Select department' : 'No active departments found'}</option>
+                      <option value="">{departmentError ? 'Unable to load departments' : departments.length ? 'Select department' : 'No active departments found'}</option>
                       {departments.map((department) => <option key={department.id} value={department.id}>{department.name}</option>)}
                     </select>
                     {departmentError && <span className="vy-purchase-department-error" role="alert">Could not load Department Master: {departmentError}</span>}
@@ -315,7 +330,7 @@ const VyavasthaPurchaseRequestsPage = () => {
               </section>
               <footer className="vy-purchase-footer">
                 <button type="button" className="button-secondary" disabled={working} onClick={closeDialog}>Close</button>
-                <button type="submit" className="button-primary" disabled={working}>{working ? 'Submitting…' : 'Submit Request'}</button>
+                <button type="submit" className="button-primary" disabled={working}>{(working) && <ButtonLoader />}{working ? 'Submitting' : 'Submit Request'}</button>
               </footer>
             </form>
           </section>

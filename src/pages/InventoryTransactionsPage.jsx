@@ -3,6 +3,8 @@ import { listAllStockLedger, listInventoryItems, normalizeStockLedgerRecord } fr
 import { transactionTypeLabel } from '../utils/storeService.js';
 import NotificationsPanel from '../components/NotificationsPanel.jsx';
 import StoreAuditLogView from '../components/StoreAuditLogView.jsx';
+import { TableSkeletonRows } from '../components/loading/TableSkeleton.jsx';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
 
 const InventoryTransactionsPage = () => {
   const [tab, setTab] = useState('transactions'); // transactions | audit
@@ -62,7 +64,7 @@ const InventoryTransactionsPage = () => {
         </div>
         <div className="header-actions">
           <button type="button" className="button-secondary" onClick={() => void refresh()} disabled={loading}>
-            {loading ? 'Loading…' : 'Refresh'}
+            {(loading) && <ButtonLoader dark />}{loading ? 'Refreshing' : 'Refresh'}
           </button>
           <NotificationsPanel />
         </div>
@@ -118,7 +120,7 @@ const InventoryTransactionsPage = () => {
               </thead>
               <tbody>
                 {loading ? (
-                  <tr><td colSpan="11" className="no-history-row">Loading inventory transactions from PostgreSQL…</td></tr>
+                  <TableSkeletonRows columns={11} rows={6} />
                 ) : filtered.length === 0 ? (
                   <tr>
                     <td colSpan="11" className="no-history-row">No inventory transactions found.</td>

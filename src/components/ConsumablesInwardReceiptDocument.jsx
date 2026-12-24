@@ -32,7 +32,7 @@ const ConsumablesInwardReceiptDocument = ({ receipt }) => {
       </header>
 
       <section className="consumables-document-info-grid">
-        <div><span>Purchase Order</span><strong>{record.po_number || '—'}</strong></div>
+        <div><span>Purchase Request</span><strong>{record.po_number || '—'}</strong></div>
         <div><span>Vendor</span><strong>{record.vendor_name || '—'}</strong></div>
         <div><span>Supplier Invoice No</span><strong>{record.invoice_number || '—'}</strong></div>
         <div><span>Invoice Date</span><strong>{formatConsumablesDate(record.invoice_date)}</strong></div>

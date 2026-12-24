@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { generateQuotationPDF } from '../services/pdfGenerator.js';
 import { authHeaders } from '../utils/auth.js';
 import { getCompanyLegalName, getCompanyProfile } from '../utils/companyBranding.js';
+import ButtonLoader from './loading/ButtonLoader.jsx';
 
 const getApiUrl = () => {
   if (typeof window !== 'undefined' && window.location) {
@@ -193,7 +194,7 @@ const EmailQuotationModal = ({ quotationData, onClose }) => {
                     fontSize: '13px', fontWeight: 600
                   }}
                 >
-                  {sending ? 'Sending...' : 'Send Email'}
+                  {(sending) && <ButtonLoader />}{sending ? 'Sending' : 'Send Email'}
                 </button>
               </div>
             </>

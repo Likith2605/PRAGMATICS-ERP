@@ -27,6 +27,8 @@ import { listCustomerInvoices, reserveNextCustomerInvoiceNumber, createCustomerI
 import { normalizeCustomerDetails } from '../utils/customerDetails.js';
 import CountryCodePhoneInput from '../components/CountryCodePhoneInput.jsx';
 import { formatCustomerPhone } from '../../shared/customerPhone.js';
+import { TableSkeletonRows } from '../components/loading/TableSkeleton.jsx';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 const emptyItem = {
   itemCode: '',
@@ -727,7 +729,7 @@ const CustomerInvoicePage = () => {
                   </tr>
                 </thead>
                 <tbody>
-                  {historyLoading ? <tr><td colSpan="6" className="no-history-row">Loading invoices from PostgreSQL…</td></tr> : history.length > 0 ? (
+                  {historyLoading ? <TableSkeletonRows columns={6} rows={6} /> : history.length > 0 ? (
                     history.map((inv, idx) => {
                       const projectId = getCustomerInvoiceProjectId(inv, salesOrders);
                       return (
@@ -764,11 +766,11 @@ const CustomerInvoicePage = () => {
                             >
                               Edit
                             </button>
-                            {isAdmin() && <button type="button" className="button-small button-delete" onClick={async () => {
+                            {isAdmin() && <DeleteIconButton type="button" className="button-small button-delete" onClick={async () => {
                               if (!window.confirm(`Move invoice ${inv.reference} to the Recycle Bin?`)) return;
                               try { await deleteCustomerInvoice(inv.reference, inv.version, 'Admin deletion'); setHistory(await listCustomerInvoices()); }
                               catch (error) { setHistoryError(`Invoice delete was not confirmed: ${error.message}`); }
-                            }}>Delete</button>}
+                            }} />}
                           </div>
                         </td>
                       </tr>

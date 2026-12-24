@@ -4,6 +4,7 @@ import { Download, FileSpreadsheet, Upload, X } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { CUSTOMER_PO_EXCEL_COLUMNS, parseCustomerPOExcelRows, readCustomerPOWorkbook } from '../utils/customerPOExcelImport.js';
 import { buildInventoryImportTemplateWorkbook } from '../utils/inventoryExcelImport.js';
+import ButtonLoader from './loading/ButtonLoader.jsx';
 
 const esc = (v) => /^[=+@\-\t\r]/.test(String(v ?? '')) ? `'${v}` : v;
 
@@ -246,7 +247,7 @@ export default function ExcelImportDialog({ title, columns, example, instruction
       <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', margin: '12px 0', color: '#334155' }}><span>Total {isCustomerPO ? 'PO records' : 'records'}: {totalRecords}</span>{isCustomerPO && <span>Total item rows: {totalItemRows}</span>}<span>{isCustomerPO ? 'Valid records' : 'Valid'}: {validRecords}</span><span>{isCustomerPO ? 'Invalid records' : 'Invalid'}: {invalidRecords}</span><span>{isCustomerPO ? 'Duplicate PO numbers' : warningKey ? 'Duplicate warnings' : 'Duplicate'}: {duplicate}</span><span>Missing required: {missing}</span></div>
       {isCustomerPO && rows.length > 0 && <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', margin: '8px 0', color: '#334155' }}><span>New PO headers: {importStats?.newHeaders ?? previewStats.newHeaders}</span><span>Existing PO headers receiving items: {importStats?.existingHeaders ?? previewStats.existingHeaders}</span><span>New item rows: {importStats?.newItems ?? previewStats.newItems}</span><span>Existing item rows skipped: {importStats?.skippedItems ?? previewStats.skippedItems}</span><span>Invalid records: {importStats?.invalid ?? previewStats.invalid}</span></div>}
       {busy && <div style={{ margin: '12px 0', color: '#1d4ed8', fontSize: 13 }}>
-        {saving ? 'Saving customers…' : 'Reading spreadsheet…'}
+        {(saving) && <ButtonLoader />}{(saving) && <ButtonLoader />}{saving ? 'Saving customers' : 'Reading spreadsheet…'}
         <progress style={{ width: '100%', display: 'block', marginTop: 6 }} />
       </div>}
       {summary && <div role={summary.error ? 'alert' : 'status'} style={{ padding: 12, margin: '12px 0', background: summary.error ? '#fef2f2' : '#f0fdf4', color: summary.error ? '#b91c1c' : '#166534' }}>{summary.error || (isCustomerPO
@@ -261,7 +262,7 @@ export default function ExcelImportDialog({ title, columns, example, instruction
           Import {duplicate} exact-duplicate row(s) too (duplicates are warnings, not automatic rejections)
         </label>
       )}
-      <footer style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 18 }}>{(invalid.length > 0 || serverRejected.length > 0) && <button className="button-secondary" type="button" onClick={downloadErrors}>Download Error Report</button>}<button className="button-secondary" type="button" onClick={onClose} disabled={busy}>Cancel</button>{!summary?.completed && <button className="button-primary" type="button" onClick={confirm} disabled={busy || !importable.length} style={title === 'Customers' ? { minWidth: 170 } : undefined}>{saving ? 'Saving…' : title === 'Customers' ? `Save Customers (${importable.length})` : `Confirm Import (${importable.length})`}</button>}</footer>
+      <footer style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 18 }}>{(invalid.length > 0 || serverRejected.length > 0) && <button className="button-secondary" type="button" onClick={downloadErrors}>Download Error Report</button>}<button className="button-secondary" type="button" onClick={onClose} disabled={busy}>Cancel</button>{!summary?.completed && <button className="button-primary" type="button" onClick={confirm} disabled={busy || !importable.length} style={title === 'Customers' ? { minWidth: 170 } : undefined}>{(saving) && <ButtonLoader />}{(saving) && <ButtonLoader />}{saving ? 'Saving' : title === 'Customers' ? `Save Customers (${importable.length})` : `Confirm Import (${importable.length})`}</button>}</footer>
     </section>
   </div>, document.body);
 }

@@ -101,7 +101,6 @@ const ConsumablesStoreInwardPage = () => {
         <div>
           <p className="page-eyebrow">Store · Consumables Store</p>
           <h1>Material Inward Register</h1>
-          <p>Consumables receipts, vendor documents and Purchase Order references.</p>
         </div>
         <Link className="button-primary cpr-raise-button" to="/store/consumables/inward/post">+ Post Material Inward</Link>
       </div>
@@ -110,7 +109,6 @@ const ConsumablesStoreInwardPage = () => {
         <div className="consumables-section-header">
           <div>
             <h2>Posted Material Inwards</h2>
-            <p>Receipt history for materials added to Consumables Store inventory.</p>
           </div>
           <span className="consumables-count">{filteredReceipts.length} of {receipts.length} receipts</span>
         </div>
@@ -124,7 +122,7 @@ const ConsumablesStoreInwardPage = () => {
           />
         </div>
         {records === null ? (
-          <div className="consumables-empty-state" role="status">Loading Consumables inward records…</div>
+          <div className="consumables-empty-state" role="status"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div>
         ) : records.length === 0 ? (
           <div className="consumables-empty-state">No posted Consumables inward records are available.</div>
         ) : filteredReceipts.length === 0 ? (
@@ -136,7 +134,7 @@ const ConsumablesStoreInwardPage = () => {
                 <tr>
                   <th>Receipt No</th>
                   <th>Date</th>
-                  <th>Purchase Order &amp; Vendor</th>
+                  <th>Purchase Request &amp; Vendor</th>
                   <th>Invoice &amp; DC</th>
                   <th>Materials Received</th>
                   <th>Received By</th>

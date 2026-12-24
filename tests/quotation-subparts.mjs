@@ -66,7 +66,7 @@ const HELPERS = `
   };
   window.__btn = (text, root) => {
     const list = Array.from((root || document).querySelectorAll('button'));
-    return list.find((b) => b.textContent.trim() === text) || list.find((b) => b.textContent.includes(text)) || null;
+    return list.find((b) => b.textContent.trim() === text || b.getAttribute('aria-label') === text || b.title === text) || list.find((b) => b.textContent.includes(text) || b.getAttribute('aria-label')?.includes(text)) || null;
   };
   window.__click = (el) => { if (!el) throw new Error('element to click not found'); el.click(); };
   window.__sec = (i) => document.querySelectorAll('.item-table tbody tr.sub-parts-row')[i] || null;

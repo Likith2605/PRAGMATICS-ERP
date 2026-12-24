@@ -5,6 +5,8 @@ import {
   FileText, ReceiptText, ShoppingCart, Truck, Trash2
 } from 'lucide-react';
 import { getCurrentDepartment, hasPermission, isAdmin } from '../utils/permissions.js';
+import DashboardSkeleton from '../components/loading/DashboardSkeleton.jsx';
+import TableSkeleton from '../components/loading/TableSkeleton.jsx';
 import { INDENT_STATUS } from '../utils/workflowService.js';
 import { convertToINR } from '../utils/currency.js';
 import { invReceivableINR } from '../utils/invoiceValues.js';
@@ -17,6 +19,7 @@ import { listCustomerInvoices } from '../services/customerInvoiceApi.js';
 import { listInventoryItems } from '../services/inventoryApi.js';
 import { listDebitNotesAwaitingAdminApproval } from '../services/debitNoteApi.js';
 import './dashboard.css';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 const payloadINR = (payload) => {
   const grandTotal = Number(payload?.totals?.grandTotal) || 0;
@@ -349,7 +352,7 @@ const DashboardPage = () => {
   return (
     <div className="page-section dashboard-page">
       <div className="page-header dashboard-page-header"><div><h1>Executive Dashboard</h1></div></div>
-      {dashboardLoading ? <div role="status" className="content-block">Loading dashboard data from PostgreSQL...</div>
+      {dashboardLoading ? <DashboardSkeleton kpis={8} columns={6} rows={5} tables={2} />
         : dashboardError ? <div role="alert" className="form-error">Dashboard data could not be loaded from PostgreSQL: {dashboardError}</div>
           : <>
       <section className="dashboard-metric-section" aria-labelledby="dashboard-financial-title">
@@ -370,7 +373,7 @@ const DashboardPage = () => {
         <div className="block-header dashboard-section-header"><div className="dashboard-section-title"><ClipboardCheck size={18} strokeWidth={1.75} aria-hidden="true" /><h2 id="dashboard-approval-title">Purchase indents awaiting approval</h2></div><span className="dashboard-count">{indentsAwaitingApproval.length} pending</span></div>
         {indentsAwaitingApproval.length === 0 ? <p className="dashboard-empty">No purchase indents are waiting for your approval.</p> : <div className="history-table-wrapper"><table className="history-table">
           <thead><tr><th>Indent no</th><th>Date</th><th>Sales order</th><th>Project ID</th><th>Customer</th><th>Materials</th><th>Shared by</th><th>Action</th></tr></thead>
-          <tbody>{indentsAwaitingApproval.map((indent) => <tr key={indent.indentNumber}><td><strong>{indent.indentNumber}</strong></td><td>{indent.indentDate || '—'}</td><td>{indent.soNumber || '—'}</td><td>{indent.projectId || '—'}</td><td>{indent.customer || '—'}</td><td>{(indent.items || []).length}</td><td>{indent.createdBy || '—'}{indent.createdByDept ? ` (${indent.createdByDept})` : ''}</td><td><div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}><button className="button-primary button-small" onClick={() => navigate('/purchase-indents', { state: { openIndent: indent.indentNumber } })}>Open &amp; approve</button>{canDeleteIndent && <button className="button-secondary button-small button-delete" onClick={async () => {
+          <tbody>{indentsAwaitingApproval.map((indent) => <tr key={indent.indentNumber}><td><strong>{indent.indentNumber}</strong></td><td>{indent.indentDate || '—'}</td><td>{indent.soNumber || '—'}</td><td>{indent.projectId || '—'}</td><td>{indent.customer || '—'}</td><td>{(indent.items || []).length}</td><td>{indent.createdBy || '—'}{indent.createdByDept ? ` (${indent.createdByDept})` : ''}</td><td><div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}><button className="button-primary button-small" onClick={() => navigate('/purchase-indents', { state: { openIndent: indent.indentNumber } })}>Open &amp; approve</button>{canDeleteIndent && <DeleteIconButton className="button-secondary button-small button-delete" onClick={async () => {
             if (!window.confirm(`Delete Purchase Indent ${indent.indentNumber}? This cannot be undone.`)) return;
             try {
               const reason = window.prompt(`Reason for deleting ${indent.indentNumber}?`);
@@ -380,14 +383,14 @@ const DashboardPage = () => {
             } catch (error) {
               window.alert(error?.message || 'Unable to delete this Purchase Indent.');
             }
-          }}><Trash2 size={14} aria-hidden="true" /> Delete</button>}</div></td></tr>)}</tbody>
+          }} />}</div></td></tr>)}</tbody>
         </table></div>}
       </section>}
 
       {canApproveVendorQuotations && <section className="content-block dashboard-approval" aria-labelledby="dashboard-vendor-quotation-approval-title">
         <div className="block-header dashboard-section-header"><div className="dashboard-section-title"><ClipboardCheck size={18} strokeWidth={1.75} aria-hidden="true" /><h2 id="dashboard-vendor-quotation-approval-title">Vendor Quotations Awaiting Approval</h2></div><span className="dashboard-count">{pendingVendorQuotations.length} pending</span></div>
         {pendingVendorQuotationsError ? <p className="form-error" role="alert">{pendingVendorQuotationsError}</p>
-          : pendingVendorQuotationsLoading ? <p className="dashboard-empty" role="status">Loading vendor quotations from PostgreSQL...</p>
+          : pendingVendorQuotationsLoading ? <TableSkeleton columns={9} rows={3} />
             : pendingVendorQuotations.length === 0 ? <p className="dashboard-empty">No vendor quotations are waiting for your approval.</p>
               : <div className="history-table-wrapper"><table className="history-table">
                 <thead><tr><th>Vendor Quotation</th><th>Vendor</th><th style={{ textAlign: 'right' }}>Quotation Amount</th><th>Vendor Enquiry</th><th>Purchase Indent</th><th>Submission Date</th><th>Submitted By</th><th>Approval Status</th><th>Action</th></tr></thead>
@@ -409,9 +412,9 @@ const DashboardPage = () => {
       </section>}
 
       {canApproveDebitNotes && <section className="content-block dashboard-approval" aria-labelledby="dashboard-debit-note-approval-title">
-        <div className="block-header dashboard-section-header"><div className="dashboard-section-title"><ClipboardCheck size={18} strokeWidth={1.75} aria-hidden="true" /><h2 id="dashboard-debit-note-approval-title">Debit Notes Awaiting Approval</h2></div><span className="dashboard-count">{pendingDebitNotesLoading ? 'Loading…' : pendingDebitNotesError ? 'Unavailable' : `${pendingDebitNotes.length} pending`}</span></div>
+        <div className="block-header dashboard-section-header"><div className="dashboard-section-title"><ClipboardCheck size={18} strokeWidth={1.75} aria-hidden="true" /><h2 id="dashboard-debit-note-approval-title">Debit Notes Awaiting Approval</h2></div><span className="dashboard-count">{pendingDebitNotesLoading ? <span className="erp-skeleton erp-skeleton-inline" aria-hidden="true" /> : pendingDebitNotesError ? 'Unavailable' : `${pendingDebitNotes.length} pending`}</span></div>
         {pendingDebitNotesError ? <p className="form-error" role="alert">{pendingDebitNotesError}</p>
-          : pendingDebitNotesLoading ? <p className="dashboard-empty" role="status">Loading Debit Notes from PostgreSQL...</p>
+          : pendingDebitNotesLoading ? <TableSkeleton columns={11} rows={3} />
             : pendingDebitNotes.length === 0 ? <p className="dashboard-empty">No Debit Notes are waiting for your approval.</p>
               : <div className="history-table-wrapper"><table className="history-table dashboard-debit-notes-table">
                 <thead><tr><th>Debit Note</th><th>Date</th><th>Vendor</th><th>Supplier Invoice</th><th>Purchase Order</th><th>Quality Check</th><th>Rejected Material</th><th>Rejected Qty</th><th>Amount</th><th>Status</th><th>Action</th></tr></thead>

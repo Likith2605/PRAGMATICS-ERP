@@ -15,6 +15,8 @@ import {
 } from '../services/vyavasthaMachineryApi.js';
 import { blankMachineryAsset, machineryAssetFormValue } from '../utils/machineryAssetForm.js';
 import './vyavastha-machinery-assets.css';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 const assetCanEdit = (user) => {
   const roleKey = String(user.roleKey || '').toLowerCase();
@@ -300,7 +302,7 @@ const VyavasthaMachineryAssetsPage = () => {
       </div>
 
       <div className="content-block">
-        {loading ? <p className="muted-text" role="status">Loading machinery assets…</p> : records.length === 0 ? (
+        {loading ? <p className="muted-text" role="status"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></p> : records.length === 0 ? (
           <div className="machinery-empty-state">No machinery assets found.</div>
         ) : (
           <div className="history-table-wrapper machinery-table-wrapper">
@@ -323,11 +325,11 @@ const VyavasthaMachineryAssetsPage = () => {
                     <td className="machinery-row-actions">
                       <button type="button" className="button-secondary button-small" onClick={() => showAsset(asset, 'view')}>View</button>
                       {canEdit && <button type="button" className="button-secondary button-small" onClick={() => showAsset(asset, 'edit')}>Edit</button>}
-                      {admin && <button type="button" className="button-secondary button-small machinery-delete-button" onClick={() => {
+                      {admin && <DeleteIconButton type="button" className="button-secondary button-small machinery-delete-button" onClick={() => {
                         setEditingAsset(asset);
                         setDeleteReason('');
                         setDialog('delete');
-                      }}>Delete</button>}
+                      }} />}
                     </td>
                   </tr>
                 ))}
@@ -474,7 +476,7 @@ const VyavasthaMachineryAssetsPage = () => {
               {dialog !== 'view' && (
                 <footer className="machinery-modal-footer">
                   <button type="button" className="button-secondary" disabled={working} onClick={closeDialog}>Cancel</button>
-                  <button type="submit" className="button-primary" disabled={working}>{working ? 'Saving…' : 'Save Machinery Asset'}</button>
+                  <button type="submit" className="button-primary" disabled={working}>{(working) && <ButtonLoader />}{working ? 'Saving' : 'Save Machinery Asset'}</button>
                 </footer>
               )}
             </form>
@@ -492,7 +494,7 @@ const VyavasthaMachineryAssetsPage = () => {
             </label>
             <div className="machinery-modal-footer">
               <button type="button" className="button-secondary" disabled={working} onClick={() => setDialog(null)}>Cancel</button>
-              <button type="button" className="button-primary machinery-danger" disabled={working || !deleteReason.trim()} onClick={saveDelete}>{working ? 'Deleting…' : 'Confirm Delete'}</button>
+              <DeleteIconButton busy={working} label="Confirm Delete" className="button-primary machinery-danger" disabled={working || !deleteReason.trim()} onClick={saveDelete} style={{ width: 38, height: 38, minWidth: 38 }} />
             </div>
           </section>
         </div>

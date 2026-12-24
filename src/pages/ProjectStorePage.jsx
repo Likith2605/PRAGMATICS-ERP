@@ -1,14 +1,15 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useParams } from 'react-router-dom';
+import { Search } from 'lucide-react';
 import { hasPermission, isAdmin } from '../utils/permissions.js';
-import ProjectIdAutocomplete from '../components/ProjectIdAutocomplete.jsx';
+import ProjectStoreProjectSelector from '../components/ProjectStoreProjectSelector.jsx';
 import ProjectReceiptForm from '../components/ProjectReceiptForm.jsx';
 import RecordSearchBar from '../components/RecordSearchBar.jsx';
 import { listProductionInventoryItems } from '../services/productionApi.js';
+import { filterProjectStoreIssues } from '../utils/projectStoreIssueSearch.js';
 import './project-store.css';
 import {
   acknowledgeProjectStoreIssue,
-  mapProjectStoreItem,
   createProjectStoreAdjustment,
   createProjectStoreIssue,
   listProjectStoreMaterialRequests,
@@ -81,11 +82,10 @@ const ProjectStorePage = ({ productionIssuesView = false }) => {
   const canReceive = isStoreUser && hasPermission('receipt.create');
   const canInspect = isStoreUser && hasPermission('receipt.quality.manage');
   const [data, setData] = useState(emptyData);
-  const [masterItems, setMasterItems] = useState([]);
-  const [mappingCodes, setMappingCodes] = useState({});
   const [loadErrors, setLoadErrors] = useState({});
   const [loading, setLoading] = useState(true);
   const [selectedProjectId, setSelectedProjectId] = useState('');
+  const [issueSearch, setIssueSearch] = useState('');
   const [refreshKey, setRefreshKey] = useState(0);
   const [showReceiptForm, setShowReceiptForm] = useState(false);
   const [receiptInitialPO, setReceiptInitialPO] = useState('');
@@ -125,7 +125,6 @@ const ProjectStorePage = ({ productionIssuesView = false }) => {
     if (['inventory', 'stock'].includes(section) && isStoreUser) {
       add('balances', () => listProjectStoreBalances(''));
       add('projectItems',listProjectStoreItems);
-      if(canAdjust)add('masterItems',listProductionInventoryItems);
     }
     if (section === 'stock' && isStoreUser) {
       add('issues', () => listProjectStoreIssues(selectedProject));
@@ -135,14 +134,14 @@ const ProjectStorePage = ({ productionIssuesView = false }) => {
       add('receipts', () => listProjectStoreReceipts(''));
     }
     if (section === 'quality-inspection' && isStoreUser) {
-      add('receipts', () => listProjectStoreReceipts(selectedProject));
+      add('receipts', () => selectedProject ? listProjectStoreReceipts(selectedProject) : Promise.resolve([]));
     }
     if (section === 'material-issues') {
-      add('issues', () => listProjectStoreIssues(isStoreUser ? selectedProject : ''));
-      if (isStoreUser) {
+      add('issues', () => productionIssuesView || !isStoreUser ? listProjectStoreIssues('') : selectedProject ? listProjectStoreIssues(selectedProject) : Promise.resolve([]));
+      if (isStoreUser && !productionIssuesView) {
         if (canApproveRequests) add('materialRequests', listProjectStoreMaterialRequests);
         add('projects', listProjectStoreProjects);
-        add('balances', () => listProjectStoreBalances(selectedProject));
+        add('balances', () => selectedProject ? listProjectStoreBalances(selectedProject) : Promise.resolve([]));
         if (canIssue && selectedProject) {
           add('jobCards', () => listProjectStoreJobCards(selectedProject));
           add('employees', () => listProjectStoreEmployees());
@@ -152,7 +151,7 @@ const ProjectStorePage = ({ productionIssuesView = false }) => {
     }
     if (section === 'transactions' && isStoreUser) {
       add('projects', listProjectStoreProjects);
-      add('transactions', () => listProjectStoreTransactions(selectedProject));
+      add('transactions', () => selectedProject ? listProjectStoreTransactions(selectedProject) : Promise.resolve([]));
     }
     if (section === 'reports' && isStoreUser) add('reports', getProjectStoreReports);
 
@@ -170,7 +169,6 @@ const ProjectStorePage = ({ productionIssuesView = false }) => {
           ...previous,
           [key]: Array.isArray(result) ? result : result
         }));
-        if(active&&key==='masterItems')setMasterItems(Array.isArray(result)?result:[]);
         if(active&&key==='projectItems')setData((previous)=>({...previous,projectItems:result||[]}));
       } catch (error) {
         if (active) setLoadErrors((previous) => ({ ...previous, [key]: error.message }));
@@ -179,12 +177,7 @@ const ProjectStorePage = ({ productionIssuesView = false }) => {
       if (active) setLoading(false);
     });
     return () => { active = false; };
-  }, [canAdjust, canApproveRequests, canIssue, isStoreUser, refreshKey, section, selectedProjectId]);
-
-  useEffect(() => {
-    if (section === 'inventory') return;
-    if (!selectedProjectId && data.projects?.length) setSelectedProjectId(data.projects[0].project_id);
-  }, [data.projects, section, selectedProjectId]);
+  }, [canAdjust, canApproveRequests, canIssue, isStoreUser, productionIssuesView, refreshKey, section, selectedProjectId]);
 
   const pendingReceipts = useMemo(() => (data.receipts || [])
     .filter((receipt) => receipt.status === 'QC_PENDING'), [data.receipts]);
@@ -198,14 +191,15 @@ const ProjectStorePage = ({ productionIssuesView = false }) => {
     (data.employees || []).find((employee) => employee.employee_id === receiverEmployeeId),
   [data.employees, receiverEmployeeId]);
   const projectOptions = useMemo(() => (data.projects || []).map((project) => ({
-    projectId: project.project_id,
-    projectName: project.project_name || '',
-    customerName: project.customer || project.customer_name || project.customerName || '',
-    status: project.active ? 'Active' : 'Inactive'
+    project_id: project.project_id,
+    project_name: project.project_name || '',
+    customer_name: project.customer_name || project.customer || '',
+    sales_order_number: project.sales_order_number || ''
   })), [data.projects]);
   const selectedProjectName = useMemo(() =>
     (data.projects || []).find((project) => project.project_id === selectedProjectId)?.project_name || '',
   [data.projects, selectedProjectId]);
+  const filteredIssueRows = useMemo(() => filterProjectStoreIssues(data.issues, issueSearch), [data.issues, issueSearch]);
   const projectStockItems = useMemo(() =>
     new Set((data.balances || []).map((row) => row.item_code).filter(Boolean)).size,
   [data.balances]);
@@ -273,28 +267,23 @@ const ProjectStorePage = ({ productionIssuesView = false }) => {
     }
   };
 
-  const projectPicker = data.projects?.length > 0 && (
+  const projectPicker = (data.projects !== null || loading || loadErrors.projects) && (
     <div className="project-store-picker">
-      <label>Project ID *</label>
-      <ProjectIdAutocomplete
+      <label htmlFor="project-store-project-search">Search Project</label>
+      <ProjectStoreProjectSelector
         value={selectedProjectId}
         onChange={setSelectedProjectId}
-        placeholder="Search Project ID or project name"
-        autoLinkMsg={selectedProjectName ? `Selected: ${selectedProjectName}` : ''}
-        excludeLegacy={false}
-        source="projectLifecycle"
-        projectOptions={projectOptions}
-        projectOptionsLoading={data.projects === null && loading}
-        projectOptionsError={loadErrors.projects || ''}
-        projectDirectoryTitle="Project Store Project Directory"
-        resolveProjectData={() => null}
+        projects={projectOptions}
+        loading={data.projects === null && loading}
+        error={loadErrors.projects || ''}
       />
+      {selectedProjectId && <span className="project-store-selected-project">Selected: {selectedProjectId}{selectedProjectName ? ` · ${selectedProjectName}` : ''}</span>}
     </div>
   );
 
   const stateMessage = (key, emptyText) => {
     if (loadErrors[key]) return <p role="alert">{emptyText} {loadErrors[key]}</p>;
-    if (data[key] === null) return <p role="status">{loading ? 'Loading Project Store data…' : `${emptyText} Data is unavailable.`}</p>;
+    if (data[key] === null) return <p role="status">{loading ? <span className="erp-skeleton erp-skeleton-inline" aria-hidden="true" /> : `${emptyText} Data is unavailable.`}</p>;
     return null;
   };
 
@@ -418,22 +407,11 @@ const ProjectStorePage = ({ productionIssuesView = false }) => {
     rows.length === 0
       ? <p>No Project Store balances are recorded for this selection.</p>
       : <div className="table-responsive"><table><thead><tr>
-        <th>Project ID</th><th>Project Name</th><th>Item Code</th><th>Material</th><th>On hand</th><th>Reserved</th><th>Available</th><th>Unit</th><th>Item Master mapping</th>
+        <th>Project ID</th><th>Project Name</th><th>Item Code</th><th>Material</th><th>On hand</th><th>Reserved</th><th>Available</th><th>Unit</th>
       </tr></thead><tbody>{rows.map((row) => <tr key={`${row.project_id}-${row.item_code}`}>
         <td>{row.project_id}</td><td>{row.project_name || '—'}</td><td>{row.item_code}</td>
         <td>{row.material_name}</td><td>{numeric(row.quantity)}</td><td>{numeric(row.reserved_qty)}</td><td>{numeric(row.available_qty)}</td><td>{row.unit}</td>
-        <td>{row.inventory_item_code ? <span>{row.inventory_item_code} (mapped)</span> : canAdjust ? <div style={{ display:'flex', gap:6, minWidth:260 }}>
-          <select value={mappingCodes[row.item_code]||''} onChange={(event)=>setMappingCodes((prev)=>({...prev,[row.item_code]:event.target.value}))}>
-            <option value="">Map existing master item…</option>{masterItems.map((item)=><option key={item.itemCode||item.item_code} value={item.itemCode||item.item_code}>{item.itemCode||item.item_code} — {item.itemName||item.material_name}</option>)}
-          </select>
-          <button className="button-secondary button-small" type="button" disabled={busy} onClick={()=>{
-            const selectedCode=mappingCodes[row.item_code];
-            const action=selectedCode
-              ? mapProjectStoreItem({projectItemCode:row.item_code,inventoryItemCode:selectedCode})
-              : mapProjectStoreItem({projectItemCode:row.item_code,inventoryItemCode:row.item_code,createMaster:true,materialName:row.material_name,unit:row.unit});
-            void perform(()=>action,selectedCode?'Project item mapped to Item Master.':'Item Master record created and mapped.');
-          }}>{mappingCodes[row.item_code]?'Map':'Create & Map'}</button>
-        </div> : <span>Unmapped</span>}</td>
+        <td>{row.inventory_item_code || '—'}</td>
       </tr>)}</tbody></table></div>
   );
 
@@ -508,7 +486,7 @@ const ProjectStorePage = ({ productionIssuesView = false }) => {
           <div><h2>Recent Project Stock Movements</h2><p>Latest posted Project Store transactions.</p></div>
         </div>
         {!movements.length
-          ? <p>{loading ? 'Loading Project Store activity…' : 'No Project Store stock movements are recorded.'}</p>
+          ? <p>{loading ? <span className="erp-skeleton erp-skeleton-inline" aria-hidden="true" /> : 'No Project Store stock movements are recorded.'}</p>
           : <div className="table-responsive"><table><thead><tr><th>Date</th><th>Transaction Reference</th><th>Project</th><th>Material</th><th>Transaction Type</th><th>Quantity</th><th>Status</th></tr></thead><tbody>
             {movements.map((row) => <tr key={row.movement_id}>
               <td>{dateText(row.created_at)}</td><td>{row.source_doc_ref || '—'}</td>
@@ -603,7 +581,7 @@ const ProjectStorePage = ({ productionIssuesView = false }) => {
           inventoryRows.length === 0
             ? <div className="inventory-empty-state"><p className="inventory-empty-title">No inventory records found</p><p className="inventory-empty-text">{(data.balances || []).length === 0 ? 'No Project Store balances are recorded for this selection.' : 'No items match the current search or filter.'}</p></div>
             : <div className="table-responsive"><table className="inventory-table"><thead><tr>
-                <th>Project ID</th><th>Project Name</th><th>Item Code</th><th>Material</th><th>Available</th><th>Reserved</th><th>On Hand</th><th>Unit</th><th>Status</th><th>Item Master Mapping</th>
+                <th>Project ID</th><th>Project Name</th><th>Item Code</th><th>Material</th><th>Available</th><th>Reserved</th><th>On Hand</th><th>Unit</th><th>Status</th>
               </tr></thead><tbody>{inventoryRows.map((row) => {
                 const available = numeric(row.available_qty ?? row.quantity);
                 const onHand = numeric(row.quantity);
@@ -619,18 +597,7 @@ const ProjectStorePage = ({ productionIssuesView = false }) => {
                   <td className="inventory-qty">{onHand.toLocaleString(undefined, { maximumFractionDigits: 4 })}</td>
                   <td>{row.unit}</td>
                   <td><span className={`inventory-stock-pill ${out ? 'is-out' : 'is-in'}`}>{out ? 'Out of stock' : 'In stock'}</span></td>
-                  <td>{row.inventory_item_code ? <span className="inventory-mapped">{row.inventory_item_code}</span> : canAdjust ? <div className="inventory-map-actions">
-                    <select className="inventory-inline-select" value={mappingCodes[row.item_code]||''} onChange={(event)=>setMappingCodes((prev)=>({...prev,[row.item_code]:event.target.value}))}>
-                      <option value="">Map existing master item...</option>{masterItems.map((item)=><option key={item.itemCode||item.item_code} value={item.itemCode||item.item_code}>{item.itemCode||item.item_code} ? {item.itemName||item.material_name}</option>)}
-                    </select>
-                    <button className="button-secondary button-small" type="button" disabled={busy} onClick={()=>{
-                      const selectedCode=mappingCodes[row.item_code];
-                      const action=selectedCode
-                        ? mapProjectStoreItem({projectItemCode:row.item_code,inventoryItemCode:selectedCode})
-                        : mapProjectStoreItem({projectItemCode:row.item_code,inventoryItemCode:row.item_code,createMaster:true,materialName:row.material_name,unit:row.unit});
-                      void perform(()=>action,selectedCode?'Project item mapped to Item Master.':'Item Master record created and mapped.');
-                    }}>{mappingCodes[row.item_code]?'Map':'Create & Map'}</button>
-                  </div> : <span className="muted-text">Unmapped</span>}</td>
+                  <td>{row.inventory_item_code || '—'}</td>
                 </tr>;
               })}</tbody></table></div>
         )
@@ -657,17 +624,6 @@ const ProjectStorePage = ({ productionIssuesView = false }) => {
       )}
     </section>
 
-    {canAdjust && (data.projectItems || []).length > 0 && <section className="content-block project-store-section">
-      <h2>Project PO Item Master Mapping</h2>
-      <p>Unmapped Project PO lines can be linked or created here. Receipt acceptance and project stock balances remain independent of Item Master mapping.</p>
-      <div className="table-responsive"><table><thead><tr><th>Project Store item</th><th>Description</th><th>Item Master mapping</th></tr></thead><tbody>
-        {data.projectItems.map((row)=><tr key={row.item_code}><td>{row.item_code}</td><td>{row.material_name} · {row.unit}</td><td>{row.inventory_item_code
-          ? `${row.inventory_item_code} (mapped)`
-          : <div style={{display:'flex',gap:6,minWidth:260}}><select value={mappingCodes[row.item_code]||''} onChange={(event)=>setMappingCodes((prev)=>({...prev,[row.item_code]:event.target.value}))}>
-            <option value="">Select existing Item Master code…</option>{masterItems.map((item)=><option key={item.itemCode||item.item_code} value={item.itemCode||item.item_code}>{item.itemCode||item.item_code} — {item.itemName||item.material_name}</option>)}
-          </select><button className="button-secondary button-small" type="button" disabled={busy} onClick={()=>{const code=mappingCodes[row.item_code];const action=code?mapProjectStoreItem({projectItemCode:row.item_code,inventoryItemCode:code}):mapProjectStoreItem({projectItemCode:row.item_code,inventoryItemCode:row.item_code,createMaster:true,materialName:row.material_name,unit:row.unit});void perform(()=>action,code?'Project item mapped to Item Master.':'Item Master record created and mapped.')}}>{mappingCodes[row.item_code]?'Map':'Create & Map'}</button></div>}</td></tr>)}
-      </tbody></table></div>
-    </section>}
     {canAdjust && data.balances?.length > 0 && <section className="content-block project-store-section">
       <h2>Authorized Project Stock Adjustment</h2>
       <form className="form-grid" onSubmit={submitAdjustment}>
@@ -815,7 +771,8 @@ const ProjectStorePage = ({ productionIssuesView = false }) => {
     <section className="content-block project-store-section">
       <h2>Post Project Receipt Inspection</h2>
       {canInspect && stateMessage('receipts', 'Pending Project Store QC could not be loaded.')}
-      {canInspect && !loadErrors.receipts && data.receipts?.length === 0 && <p>No Project Store receipts are awaiting QC.</p>}
+      {canInspect && !selectedProjectId && <p>Search for and select a project to view its receipts.</p>}
+      {canInspect && selectedProjectId && !loadErrors.receipts && data.receipts?.length === 0 && <p>No Project Store receipts are awaiting QC for this project.</p>}
       {canInspect && selectedReceipt && <form className="form-grid" onSubmit={submitQC}>
         <label>Receipt awaiting QC<select value={selectedReceiptNumber} onChange={(event) => setSelectedReceiptNumber(event.target.value)} required>
           {pendingReceipts.map((receipt) => <option key={receipt.receipt_number} value={receipt.receipt_number}>
@@ -856,13 +813,23 @@ const ProjectStorePage = ({ productionIssuesView = false }) => {
   </>;
 
   const renderIssues = () => <>
-    {isStoreUser && projectPicker}
+    {isStoreUser && !productionIssuesView && projectPicker}
+    {productionIssuesView && <label className="project-store-issue-search">
+      <Search size={18} aria-hidden="true" />
+      <input
+        type="search"
+        value={issueSearch}
+        onChange={(event) => setIssueSearch(event.target.value)}
+        placeholder="Search Issue No / Project ID / Project Name / Job Card / Employee / Material..."
+        aria-label="Search Project Material Issues"
+      />
+    </label>}
     {canApproveRequests && <section className="content-block project-store-section">
       <h2>Production Material Requests Awaiting Project Store Approval</h2>
-      {(data.materialRequests || []).filter((request) => request.status === 'SUBMITTED' && (!selectedProjectId || request.project_id === selectedProjectId)).length === 0
-        ? <p>No Project Store Material Requests are awaiting approval.</p>
+      {(data.materialRequests || []).filter((request) => request.status === 'SUBMITTED' && selectedProjectId && request.project_id === selectedProjectId).length === 0
+        ? <p>{selectedProjectId ? 'No Project Store Material Requests are awaiting approval.' : 'Search for and select a project to view its material requests.'}</p>
         : <div className="table-responsive"><table><thead><tr><th>Request</th><th>Project / Job Card</th><th>Sales Order</th><th>Requested materials</th><th>Submitted</th><th>Actions</th></tr></thead><tbody>
-          {(data.materialRequests || []).filter((request) => request.status === 'SUBMITTED' && (!selectedProjectId || request.project_id === selectedProjectId)).map((request) => <tr key={request.request_id}>
+          {(data.materialRequests || []).filter((request) => request.status === 'SUBMITTED' && selectedProjectId && request.project_id === selectedProjectId).map((request) => <tr key={request.request_id}>
             <td>{request.request_number}</td><td>{request.project_id} / {request.job_card_number}</td><td>{request.sales_order_ref}</td>
             <td>{(request.items || []).map((item) => `${item.itemCode}: ${item.quantity}`).join(', ')}</td><td>{dateText(request.created_at)}</td>
             <td><button className="button-primary button-small" type="button" disabled={busy} onClick={() => perform(() => actOnProjectStoreMaterialRequest(request.request_number, 'approve'), 'Project request approved and issued.')}>Approve &amp; Issue</button>{' '}
@@ -936,7 +903,7 @@ const ProjectStorePage = ({ productionIssuesView = false }) => {
       </tbody></table></div>
     </section>}
     {!isStoreUser && <p>Production users can view project-linked issues and acknowledge only issues assigned to their authenticated employee ID.</p>}
-    <section className="content-block project-store-section"><h2>Project Store Issue Register</h2>{issueTable(data.issues || [])}</section>
+    <section className="content-block project-store-section"><h2>Project Store Issue Register</h2>{issueTable(productionIssuesView ? filteredIssueRows : data.issues || [])}</section>
   </>;
 
   const renderTransactions = () => <>
@@ -952,7 +919,7 @@ const ProjectStorePage = ({ productionIssuesView = false }) => {
               <td>{numeric(row.balance_after)}</td><td>{row.source_doc_ref}</td><td>{row.actor_email}</td>
             </tr>)}
           </tbody></table></div>
-          : <p>No Project Store stock movements are recorded.</p>)}
+          : <p>{selectedProjectId ? 'No Project Store stock movements are recorded for this project.' : 'Search for and select a project to view its stock movements.'}</p>)}
     </section>
   </>;
 
@@ -1011,9 +978,9 @@ const ProjectStorePage = ({ productionIssuesView = false }) => {
         <div>
           <p className="page-eyebrow">{productionIssuesView ? 'Production & QC · Project Material Issues' : 'Store · Project Store'}</p>
           <h1>{section === 'dashboard' ? 'Project Store Dashboard' : title}</h1>
-          <p>{productionIssuesView
-            ? 'View project material issue history and acknowledge issues assigned to you. Project Store handles material issuing and returns in Store → Project Store → Material Issues.'
-            : 'Project-specific balances, receipts, QC and issues are stored separately from Regular Store and Consumables Store.'}</p>
+          {!productionIssuesView && section !== 'quality-inspection' && (
+            <p>Project-specific balances, receipts, QC and issues are stored separately from Regular Store and Consumables Store.</p>
+          )}
         </div>
       </div>
       {Object.keys(loadErrors).length > 0 && <div className="form-error" role="alert">

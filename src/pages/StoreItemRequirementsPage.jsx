@@ -16,6 +16,7 @@ import {
 } from '../services/productionApi.js';
 import { hasPermission, isAdmin } from '../utils/permissions.js';
 import { listProcurementRecords } from '../services/procurementIntakeApi.js';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 const badgeClass = (status) =>
   `status-badge st-${String(status || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}`;
@@ -403,10 +404,10 @@ const StoreItemRequirementsPage = () => {
             <div className="block-header">
               <h3 className="block-title">Stock Availability Check</h3>
               <span className={badgeClass(inventoryReady ? (shortage > 0 ? 'Shortage Identified' : 'Stock Available') : 'Pending')}>
-                {inventoryLoading ? 'Loading inventory…' : inventoryError ? 'Inventory not loaded' : shortage > 0 ? `${shortage} item(s) in shortage` : 'All available'}
+                {inventoryLoading ? <span className="erp-skeleton erp-skeleton-inline" aria-hidden="true" /> : inventoryError ? 'Inventory not loaded' : shortage > 0 ? `${shortage} item(s) in shortage` : 'All available'}
               </span>
             </div>
-              {inventoryLoading ? <p className="muted-text">Loading inventory…</p> : inventoryError ? null : <div className="history-table-wrapper">
+              {inventoryLoading ? <p className="muted-text"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></p> : inventoryError ? null : <div className="history-table-wrapper">
               <table className="history-table">
                 <thead>
                   <tr>
@@ -793,13 +794,11 @@ const StoreItemRequirementsPage = () => {
                         >
                           Edit
                         </button>
-                        {isAdmin() && <button
+                        {isAdmin() && <DeleteIconButton
                           className="button-small button-secondary"
                           style={{ color: '#dc2626', borderColor: '#fca5a5' }}
                           onClick={() => handleDelete(r.requirementNumber)}
-                        >
-                          Delete
-                        </button>}
+                         />}
                       </div>
                     </td>
                   </tr>

@@ -22,7 +22,7 @@ const ICONS = {
   Customers: Users, Inventory: Boxes, Employees: Users,
   'Machine Master': Wrench, 'Delivery Challan': Truck,
   'Company Settings': Settings2, 'Backup & Export': Archive,
-  'Export to Tally': FileDown, 'Workflow Dashboard': Activity,
+  'Export to Tally': FileDown,
   'Items to Review': ClipboardList, 'Purchase Indents': FileClock,
   'Project PO Requirements': FileClock,
   'Material Receipts': PackageCheck, 'Vendor Supplier Record': FileCheck2,
@@ -49,8 +49,8 @@ const ICONS = {
   'Vendor Master': Users, 'Customer Invoice (GST)': ReceiptText, 'Customer Invoice': ReceiptText,
   'Export Invoice': FileDown, 'Reports Home': Activity, 'Machinery Assets': Wrench,
   'IT Assets': Boxes, 'Equipment Assets': HardHat, 'Complaints': ClipboardCheck,
-  'Purchase Requests': ClipboardList, 'Users': Users, 'Skill Matrix': ClipboardCheck,
-  'Import': FileDown, 'Administrative Reports': Activity
+  'Purchase Requests': ClipboardList,
+  'Import': FileDown
 };
 
 const REGULAR_STORE_ITEMS = [
@@ -69,7 +69,6 @@ const REGULAR_STORE_ITEMS = [
   { label: 'Stock Reports', path: '/store/regular/stock-reports', perm: 'inventory.view' },
   { label: 'Stock Transfers & Verification', path: '/store/regular/inventory-workflows', perm: ['inventory.view', 'inventory.transaction.view', 'inventory.adjust', 'store.module'], legacyPaths: ['/store/inventory-workflows'] },
   { label: 'Shelf Life / Expiry', path: '/store/regular/expiry', perm: 'inventory.adjust', legacyPaths: ['/store/expiry'] },
-  { label: 'Workflow Dashboard', path: '/workflow', perm: 'store.module' }
 ];
 
 const PROJECT_STORE_ITEMS = [
@@ -87,11 +86,9 @@ const PROJECT_STORE_ITEMS = [
 const CONSUMABLES_STORE_ITEMS = [
   { label: 'Dashboard', path: '/store/consumables/dashboard', perm: 'store.module' },
   { label: 'Consumables Inventory', path: '/store/consumables/inventory', perm: 'inventory.view' },
-  { label: 'Purchase Requests', path: '/store/consumables/requests', perm: 'purchase_request.view' },
+  { label: 'Purchase Requests (Shared)', path: '/vyavastha/purchase-requests', perm: 'purchase_request.view' },
   { label: 'Material Inward Register', path: '/store/consumables/inward', perm: ['receipt.view', 'store.module'] },
   { label: 'Material Outward Register', path: '/store/consumables/outward', perm: ['inventory.transaction.view', 'material_issue.create'] },
-  { label: 'Stock Adjustment', path: '/store/consumables/adjustments', perm: 'inventory.adjust' },
-  { label: 'Reorder Alerts', path: '/store/consumables/reorder-alerts', perm: 'inventory.view' },
   { label: 'Stock Movement History', path: '/store/consumables/movements', perm: 'inventory.transaction.view' },
   { label: 'Reports', path: '/store/consumables/reports', perm: ['reports.view', 'store.module'] }
 ];
@@ -126,6 +123,7 @@ const GROUPS = [
     { label: 'Quality Checks', path: '/quality-checks', perm: 'production.qc.view' },
     { label: 'Project Material Issues', path: '/production/project-material-issues', perm: 'material_issue.view' },
     { label: 'Material Requests', path: '/production/material-requests', perm: 'material_request.create' },
+    { label: 'Purchase Requests', path: '/vyavastha/purchase-requests', perm: 'purchase_request.view' },
     { label: 'HT Outsource Requests', path: '/ht-outsource', perm: 'ht_outsource.view' }
   ] },
   { label: 'Quality', icon: ShieldCheck, basePath: '/quality-report', items: [
@@ -151,13 +149,10 @@ const GROUPS = [
     { label: 'Maintenance', path: '/vyavastha/maintenance', perm: 'inventory.view' }
   ] },
   { label: 'HR', icon: Users, basePath: '/employees', items: [
-    { label: 'Employees', path: '/employees', perm: 'employee.view' },
-    { label: 'Users', path: '/vyavastha/profile', perm: null },
-    { label: 'Skill Matrix', path: '/vyavastha/skill-matrix', perm: null }
+    { label: 'Employees', path: '/employees', perm: 'employee.view' }
   ] },
   { label: 'Reports', icon: Activity, basePath: '/reports', items: [
-    { label: 'Reports Home', path: '/reports', perm: ['reports.view', 'purchase.reports.view'], end: true },
-    { label: 'Administrative Reports', path: '/vyavastha/reports', perm: 'reports.view' }
+    { label: 'Reports Home', path: '/reports', perm: ['reports.view', 'purchase.reports.view'], end: true }
   ] },
   { label: 'Utilities', icon: Settings2, basePath: '/customers', items: [
     { label: 'Export to Tally', path: '/tally-export', perm: 'tally.export' },
@@ -260,7 +255,6 @@ const StoreNavigationGroup = ({ isOpen, onToggle, isActive }) => {
 const itemsForGroup = (group, isProdDept, isSalesDept, isStoreDept, userAdmin) => validateNavigationItems(group?.items).filter((item) => {
   if (group.label === 'Utilities' && isStoreDept && item.label !== 'Export to Tally') return false;
   if (group.label === 'HR' && isProdDept && item.label === 'Employees') return false;
-  if (isProdDept && ['Complaints', 'Purchase Requests', 'Import'].includes(item.label)) return false;
   if (group.label === 'Sales' && !isSalesDept && !userAdmin && item.path === SALES_DASHBOARD_LINK.path) return false;
   return true;
 });

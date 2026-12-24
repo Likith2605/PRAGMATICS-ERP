@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { getAuditLog } from '../utils/storeService.js';
+import { TableSkeletonRows } from './loading/TableSkeleton.jsx';
 
 const StoreAuditLogView = ({ limit = 200 }) => {
   const [search, setSearch] = useState('');
@@ -84,7 +85,7 @@ const StoreAuditLogView = ({ limit = 200 }) => {
           </thead>
           <tbody>
             {loading ? (
-              <tr><td colSpan="7" className="no-history-row">Loading audit entries...</td></tr>
+              <TableSkeletonRows columns={7} rows={6} />
             ) : filtered.length === 0 ? (
               <tr>
                 <td colSpan="7" className="no-history-row">No audit entries found.</td>

@@ -8,24 +8,23 @@ export const PURCHASE_DASHBOARD_LINK = Object.freeze({
   perm: 'purchase.order',
   end: true
 });
-export const STORE_DASHBOARD_LINK = Object.freeze({ label: 'Workflow Dashboard', path: '/workflow', perm: 'store.module', end: true });
+export const STORE_DASHBOARD_LINK = Object.freeze({ label: 'Dashboard', path: '/store/regular/dashboard', perm: 'store.module', end: true });
 export const PRODUCTION_DASHBOARD_LINK = Object.freeze({ label: 'Production Home', path: '/production', perm: 'production.view', end: true });
 
 export const homePathFor = (authData) => {
-  const department = normalizeDepartment(authData?.department || '');
   const roleKey = String(authData?.roleKey || '').toLowerCase();
   const role = String(authData?.role || '').toLowerCase();
+  const isAdmin = roleKey === 'admin' || role === 'administrator';
+  if (isAdmin) return '/';
+
+  const department = normalizeDepartment(authData?.department || '');
 
   // Department-specific routing
   if (department === 'Production Department') return '/production';
-  if (department === 'Store Department') return '/workflow';
+  if (department === 'Store Department') return '/store/regular/dashboard';
   if (department === 'Sales Department') return '/sales-dashboard';
   if (department === 'Purchase Department') return '/workflow';
   if (department === 'Admin') return '/';
-
-  // Admin routing: if no department and role indicates admin, go to root
-  const isAdmin = roleKey === 'admin' || role === 'administrator';
-  if (!department && isAdmin) return '/';
 
   // Fallback: access denied if we can't determine the dashboard
   return '/access-denied';

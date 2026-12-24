@@ -259,7 +259,7 @@ ${buildIsolatedApiMockScript(initialState, handleApiRequest)}
       const root = document.querySelector(${JSON.stringify(rootSelector)});
       if (!root) return false;
       const button = [...root.querySelectorAll('button')]
-        .find((candidate) => candidate.textContent.trim() === ${JSON.stringify(text)});
+        .find((candidate) => candidate.textContent.trim() === ${JSON.stringify(text)} || candidate.getAttribute('aria-label') === ${JSON.stringify(text)} || candidate.title === ${JSON.stringify(text)});
       if (!button) return false;
       button.click();
       return true;
@@ -271,7 +271,7 @@ ${buildIsolatedApiMockScript(initialState, handleApiRequest)}
         .find((candidate) => candidate.textContent.includes(${JSON.stringify(vendorName)}));
       if (!row) return false;
       const button = [...row.querySelectorAll('button')]
-        .find((candidate) => candidate.textContent.trim() === ${JSON.stringify(text)});
+        .find((candidate) => candidate.textContent.trim() === ${JSON.stringify(text)} || candidate.getAttribute('aria-label') === ${JSON.stringify(text)} || candidate.title === ${JSON.stringify(text)});
       if (!button) return false;
       button.click();
       return true;

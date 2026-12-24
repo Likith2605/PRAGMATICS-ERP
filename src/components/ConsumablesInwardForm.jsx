@@ -6,13 +6,11 @@ import {
   openWorkflowDocument,
   saveWorkflowDocument
 } from '../utils/workflowFiles.js';
-import {
-  getConsumablesPurchaseOrderLines,
-  listConsumablesPurchaseOrders
-} from '../services/consumablesApi.js';
+import { listConsumablesInwardPurchaseRequests } from '../services/consumablesApi.js';
 import { formatConsumablesQty } from '../utils/consumablesPrint.js';
 import ConsumablesInwardReceiptDocument from './ConsumablesInwardReceiptDocument.jsx';
 import ConsumablesDocumentModal from './ConsumablesDocumentModal.jsx';
+import ButtonLoader from './loading/ButtonLoader.jsx';
 
 const numeric = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
 const text = (value) => String(value ?? '').trim();
@@ -52,7 +50,7 @@ const ConsumablesInwardForm = ({ onCancel, onPosted }) => {
   useEffect(() => {
     let active = true;
     setLoadingPos(true);
-    listConsumablesPurchaseOrders()
+    listConsumablesInwardPurchaseRequests()
       .then((records) => {
         if (!active) return;
         setPos(records || []);
@@ -60,7 +58,7 @@ const ConsumablesInwardForm = ({ onCancel, onPosted }) => {
       })
       .catch((loadError) => {
         if (!active) return;
-        setPosError(loadError.message || 'Unable to load Consumables Purchase Orders.');
+        setPosError(loadError.message || 'Unable to load Consumables Purchase Requests.');
       })
       .finally(() => {
         if (active) setLoadingPos(false);
@@ -76,14 +74,14 @@ const ConsumablesInwardForm = ({ onCancel, onPosted }) => {
     setPoLookupError('');
     setLoadingPo(true);
     try {
-      const record = await getConsumablesPurchaseOrderLines(poRecord.poNumber);
+      const record = await Promise.resolve(poRecord);
       if (lookupRef.current !== requestId) return;
-      setPOLines((record?.items || []).map((line) => ({ ...line, receivedQuantity: '' })));
+      setPOLines((record?.items || []).map((line, itemIndex) => ({ ...line, key: line.id, itemCode: line.itemCode, orderedQuantity: Number(line.approvedQty), previouslyReceived: Number(line.receivedQty), outstanding: Number(line.remainingQty), lineIndex: itemIndex, receivedQuantity: '' })));
     } catch (lookupError) {
       if (lookupRef.current !== requestId) return;
       setMatchedPo(null);
       setPOLines([]);
-      setPoLookupError(lookupError.message || 'Unable to load Purchase Order lines.');
+      setPoLookupError(lookupError.message || 'Unable to load Purchase Request lines.');
     } finally {
       if (lookupRef.current === requestId) setLoadingPo(false);
     }
@@ -93,7 +91,7 @@ const ConsumablesInwardForm = ({ onCancel, onPosted }) => {
     setPoInput(value);
     setFormError('');
     const needle = text(value).toLowerCase();
-    const match = pos.find((po) => String(po.poNumber || '').toLowerCase() === needle);
+    const match = pos.find((po) => String(po.prNumber || '').toLowerCase() === needle);
     if (!match) {
       lookupRef.current += 1;
       setMatchedPo(null);
@@ -102,7 +100,7 @@ const ConsumablesInwardForm = ({ onCancel, onPosted }) => {
       setPoLookupError('');
       return;
     }
-    if (matchedPo?.poNumber === match.poNumber && poLines.length > 0) return;
+    if (matchedPo?.prNumber === match.prNumber && poLines.length > 0) return;
     void loadPoLines(match);
   };
 
@@ -112,11 +110,11 @@ const ConsumablesInwardForm = ({ onCancel, onPosted }) => {
       setPoLookupError('');
       return;
     }
-    if (matchedPo && matchedPo.poNumber.toLowerCase() === value.toLowerCase()) {
+    if (matchedPo && matchedPo.prNumber.toLowerCase() === value.toLowerCase()) {
       setPoLookupError('');
       return;
     }
-    const match = pos.find((po) => String(po.poNumber || '').toLowerCase() === value.toLowerCase());
+    const match = pos.find((po) => String(po.prNumber || '').toLowerCase() === value.toLowerCase());
     if (match) {
       void loadPoLines(match);
     } else {
@@ -124,7 +122,7 @@ const ConsumablesInwardForm = ({ onCancel, onPosted }) => {
       setMatchedPo(null);
       setPOLines([]);
       setLoadingPo(false);
-      setPoLookupError('Enter or select an eligible Consumables Purchase Order number.');
+      setPoLookupError('Enter or select an approved Consumables Store Purchase Request number.');
     }
   };
 
@@ -174,15 +172,15 @@ const ConsumablesInwardForm = ({ onCancel, onPosted }) => {
     setFormError('');
     const typedPo = text(poInput);
     if (!typedPo) {
-      setFormError('Enter or select a Consumables Purchase Order number.');
+      setFormError('Enter or select a Consumables Purchase Request number.');
       return;
     }
     if (!matchedPo) {
-      setFormError(poLookupError || 'Enter or select a valid Consumables Purchase Order to load its material lines.');
+      setFormError(poLookupError || 'Enter or select a valid Consumables Purchase Request to load its material lines.');
       return;
     }
     if (loadingPo) {
-      setFormError('Wait for the Purchase Order lines to finish loading.');
+      setFormError('Wait for the Purchase Request lines to finish loading.');
       return;
     }
     if (!text(inward.receivedByName)) {
@@ -190,7 +188,7 @@ const ConsumablesInwardForm = ({ onCancel, onPosted }) => {
       return;
     }
     if (!activeLines.length) {
-      setFormError('Enter a received quantity for at least one Purchase Order line.');
+      setFormError('Enter a received quantity for at least one Purchase Request line.');
       return;
     }
     for (const entry of activeLines) {
@@ -207,15 +205,15 @@ const ConsumablesInwardForm = ({ onCancel, onPosted }) => {
         method: 'POST',
         headers: { ...authHeaders(), 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          poNumber: matchedPo.poNumber,
-          vendorId: matchedPo.details?.vendorId || matchedPo.vendor?.vendorId || '',
+          requestNumber: matchedPo.prNumber,
+          vendorId: matchedPo.vendorId || '',
           vendorName: matchedVendor,
           invoiceNumber: text(inward.invoiceNumber),
           invoiceDate: inward.invoiceDate || null,
           challanNumber: text(inward.challanNumber),
           receivedByName: text(inward.receivedByName),
           remarks: text(inward.remarks),
-          lines: activeLines.map((entry) => ({ lineIndex: entry.lineIndex, quantity: entry.quantity })),
+          lines: activeLines.map((entry) => ({ requestItemId: entry.line.key || entry.line.id, lineIndex: entry.line.lineIndex ?? entry.lineIndex, quantity: entry.quantity })),
           attachments: docs,
           idempotencyKey: key
         })
@@ -262,8 +260,8 @@ const ConsumablesInwardForm = ({ onCancel, onPosted }) => {
             <div>
               <h2>Material Inward Posted</h2>
               <p>
-                Receipt <strong>{savedInward.inward_number || '—'}</strong> was posted against Purchase Order{' '}
-                <strong>{savedInward.po_number || matchedPo?.poNumber || '—'}</strong>. Only Consumables Store inventory was updated.
+                Receipt <strong>{savedInward.inward_number || '—'}</strong> was posted against Purchase Request{' '}
+                <strong>{savedInward.po_number || matchedPo?.prNumber || '—'}</strong>. Only Consumables Store inventory was updated.
               </p>
             </div>
             <div className="consumables-doc-actions no-print">
@@ -282,7 +280,7 @@ const ConsumablesInwardForm = ({ onCancel, onPosted }) => {
             Saved inward {savedInward.inward_number || 'receipt'}. Received material is posted to Consumables Store stock; Regular Store and Project Store inventory are unchanged.
           </p>
           <div className="consumables-result-summary">
-            <div><span>Purchase Order</span><strong>{savedInward.po_number || '—'}</strong></div>
+            <div><span>Purchase Request</span><strong>{savedInward.po_number || '—'}</strong></div>
             <div><span>Vendor</span><strong>{savedInward.vendor_name || matchedVendor || '—'}</strong></div>
             <div><span>Invoice</span><strong>{savedInward.invoice_number || '—'}</strong></div>
             <div><span>Lines</span><strong>{(savedInward.lines || []).length}</strong></div>
@@ -314,7 +312,7 @@ const ConsumablesInwardForm = ({ onCancel, onPosted }) => {
       <div className="consumables-section-header">
         <div>
           <h2>Post Material Inward</h2>
-          <p>Receive materials against an eligible Consumables Purchase Order. Posted quantities update Consumables Store inventory only.</p>
+          <p>Receive materials against an eligible Consumables Purchase Request. Posted quantities update Consumables Store inventory only.</p>
         </div>
       </div>
       <form className="quotation-form consumables-receipt-form" onSubmit={postInward}>
@@ -324,30 +322,30 @@ const ConsumablesInwardForm = ({ onCancel, onPosted }) => {
           </div>
           <div className="section-grid">
             <div className="field-group consumables-po-field">
-              <label htmlFor="consumables-po-input">Consumables Purchase Order *</label>
+              <label htmlFor="consumables-pr-input">Consumables Purchase Request *</label>
               <input
-                id="consumables-po-input"
-                list="consumables-po-options"
+                id="consumables-pr-input"
+                list="consumables-pr-options"
                 value={poInput}
                 onChange={(event) => handlePoInput(event.target.value)}
                 onBlur={handlePoBlur}
-                placeholder={loadingPos ? 'Loading Purchase Orders…' : 'Search or type Purchase Order number'}
+                placeholder="Search or type Purchase Request number"
                 autoComplete="off"
                 required
               />
-              <datalist id="consumables-po-options">
+              <datalist id="consumables-pr-options">
                 {pos.map((po) => (
-                  <option key={po.poNumber} value={po.poNumber}>
-                    {po.poNumber} — {po.vendorName || 'Vendor'}{po.indentNumber ? ` · Indent ${po.indentNumber}` : ''}
+                  <option key={po.prNumber} value={po.prNumber}>
+                    {po.prNumber} — {po.vendorName || 'Vendor'}{po.department ? ` · Indent ${po.department}` : ''}
                   </option>
                 ))}
               </datalist>
               {matchedPo ? (
                 <span className="consumables-field-hint">
-                  {matchedVendor || 'Vendor'} {matchedPo.indentNumber ? `· Indent ${matchedPo.indentNumber}` : ''}
+                  {matchedVendor || 'Vendor'} {matchedPo.department ? `· Indent ${matchedPo.department}` : ''}
                 </span>
               ) : (
-                <span className="consumables-field-hint">Type a PO number or choose from the searchable suggestions.</span>
+                <span className="consumables-field-hint">Type a Purchase Request number or choose from the searchable suggestions.</span>
               )}
               {poLookupError && <span className="consumables-field-error">{poLookupError}</span>}
               {posError && <span className="consumables-field-error">{posError}</span>}
@@ -357,8 +355,8 @@ const ConsumablesInwardForm = ({ onCancel, onPosted }) => {
               <input readOnly value={matchedVendor || '—'} />
             </div>
             <div className="field-group">
-              <label>Purchase Indent Reference</label>
-              <input readOnly value={matchedPo?.indentNumber || '—'} />
+              <label>Department</label>
+              <input readOnly value={matchedPo?.department || '—'} />
             </div>
             <div className="field-group">
               <label>Supplier Invoice Number</label>
@@ -407,19 +405,19 @@ const ConsumablesInwardForm = ({ onCancel, onPosted }) => {
 
         <div className="form-section">
           <div className="section-heading">
-            <h3>Material Lines — Receive Against Purchase Order</h3>
+            <h3>Material Lines — Receive Against Purchase Request</h3>
             {matchedPo && !loadingPo && poLines.length > 0 && (
-              <span className="consumables-count">{poLines.length} PO line{poLines.length === 1 ? '' : 's'}</span>
+              <span className="consumables-count">{poLines.length} Purchase Request line{poLines.length === 1 ? '' : 's'}</span>
             )}
           </div>
           {!matchedPo && (
             <p className="consumables-empty-hint">
-              Select or enter a Consumables Purchase Order above. Its ordered material lines, previously received quantities and outstanding balances will appear here.
+              Select or enter a Consumables Purchase Request above. Its ordered material lines, previously received quantities and outstanding balances will appear here.
             </p>
           )}
-          {loadingPo && <p className="consumables-empty-hint" role="status">Loading Purchase Order material lines…</p>}
+          {loadingPo && <p className="consumables-empty-hint" role="status"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></p>}
           {matchedPo && !loadingPo && poLines.length === 0 && !poLookupError && (
-            <p className="consumables-empty-hint">No material lines are available on this Purchase Order.</p>
+            <p className="consumables-empty-hint">No material lines are available on this Purchase Request.</p>
           )}
           {matchedPo && !loadingPo && poLines.length > 0 && (
             <div className="history-table-wrapper">
@@ -427,25 +425,29 @@ const ConsumablesInwardForm = ({ onCancel, onPosted }) => {
                 <thead>
                   <tr>
                     <th>SL.No</th>
-                    <th>Item Code</th>
+                    <th>Part Number</th>
                     <th>Material</th>
+                    <th>Description</th>
                     <th>Unit</th>
-                    <th>Ordered</th>
+                    <th>Approved Quantity</th>
                     <th>Previously Received</th>
-                    <th>Outstanding</th>
-                    <th>Receive Now</th>
+                    <th>Remaining Approved Quantity</th>
+                    <th>Unit Price (INR)</th>
+                    <th>Current Received Quantity</th>
                   </tr>
                 </thead>
                 <tbody>
                   {poLines.map((line, index) => (
                     <tr key={line.key || `${line.itemCode}-${index}`}>
                       <td>{index + 1}</td>
-                      <td><strong>{line.itemCode || '—'}</strong></td>
+                      <td><strong>{line.partNumber || '—'}</strong></td>
+                      <td>{line.material || line.materialName || '—'}</td>
                       <td>{line.description || line.itemCode || '—'}</td>
                       <td>{line.unit || 'Nos'}</td>
                       <td>{formatConsumablesQty(line.orderedQuantity)}</td>
                       <td>{formatConsumablesQty(line.previouslyReceived)}</td>
                       <td><strong>{formatConsumablesQty(line.outstanding)}</strong></td>
+                      <td>{Number(line.unitPrice) > 0 ? `${String.fromCodePoint(0x20b9)}${Number(line.unitPrice).toFixed(2)}` : String.fromCodePoint(0x2014)}</td>
                       <td>
                         <input
                           aria-label={`Receive line ${index + 1}`}
@@ -548,7 +550,7 @@ const ConsumablesInwardForm = ({ onCancel, onPosted }) => {
             </button>
           )}
           <button type="submit" className="button-primary" disabled={busy || uploading || loadingPos || loadingPo || !matchedPo}>
-            {busy ? 'Posting Material Inward…' : 'Post Material Inward'}
+            {(busy) && <ButtonLoader />}{busy ? 'Posting Material Inward' : 'Post Material Inward'}
           </button>
         </div>
       </form>

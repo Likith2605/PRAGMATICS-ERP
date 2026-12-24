@@ -1,0 +1,61 @@
+/* Shared delete (trash icon) button — consistent across ERP row actions. */
+.erp-delete-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  padding: 0;
+  color: #b91c1c;
+  background: #fff;
+  border: 1px solid #fecaca;
+  border-radius: 7px;
+  cursor: pointer;
+  line-height: 0;
+}
+.erp-delete-icon-btn.erp-delete-icon-btn {
+  box-sizing: border-box;
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  padding: 0;
+  color: #b91c1c;
+  line-height: 1;
+}
+.erp-delete-icon-btn.erp-delete-icon-btn svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  flex: 0 0 16px;
+  stroke: currentColor;
+}
+.erp-delete-icon-btn.erp-delete-icon-btn:hover:not(:disabled) {
+  color: #991b1b;
+  background: #fef2f2;
+  border-color: #fca5a5;
+}
+.erp-delete-icon-btn.erp-delete-icon-btn:focus-visible {
+  outline: 2px solid #b91c1c;
+  outline-offset: 2px;
+}
+.erp-delete-icon-btn.erp-delete-icon-btn:disabled {
+  opacity: .5;
+  cursor: not-allowed;
+}
+.erp-delete-icon-btn .erp-button-spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  margin-right: 0;
+  border: 2px solid rgba(185,28,28,.25);
+  border-top-color: #b91c1c;
+  border-radius: 50%;
+  animation: erp-delete-spin .7s linear infinite;
+}
+@keyframes erp-delete-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .erp-delete-icon-btn .erp-button-spinner { animation: none; }
+}

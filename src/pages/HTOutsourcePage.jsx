@@ -366,7 +366,7 @@ const HTOutsourcePage = () => {
 
       </div>
 
-      {loading && <div className="form-error" style={{ marginBottom: '12px' }}>Loading HT outsource requests from PostgreSQL…</div>}
+      {loading && <div role="status" aria-label="Loading" style={{ marginBottom: '12px' }}><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div>}
       {error && <div className="form-error" style={{ marginBottom: '12px' }}>{error}</div>}
 
       {mode === 'create' ? (
@@ -796,10 +796,6 @@ const HTOutsourcePage = () => {
             </table>
           </div>
 
-          <div style={{ marginTop: '14px', fontSize: '12px', color: '#64748b', display: 'grid', gap: '4px' }}>
-            <div><strong>Flow:</strong> Production raises HTR → Purchase assigns Vendor (Master contact auto-filled) → Store Stock OUT → vendor HT → Store Stock IN → Production enters Actual HRC.</div>
-            <div>Vendor phone/address live on the HTR document — Store does not need to remember contacts.</div>
-          </div>
         </>
       )}
     </section>

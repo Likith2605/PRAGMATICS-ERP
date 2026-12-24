@@ -1,0 +1,106 @@
+.app-shell .regular-store-dashboard-page {
+  --regular-store-navy: #17324d;
+  --regular-store-muted: #64748b;
+}
+
+.app-shell .regular-store-dashboard-header {
+  align-items: center;
+  margin-bottom: 16px;
+}
+
+.app-shell .regular-store-dashboard-header h1 {
+  margin-bottom: 0;
+  color: var(--regular-store-navy);
+}
+
+.app-shell .regular-store-dashboard-header .page-eyebrow {
+  margin-bottom: 4px;
+}
+
+.app-shell .regular-store-dashboard-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.app-shell .regular-store-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.app-shell .regular-store-refresh:disabled {
+  cursor: wait;
+  opacity: .7;
+}
+
+.app-shell .regular-store-dashboard-error {
+  margin-bottom: 12px;
+}
+
+.app-shell .regular-store-metric-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.app-shell .regular-store-metric {
+  display: flex;
+  min-width: 0;
+  min-height: 108px;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 15px;
+  padding: 15px 16px;
+  border: 1px solid #d5e4f2;
+  border-radius: 10px;
+  background: #eff6fc;
+}
+
+.app-shell .regular-store-metric:nth-child(1) { background: #eff6fc; border-color: #d5e4f2; --regular-store-icon: #587da8; }
+.app-shell .regular-store-metric:nth-child(2) { background: #edf8f7; border-color: #d1e9e5; --regular-store-icon: #4b8982; }
+.app-shell .regular-store-metric:nth-child(3) { background: #fff5e9; border-color: #f0dfc6; --regular-store-icon: #a9783f; }
+.app-shell .regular-store-metric:nth-child(4) { background: #fff0f0; border-color: #f0d8d9; --regular-store-icon: #b75e66; }
+.app-shell .regular-store-metric:nth-child(5) { background: #f4f0fb; border-color: #e1d9f0; --regular-store-icon: #7864a1; }
+.app-shell .regular-store-metric:nth-child(6) { background: #eef9fc; border-color: #d3eaf0; --regular-store-icon: #4f8292; }
+.app-shell .regular-store-metric:nth-child(7) { background: #eff8ef; border-color: #d7e9d7; --regular-store-icon: #53845c; }
+.app-shell .regular-store-metric:nth-child(8) { background: #fff9e8; border-color: #eee3bd; --regular-store-icon: #947a35; }
+.app-shell .regular-store-metric:nth-child(9) { background: #edf8f1; border-color: #d2e8d9; --regular-store-icon: #4e8665; }
+.app-shell .regular-store-metric:nth-child(10) { background: #fff1ed; border-color: #efd8d0; --regular-store-icon: #ad6d5c; }
+.app-shell .regular-store-metric:nth-child(11) { background: #f5f0fc; border-color: #e1d8f0; --regular-store-icon: #79659c; }
+.app-shell .regular-store-metric:nth-child(12) { background: #edf5ff; border-color: #d5e1f2; --regular-store-icon: #5d79a5; }
+
+.app-shell .regular-store-metric-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 9px;
+  color: #41566d;
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.4;
+}
+
+.app-shell .regular-store-metric-heading svg {
+  flex: 0 0 auto;
+  color: var(--regular-store-icon, #587da8);
+}
+
+.app-shell .regular-store-metric-value {
+  color: var(--regular-store-navy);
+  font-size: 31px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 750;
+  line-height: 1;
+}
+
+@media (max-width: 1000px) {
+  .app-shell .regular-store-metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 560px) {
+  .app-shell .regular-store-dashboard-header { align-items: flex-start; }
+  .app-shell .regular-store-dashboard-actions { flex-wrap: wrap; }
+  .app-shell .regular-store-metric-grid { grid-template-columns: 1fr; }
+  .app-shell .regular-store-metric { min-height: 96px; }
+}

@@ -314,44 +314,71 @@ export const reconcileLowStockAlert = async (client, req, item, currentQty = ite
     return { active: false, availableQty, reorderLevel };
   }
 
-  if (state?.is_active) return { active: true, availableQty, reorderLevel, duplicate: true };
-
-  const episode = Number(state?.episode || 0) + 1;
-  if (state) {
-    await client.query(
-      `UPDATE inventory_low_stock_alert_state
-          SET is_active=true,episode=$2,updated_at=now()
-        WHERE item_code=$1`,
-      [item.item_code, episode]
-    );
-  } else {
-    await client.query(
-      `INSERT INTO inventory_low_stock_alert_state(item_code,is_active,episode)
-       VALUES($1,true,$2)`,
-      [item.item_code, episode]
-    );
+  // A continuing low-stock episode is not duplicated. When stock reaches zero
+  // it is refreshed in place so the same alert escalates to Critical.
+  const criticalStock = availableQty <= 0;
+  if (state?.is_active && !criticalStock) return { active: true, availableQty, reorderLevel, duplicate: true };
+  const duplicate = Boolean(state?.is_active);
+  let episode = Number(state?.episode || 0);
+  if (!duplicate) {
+    episode += 1;
+    if (state) {
+      await client.query(
+        `UPDATE inventory_low_stock_alert_state
+            SET is_active=true,episode=$2,updated_at=now()
+          WHERE item_code=$1`,
+        [item.item_code, episode]
+      );
+    } else {
+      await client.query(
+        `INSERT INTO inventory_low_stock_alert_state(item_code,is_active,episode)
+         VALUES($1,true,$2)`,
+        [item.item_code, episode]
+      );
+    }
   }
 
   const eventKey = `inventory-low-stock:${item.item_code}:${episode}`;
   const notificationId = `low-stock-${createHash('sha256').update(eventKey).digest('hex').slice(0, 40)}`;
   const unit = text(item.unit, 'Nos');
-  const message = `${item.material_name || item.item_code} (${item.item_code}) has reached its minimum reorder level. Available stock: ${availableQty} ${unit}. Minimum reorder level: ${reorderLevel} ${unit}.`;
+  const message = `${item.material_name || item.item_code} (${item.item_code}) has ${criticalStock ? 'run out of stock' : 'reached its minimum reorder level'}. Available stock: ${availableQty} ${unit}. Minimum reorder level: ${reorderLevel} ${unit}.`;
+  const shortage = Math.max(0, reorderLevel - availableQty);
+  const alertMetadata = {
+    itemCode: item.item_code,
+    materialName: item.material_name || item.item_code,
+    availableQty,
+    minimumStock: reorderLevel,
+    reorderLevel,
+    requiredReplenishment: shortage,
+    unit,
+    stockStatus: criticalStock ? 'OUT_OF_STOCK' : 'LOW_STOCK'
+  };
   await client.query(
     `INSERT INTO erp_notifications(
        id,event_key,target_department,notification_type,title,message,reference_id,
-       navigation_path,created_by
-     ) VALUES($1,$2,'Store Department','low_stock_alert','LOW STOCK ALERT',$3,$4,$5,$6)
-     ON CONFLICT(event_key) DO NOTHING`,
+       navigation_path,created_by,category,severity,source_department,document_type,
+       document_number,action,action_required,initiator_email,metadata
+     ) VALUES($1,$2,'Store Department','low_stock_alert','LOW STOCK ALERT',$3,$4,$5,$6,'alerts',$7,'Store Department','Regular Store Stock',$4,$8,$9,$6,$10::jsonb)
+     ON CONFLICT(event_key) DO UPDATE SET
+       title=CASE WHEN EXCLUDED.severity='critical' THEN 'CRITICAL STOCK ALERT' ELSE 'LOW STOCK ALERT' END,
+       message=EXCLUDED.message,
+       severity=EXCLUDED.severity,
+       action_required=EXCLUDED.action_required,
+       metadata=EXCLUDED.metadata`,
     [
       notificationId,
       eventKey,
       message,
       item.item_code,
       `/store/inventory/items?itemCode=${encodeURIComponent(item.item_code)}`,
-      req.user?.email || 'System'
+      req.user?.email || 'System',
+      criticalStock ? 'critical' : 'danger',
+      criticalStock ? 'Replenish stock immediately' : 'Review and replenish stock',
+      criticalStock ? 'Restock item to prevent stock-out' : 'Raise replenishment for low stock',
+      JSON.stringify(alertMetadata)
     ]
   );
-  return { active: true, availableQty, reorderLevel, duplicate: false };
+  return { active: true, availableQty, reorderLevel, duplicate };
 };
 
 export default { postStockMovement, listStockLedger, reconcileLowStockAlert };

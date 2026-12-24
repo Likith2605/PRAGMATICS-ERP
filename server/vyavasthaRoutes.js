@@ -100,14 +100,35 @@ const employeeInDepartment = async (employeeIdValue, department) => {
   const assignments = Array.isArray(row.department_assignments) ? row.department_assignments : [];
   return assignments.some((assignment) => normalizeDepartment(assignment.department) === normalizeDepartment(department));
 };
-const createVyNotification = async (req, department, type, title, message, referenceId, navigationPath) => {
+const createVyNotification = async (req, department, type, title, message, referenceId, navigationPath, extra = {}) => {
   const targetDepartment=normalizeDepartment(department)||normalizeDepartment(req.user?.department)||'Admin';
-  const eventKey=`vy-${type}-${referenceId}-${randomUUID()}`;
-  await getPool().query(
-    `INSERT INTO erp_notifications(event_key,target_department,notification_type,title,message,reference_id,navigation_path,created_by)
-     VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
-    [eventKey,targetDepartment,type,text(title,240),text(message,2000),text(referenceId,120),text(navigationPath,240),req.user.email]
-  ).catch(()=>{});
+  const eventKey=extra.eventKey||`vy-${type}-${referenceId}-${randomUUID()}`;
+  const category=extra.category||(type==='purchase_request'?'requests':type==='complaint'?'requests':'general');
+  const severity=extra.severity||(type==='purchase_request'?'warning':type==='complaint'?'info':'neutral');
+  const documentType=extra.documentType||(type==='purchase_request'?'Purchase Request':type==='complaint'?'Complaint':'Asset');
+  try {
+    await notifyEvent(getPool(), req, {
+      eventKey,
+      targetDepartment,
+      targetPermission: extra.targetPermission||null,
+      targetRoleKeys: extra.targetRoleKeys||null,
+      sourceDepartment: normalizeDepartment(req.user?.department||''),
+      type,
+      category,
+      severity,
+      title,
+      message,
+      referenceId,
+      documentType,
+      documentNumber: referenceId,
+      action: extra.action||title,
+      actionRequired: extra.actionRequired||'',
+      navigationPath,
+      metadata: extra.metadata||{}
+    });
+  } catch (error) {
+    console.error('[vyavastha] Notification could not be delivered:', error?.message||error);
+  }
 };
 const complaintCanAccess = (req, row) => {
   if (isAdmin(req)) return true;
@@ -1093,6 +1114,8 @@ const purchaseView = (row) => ({
   department: row.department,
   status: row.status,
   requestedByEmployeeId: row.requested_by_employee_id,
+  requestCategory: row.request_category,
+  requestSource: row.request_source,
   version: Number(row.version),
   createdAt: row.created_at,
   updatedAt: row.updated_at
@@ -1827,6 +1850,11 @@ router.post('/complaints/:id/comments', async(req,res)=>{
 
 router.get('/purchase-requests', async(req,res)=>{
   if(!isAdmin(req)&&!isManager(req)&&!isStaff(req)) throw forbidden('Purchase Request access is restricted to authorized ERP roles.');
+  if(req.query.forConsumablesInward==='true'){
+    const result=await getPool().query(`SELECT r.id,r.pr_number,r.department,r.vendor_id,r.vendor_name,r.status,r.request_category,r.payload,COALESCE(r.payload->>'indentNumber',r.payload->'indentNumbers'->>0,'') indent_number,COALESCE(jsonb_agg(jsonb_build_object('id',i.id,'partNumber',i.part_number,'materialName',i.material_name,'material',i.material_name,'description',i.description,'unit',i.unit,'unitPrice',i.unit_price,'approvedQty',COALESCE(NULLIF(i.payload->>'approvedQty','')::numeric,i.quantity),'status',COALESCE(i.payload->>'status',r.payload->'items'->(i.line_number-1)->>'status',CASE WHEN r.status='Approved' THEN 'Approved' ELSE 'Pending Approval' END),'receivedQty',COALESCE((SELECT sum(l.received_qty) FROM consumables_inward_lines l JOIN consumables_inward_documents d ON d.id=l.inward_id AND d.posted=true WHERE l.po_number=r.pr_number AND l.po_item_key=i.id),0),'itemCode',COALESCE((SELECT inv.item_code FROM inventory_items inv WHERE inv.deleted_at IS NULL AND (lower(COALESCE(inv.category,''))='consumables' OR EXISTS(SELECT 1 FROM consumables_stock owned WHERE owned.item_code=inv.item_code)) AND (lower(inv.item_code)=lower(i.part_number) OR lower(COALESCE(inv.payload->>'partNumber',inv.payload->>'part_number',inv.payload->>'partNo',''))=lower(i.part_number) OR lower(COALESCE((SELECT st.item_overrides->>'partNumber' FROM consumables_stock st WHERE st.item_code=inv.item_code),''))=lower(i.part_number)) ORDER BY CASE WHEN lower(inv.item_code)=lower(i.part_number) THEN 0 ELSE 1 END LIMIT 1),'')) ORDER BY i.line_number) FILTER(WHERE i.id IS NOT NULL),'[]'::jsonb) items FROM vyavastha_purchase_requests r JOIN vyavastha_purchase_request_items i ON i.purchase_request_id=r.id WHERE r.deleted_at IS NULL AND r.request_category='CONSUMABLES_STORE' AND upper(r.status) IN ('APPROVED','PARTIALLY APPROVED') AND COALESCE(i.payload->>'status',r.payload->'items'->(i.line_number-1)->>'status',CASE WHEN r.status='Approved' THEN 'Approved' ELSE 'Pending Approval' END) IN ('Approved','Partially Approved') GROUP BY r.id ORDER BY r.created_at DESC`);
+    const records=result.rows.map(row=>({...purchaseView(row),vendorId:row.vendor_id||'',indentNumber:row.indent_number||'',items:row.items.map(item=>({...item,quantity:Number(item.approvedQty),approvedQty:Number(item.approvedQty),receivedQty:Number(item.receivedQty),remainingQty:Math.max(0,Number(item.approvedQty)-Number(item.receivedQty))})).filter(item=>Number(item.approvedQty)>Number(item.receivedQty))})).filter(row=>row.items.length);
+    return res.json({records});
+  }
   const values=[]; let filter='';
   if(!isAdmin(req)&&isManager(req)){
     values.push(normalizeDepartment(req.user?.department)); filter=`AND lower(department)=lower($1)`;
@@ -1846,6 +1874,10 @@ router.get('/purchase-requests/master-data', async(req,res)=>{
   ]);
   const currentEmployeeId=employeeId(req);
   const employeeRows=employeesResult.rows.filter((row)=>isAdmin(req)||isManager(req)||text(row.employee_id).toLowerCase()===currentEmployeeId.toLowerCase());
+  // Determine default category/source based on user department/role
+  const userDepartment = normalizeDepartment(req.user?.department || '');
+  const defaultCategory = userDepartment === normalizeDepartment('Production Department') ? 'PRODUCTION' : 'GENERAL';
+  const defaultSource = userDepartment === normalizeDepartment('Production Department') ? 'PRODUCTION_DEPARTMENT' : 'LEGACY_PURCHASE_REQUEST';
   res.json({
     vendors:vendorsResult.rows.map((row)=>({id:row.id,vendorCode:row.vendor_code,name:row.name,status:row.status})),
     departments:purchaseRequestDepartmentChoices(catalogs),
@@ -1857,7 +1889,19 @@ router.get('/purchase-requests/master-data', async(req,res)=>{
       employeeId:currentEmployeeId,
       name:req.user?.name||req.user?.username||req.user?.email||'',
       department:req.user?.department||''
-    }
+    },
+    requestCategoryChoices: [
+      { id: 'PRODUCTION', name: 'Production Department' },
+      { id: 'CONSUMABLES_STORE', name: 'Consumables Store' },
+      { id: 'GENERAL', name: 'General Purchase' }
+    ],
+    requestSourceChoices: [
+      { id: 'PRODUCTION_DEPARTMENT', name: 'Production Department' },
+      { id: 'CONSUMABLES_STORE', name: 'Consumables Store' },
+      { id: 'LEGACY_PURCHASE_REQUEST', name: 'Legacy Purchase Request' }
+    ],
+    defaultCategory: defaultCategory,
+    defaultSource: defaultSource
   });
 });
 
@@ -1882,47 +1926,85 @@ router.post('/purchase-requests', purchaseRequestUpload.array('files',20), async
     const partNumber=text(item.partNumber||item.part_number,120);
     const materialName=text(item.materialName||item.material||item.material_name,240);
     const description=text(item.description,4000);
+    const unit=text(item.unit,40)||'Nos';
     const quantity=Number(item.quantity);
     const unitPrice=item.unitPrice===undefined||item.unitPrice===''?0:Number(item.unitPrice);
     if(!partNumber||!materialName||!description) throw bad(`Item ${index+1} requires part number, material and description.`);
     if(!Number.isFinite(quantity)||quantity<=0) throw bad(`Item ${index+1} quantity must be greater than zero.`);
     if(!Number.isFinite(unitPrice)||unitPrice<0) throw bad(`Item ${index+1} unit price must be non-negative.`);
     const totalPrice=Math.round(quantity*unitPrice*100)/100;
-    return {partNumber,materialName,description,quantity,unitPrice,totalPrice,remarks:text(item.remarks,4000)};
+    return {partNumber,materialName,description,quantity,unit,unitPrice,totalPrice,remarks:text(item.remarks,4000)};
   });
   const customFields=data.customFields===undefined?[]:data.customFields;
   if(!Array.isArray(customFields)||customFields.length>100||customFields.some((field)=>!field||!text(field.name,120))) throw bad('Additional fields must have a field name and value.');
   for(const file of req.files||[]) validateMachineryFile(file);
   const requesterId=employeeId(req);
-  if(!requesterId) throw bad('The logged-in account is not linked to an Employee Master record.');
-  const employee=await getPool().query(`SELECT id,employee_id,name,department,department_assignments FROM employees WHERE lower(employee_id)=lower($1) AND deleted_at IS NULL AND active=true LIMIT 1`,[requesterId]);
-  if(!employee.rowCount) throw bad('The logged-in employee record could not be found.');
+  let requesterIdentity=requesterId;
+  let requesterName='';
+  let requesterDepartment='';
+  if(isAdmin(req)&&(!requesterId||requesterId==='-')){
+    requesterIdentity='ADMIN';
+    requesterName=req.user?.name||req.user?.username||'Administrator';
+    requesterDepartment=req.user?.department||'Admin';
+  } else {
+    if(!requesterId) throw bad('The logged-in account is not linked to an Employee Master record.');
+    const employee=await getPool().query(`SELECT id,employee_id,name,department,department_assignments FROM employees WHERE lower(employee_id)=lower($1) AND deleted_at IS NULL AND active=true LIMIT 1`,[requesterId]);
+    if(!employee.rowCount) throw bad('The logged-in employee record could not be found.');
+    requesterName=employee.rows[0].name;
+    requesterDepartment=employee.rows[0].department;
+  }
   const prNumber=text(data.prNumber,120).toUpperCase()||`VPR-${randomUUID().slice(0,8).toUpperCase()}`;
   const createToken=text(req.body?.createToken||req.body?.create_token||data.createToken||`create-${randomUUID()}`,120);
   const requestDate=data.requestDate||new Date().toISOString().slice(0,10);
   const client=await getPool().connect();
   try{
     await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))',[`vyastha-purchase-request:${createToken}`]);
     const retried=await client.query(`SELECT * FROM vyavastha_purchase_requests WHERE create_token=$1 LIMIT 1`,[createToken]);
     if(retried.rowCount){
       await client.query('COMMIT');
       return res.json({record:purchaseView(retried.rows[0]),idempotentReplay:true});
     }
+    // Determine request category and source for shared request tracking
+    const explicitCategory = text(data.requestCategory, 40);
+    const explicitSource = text(data.requestSource, 40);
+    let requestCategory = 'GENERAL';
+    let requestSource = 'LEGACY_PURCHASE_REQUEST';
+    if (explicitCategory && ['PRODUCTION','CONSUMABLES_STORE','GENERAL'].includes(explicitCategory.toUpperCase())) {
+      requestCategory = explicitCategory.toUpperCase();
+      requestSource = explicitSource.toUpperCase() || (requestCategory === 'CONSUMABLES_STORE' ? 'CONSUMABLES_STORE' : requestCategory === 'PRODUCTION' ? 'PRODUCTION_DEPARTMENT' : 'LEGACY_PURCHASE_REQUEST');
+    } else if (explicitSource && ['CONSUMABLES_STORE','REORDER_ALERT'].includes(explicitSource.toUpperCase())) {
+      requestSource = explicitSource.toUpperCase();
+    } else if (department && normalizeDepartment(department) === normalizeDepartment('Production Department')) {
+      requestCategory = 'PRODUCTION';
+      requestSource = 'PRODUCTION_DEPARTMENT';
+    } else if (explicitCategory) {
+      requestCategory = explicitCategory.toUpperCase();
+      requestSource = explicitCategory.toUpperCase() + '_STORE';
+    }
+    if(requestCategory==='CONSUMABLES_STORE'&&requestSource==='REORDER_ALERT'){
+      for(const item of items){
+        const partNumber=item.partNumber.toLowerCase();
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))',[`consumables-reorder:${partNumber}`]);
+        const open=await client.query(`SELECT r.pr_number FROM vyavastha_purchase_requests r JOIN vyavastha_purchase_request_items line ON line.purchase_request_id=r.id WHERE r.deleted_at IS NULL AND r.request_category='CONSUMABLES_STORE' AND upper(r.status) IN ('PENDING APPROVAL','PARTIALLY APPROVED','APPROVED') AND lower(line.part_number)=lower($1) AND CASE WHEN line.payload->>'status'='Rejected' THEN 0 WHEN line.payload->>'status'='Partially Approved' THEN COALESCE(NULLIF(line.payload->>'approvedQty','')::numeric,0) WHEN line.payload->>'status'='Approved' OR r.status='Approved' THEN COALESCE(NULLIF(line.payload->>'approvedQty','')::numeric,line.quantity) ELSE line.quantity END>COALESCE((SELECT SUM(receipt.received_qty) FROM consumables_inward_lines receipt JOIN consumables_inward_documents doc ON doc.id=receipt.inward_id AND doc.posted=true WHERE receipt.po_number=r.pr_number AND receipt.po_item_key=line.id),0) LIMIT 1`,[item.partNumber]);
+        if(open.rowCount) throw Object.assign(new Error(`An open Consumables Store Purchase Request (${open.rows[0].pr_number}) already covers part number ${item.partNumber}.`),{status:409});
+      }
+    }
     const saved=await client.query(
-      `INSERT INTO vyavastha_purchase_requests(id,pr_number,department,department_id,status,requested_by_employee_id,vendor_id,vendor_name,request_date,notes,remarks,payload,create_token,created_by,updated_by)
-       VALUES($1,$2,$3,$4,'Pending Approval',$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$13) RETURNING *`,
-      [`vpr-${randomUUID()}`,prNumber,department,departmentId,requesterId,vendor.rows[0].id,vendor.rows[0].name,
+      `INSERT INTO vyavastha_purchase_requests(id,pr_number,department,department_id,status,requested_by_employee_id,vendor_id,vendor_name,request_date,notes,remarks,payload,create_token,created_by,updated_by,request_category,request_source)
+       VALUES($1,$2,$3,$4,'Pending Approval',$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,$16) RETURNING *`,
+      [`vpr-${randomUUID()}`,prNumber,department,departmentId,requesterIdentity,vendor.rows[0].id,vendor.rows[0].name,
        requestDate,text(data.notes,4000),text(data.remarks,4000),
-       JSON.stringify({...data,departmentId,department,vendorId:vendor.rows[0].id,vendorName:vendor.rows[0].name,requestDate,requester:{employeeId:requesterId,name:employee.rows[0].name,department:employee.rows[0].department},items,customFields}),
-       createToken,req.user.email]
+       JSON.stringify({...data,departmentId,department,vendorId:vendor.rows[0].id,vendorName:vendor.rows[0].name,requestDate,requestCategory,requestSource,requester:{employeeId:requesterIdentity,name:requesterName,department:requesterDepartment},items,customFields}),
+       createToken,String(req.user?.email||userId(req)),String(req.user?.email||userId(req)),requestCategory,requestSource]
     );
     const requestRow=saved.rows[0];
     for(let i=0;i<items.length;i++){
       const item=items[i];
       await client.query(
-        `INSERT INTO vyavastha_purchase_request_items(id,purchase_request_id,line_number,part_number,material_name,description,quantity,unit_price,total_price,remarks,payload)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb)`,
-        [`vpr-item-${randomUUID()}`,requestRow.id,i+1,item.partNumber,item.materialName,item.description,item.quantity,item.unitPrice,item.totalPrice,item.remarks,JSON.stringify(item)]
+        `INSERT INTO vyavastha_purchase_request_items(id,purchase_request_id,line_number,part_number,material_name,description,quantity,unit,unit_price,total_price,remarks,payload)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb)`,
+        [`vpr-item-${randomUUID()}`,requestRow.id,i+1,item.partNumber,item.materialName,item.description,item.quantity,item.unit,item.unitPrice,item.totalPrice,item.remarks,JSON.stringify(item)]
       );
     }
     for(const field of customFields){
@@ -1941,16 +2023,16 @@ router.post('/purchase-requests', purchaseRequestUpload.array('files',20), async
       await client.query(
         `INSERT INTO file_blobs(id,file_name,mime_type,size_bytes,scope,metadata,content,checksum_sha256,uploaded_by)
          VALUES($1,$2,$3,$4,'vyavastha-purchase-request',$5::jsonb,$6,$7,$8)`,
-        [fileId,fileName,mimeType,file.size,JSON.stringify({purchaseRequestId:requestRow.id}),file.buffer,checksum,req.user.email]
+        [fileId,fileName,mimeType,file.size,JSON.stringify({purchaseRequestId:requestRow.id}),file.buffer,checksum,String(req.user?.email||userId(req))]
       );
       await client.query(
         `INSERT INTO vyavastha_purchase_request_attachments(id,purchase_request_id,file_id,uploaded_by)
          VALUES($1,$2,$3,$4)`,
-        [attachmentId,requestRow.id,fileId,req.user.email]
+        [attachmentId,requestRow.id,fileId,String(req.user?.email||userId(req))]
       );
     }
     await client.query('COMMIT');
-    await createVyNotification(req,department,'purchase_request','Purchase Request created',`Purchase Request ${prNumber} is pending approval.`,prNumber,'/vyavastha/purchase-requests');
+    await createVyNotification(req,'Admin','purchase_request','Purchase Request created',`Purchase Request ${prNumber} is pending approval.`,prNumber,'/vyavastha/purchase-requests',{eventKey:`vy-purchase-request-created:${prNumber}`,targetPermission:'purchase_request.approve',action:'Approve or reject Purchase Request',actionRequired:'Review and approve Purchase Request',metadata:{prNumber,department,requestCategory,requestSource,vendorName:vendor.rows[0].name,itemCount:items.length,requestedBy:requesterIdentity}});
     res.status(201).json({record:purchaseView(requestRow)});
   }catch(error){
     await client.query('ROLLBACK');
@@ -1964,7 +2046,11 @@ const getPurchaseRequestForUser = async (req, id) => {
   const row=result.rows[0];
   if(!isAdmin(req)){
     if(isManager(req)&&normalizeDepartment(row.department)!==normalizeDepartment(req.user?.department)) throw forbidden('Purchase Request access is restricted to your department.');
-    if(!isManager(req)&&text(row.requested_by_employee_id).toLowerCase()!==employeeId(req).toLowerCase()) throw forbidden('You may access only your own purchase requests.');
+    if(!isManager(req)){
+      // Creator cannot self-approve/reject their own requests even with approval permission
+      if(text(row.requested_by_employee_id).toLowerCase()===employeeId(req).toLowerCase()) throw forbidden('Creators may not approve or reject their own purchase requests.');
+      if(text(row.requested_by_employee_id).toLowerCase()!==employeeId(req).toLowerCase()) throw forbidden('You may access only your own purchase requests.');
+    }
   }
   return row;
 };
@@ -2004,25 +2090,190 @@ router.get('/purchase-requests/:id/attachments/:attachmentId/content', async(req
   res.send(file.content);
 });
 
+const applyPurchaseRequestDecision = async (req, id, status, reason = '') => {
+  const current = await getPool().query(`SELECT * FROM vyavastha_purchase_requests WHERE (id=$1 OR lower(pr_number)=lower($1)) AND deleted_at IS NULL LIMIT 1`,[text(id,120)]);
+  if(!current.rowCount) throw notFound('Purchase Request not found.');
+  const row = current.rows[0];
+  if(isManager(req)&&normalizeDepartment(row.department)!==normalizeDepartment(req.user?.department)) {
+    throw forbidden(`Managers may ${status==='Approved'?'approve':'reject'} purchase requests only from their department.`);
+  }
+  const now = new Date().toISOString();
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    const locked = await client.query(`SELECT * FROM vyavastha_purchase_requests WHERE id=$1 FOR UPDATE`,[row.id]);
+    const itemRows = await client.query(`SELECT * FROM vyavastha_purchase_request_items WHERE purchase_request_id=$1 ORDER BY line_number`,[row.id]);
+    const history = Array.isArray(locked.rows[0].payload?.approvalHistory) ? [...locked.rows[0].payload.approvalHistory] : [];
+    for(const line of itemRows.rows){
+      const quantity = Number(line.quantity);
+      const decision = {
+        status,
+        approvedQty: status==='Approved' ? quantity : 0,
+        rejectedQty: status==='Rejected' ? quantity : 0,
+        reason,
+        notes: '',
+        decidedBy: req.user?.email || '',
+        decidedAt: now
+      };
+      await client.query(`UPDATE vyavastha_purchase_request_items SET payload=$2::jsonb WHERE id=$1`,[line.id, JSON.stringify({...(line.payload||{}), ...decision})]);
+      history.push({
+        id: `vpr-hist-${randomUUID()}`, itemId: line.id, lineNumber: Number(line.line_number),
+        partNumber: line.part_number, materialName: line.material_name, ...decision,
+        actor: req.user?.name || req.user?.email || '', createdAt: now
+      });
+    }
+    const baseItems = Array.isArray(locked.rows[0].payload?.items) ? locked.rows[0].payload.items : [];
+    const items = itemRows.rows.map((line,index)=>({
+      ...(baseItems[index]||{}),
+      id: line.id,
+      lineNumber: Number(line.line_number),
+      status,
+      approvedQty: status==='Approved' ? Number(line.quantity) : 0,
+      rejectedQty: status==='Rejected' ? Number(line.quantity) : 0,
+      decisionReason: reason,
+      decidedBy: req.user?.email || '',
+      decidedAt: now
+    }));
+    const payload = { ...(locked.rows[0].payload||{}), status, items, approvalHistory: history };
+    if(status==='Rejected') payload.rejectionReason = reason;
+    const result = await client.query(
+      `UPDATE vyavastha_purchase_requests SET status=$2,payload=$3::jsonb,version=version+1,updated_by=$4,updated_at=now() WHERE id=$1 RETURNING *`,
+      [row.id, status, JSON.stringify(payload), req.user?.email || '']
+    );
+    const approved = status === 'Approved';
+    await notifyEvent(client, req, {
+      eventKey: `vy-purchase-request-${approved ? 'approved' : 'rejected'}:${row.pr_number}:${Number(row.version) + 1}`,
+      targetDepartment: normalizeDepartment(row.department || 'Purchase Department'),
+      targetEmployeeId: text(row.requested_by_employee_id) || null,
+      sourceDepartment: normalizeDepartment(req.user?.department || 'Admin'),
+      type: approved ? 'vyavastha_purchase_request_approved' : 'vyavastha_purchase_request_rejected',
+      category: 'approvals',
+      severity: approved ? 'success' : 'danger',
+      title: approved ? 'Purchase Request Approved' : 'Purchase Request Rejected',
+      message: `Purchase Request ${row.pr_number} was ${approved ? 'approved' : 'rejected'} by ${req.user?.email || 'an approver'}${reason ? `. Reason: ${reason}` : ''}.`,
+      referenceId: row.pr_number,
+      documentType: 'Purchase Request',
+      documentNumber: row.pr_number,
+      action: approved ? 'Proceed with procurement' : 'Review rejection reason',
+      actionRequired: approved ? 'Create Purchase Indent or Vendor Enquiry' : 'Review and correct the rejected request',
+      navigationPath: '/vyavastha/purchase-requests',
+      metadata: { prNumber: row.pr_number, status, reason, decidedBy: req.user?.email || '', requestCategory: row.request_category || '' }
+    });
+    await client.query('COMMIT');
+    return purchaseView(result.rows[0]);
+  } catch(error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally { client.release(); }
+};
+
 router.post('/purchase-requests/:id/approve',async(req,res)=>{
   requirePermission(req,'purchase_request.approve');
-  const current=await getPool().query(`SELECT * FROM vyavastha_purchase_requests WHERE (id=$1 OR lower(pr_number)=lower($1)) AND deleted_at IS NULL LIMIT 1`,[text(req.params.id,120)]);
-  if(!current.rowCount) throw notFound('Purchase Request not found.');
-  const row=current.rows[0];
-  if(isManager(req)&&normalizeDepartment(row.department)!==normalizeDepartment(req.user?.department)) throw forbidden('Managers may approve purchase requests only from their department.');
-  const result=await getPool().query(`UPDATE vyavastha_purchase_requests SET status='Approved',payload=jsonb_set(payload,'{status}','"Approved"'),version=version+1,updated_by=$2,updated_at=now() WHERE id=$1 RETURNING *`,[row.id,req.user.email]);
-  res.json({record:purchaseView(result.rows[0])});
+  const record = await applyPurchaseRequestDecision(req, req.params.id, 'Approved', text(req.body?.reason,1000));
+  res.json({record});
 });
 
 router.post('/purchase-requests/:id/reject',async(req,res)=>{
   requirePermission(req,'purchase_request.approve');
   const reason=text(req.body?.reason,1000); if(!reason) throw bad('A rejection reason is required.');
+  const record = await applyPurchaseRequestDecision(req, req.params.id, 'Rejected', reason);
+  res.json({record});
+});
+
+const purchaseItemStatuses = new Set(['Pending Approval','Approved','Rejected','Partially Approved']);
+
+router.post('/purchase-requests/:id/items/:itemId/decision',async(req,res)=>{
+  requirePermission(req,'purchase_request.approve');
+  const status = text(req.body?.status,40) || 'Pending Approval';
+  if(!purchaseItemStatuses.has(status)) throw bad('A valid item status is required.');
+  const reason = text(req.body?.reason,1000);
+  const notes = text(req.body?.notes,2000);
+  if((status==='Rejected'||status==='Partially Approved')&&!reason) throw bad('A reason is required for rejection or partial approval.');
   const current=await getPool().query(`SELECT * FROM vyavastha_purchase_requests WHERE (id=$1 OR lower(pr_number)=lower($1)) AND deleted_at IS NULL LIMIT 1`,[text(req.params.id,120)]);
   if(!current.rowCount) throw notFound('Purchase Request not found.');
   const row=current.rows[0];
-  if(isManager(req)&&normalizeDepartment(row.department)!==normalizeDepartment(req.user?.department)) throw forbidden('Managers may reject purchase requests only from their department.');
-  const result=await getPool().query(`UPDATE vyavastha_purchase_requests SET status='Rejected',payload=jsonb_set(jsonb_set(payload,'{status}','"Rejected"'),'{rejectionReason}',to_jsonb($3::text)),version=version+1,updated_by=$2,updated_at=now() WHERE id=$1 RETURNING *`,[row.id,req.user.email,reason]);
-  res.json({record:purchaseView(result.rows[0])});
+  if(isManager(req)&&normalizeDepartment(row.department)!==normalizeDepartment(req.user?.department)) throw forbidden('Managers may approve purchase requests only from their department.');
+  const itemResult=await getPool().query(`SELECT * FROM vyavastha_purchase_request_items WHERE id=$1 AND purchase_request_id=$2 LIMIT 1`,[text(req.params.itemId,160),row.id]);
+  if(!itemResult.rowCount) throw notFound('Purchase Request item not found.');
+  const itemRow=itemResult.rows[0];
+  const requestedQty=Number(itemRow.quantity);
+  const rawApproved=req.body?.approvedQty;
+  const rawRejected=req.body?.rejectedQty;
+  let approvedQty = rawApproved===undefined||rawApproved===null||rawApproved==='' ? undefined : Number(rawApproved);
+  let rejectedQty = rawRejected===undefined||rawRejected===null||rawRejected==='' ? undefined : Number(rawRejected);
+  if(status==='Pending Approval'){
+    approvedQty=0; rejectedQty=0;
+  } else if(status==='Approved'){
+    if(approvedQty===undefined) approvedQty=requestedQty;
+    if(rejectedQty===undefined) rejectedQty=0;
+  } else if(status==='Rejected'){
+    if(rejectedQty===undefined) rejectedQty=requestedQty;
+    if(approvedQty===undefined) approvedQty=0;
+  } else {
+    if(approvedQty===undefined) approvedQty=0;
+    if(rejectedQty===undefined) rejectedQty=0;
+    if(approvedQty+rejectedQty<=0) throw bad('Enter an approved or rejected quantity for partial approval.');
+  }
+  if(!Number.isFinite(approvedQty)||approvedQty<0) throw bad('Approved quantity must be a non-negative number.');
+  if(!Number.isFinite(rejectedQty)||rejectedQty<0) throw bad('Rejected quantity must be a non-negative number.');
+  if(approvedQty>requestedQty+1e-9) throw bad(`Approved quantity must not exceed the requested quantity (${requestedQty}).`);
+  if(rejectedQty>requestedQty+1e-9) throw bad(`Rejected quantity must not exceed the requested quantity (${requestedQty}).`);
+  if(approvedQty+rejectedQty>requestedQty+1e-9) throw bad('Approved and rejected quantities together must not exceed the requested quantity.');
+  const now=new Date().toISOString();
+  const client=await getPool().connect();
+  try{
+    await client.query('BEGIN');
+    const locked=await client.query(`SELECT * FROM vyavastha_purchase_requests WHERE id=$1 FOR UPDATE`,[row.id]);
+    if(!locked.rowCount) throw notFound('Purchase Request not found.');
+    const decision={status,approvedQty,rejectedQty,reason,notes,decidedBy:req.user?.email||'',decidedAt:now};
+    await client.query(`UPDATE vyavastha_purchase_request_items SET payload=$2::jsonb WHERE id=$1`,[itemRow.id,JSON.stringify({...(itemRow.payload||{}),...decision})]);
+    const allItems=await client.query(`SELECT * FROM vyavastha_purchase_request_items WHERE purchase_request_id=$1 ORDER BY line_number`,[row.id]);
+    const fallbackStatus = row.status === 'Approved' || row.status === 'Rejected' ? row.status : 'Pending Approval';
+    const statuses=allItems.rows.map((line)=>line.id===itemRow.id?status:(line.payload?.status||fallbackStatus));
+    let overallStatus='Pending Approval';
+    if(statuses.length&&statuses.every((entry)=>entry==='Approved')) overallStatus='Approved';
+    else if(statuses.length&&statuses.every((entry)=>entry==='Rejected')) overallStatus='Rejected';
+    else if(statuses.some((entry)=>entry!=='Pending Approval')) overallStatus='Partially Approved';
+    const payload={...(locked.rows[0].payload||{})};
+    const baseItems=Array.isArray(payload.items)?payload.items:[];
+    payload.items=allItems.rows.map((line,index)=>{
+      const linePayload=line.payload||{};
+      return {...(baseItems[index]||{}),...linePayload,id:line.id,lineNumber:Number(line.line_number),partNumber:line.part_number,materialName:line.material_name,description:line.description,quantity:Number(line.quantity),unitPrice:Number(line.unit_price),totalPrice:Number(line.total_price),remarks:line.remarks};
+    });
+    const historyEntry={id:`vpr-hist-${randomUUID()}`,itemId:itemRow.id,lineNumber:Number(itemRow.line_number),partNumber:itemRow.part_number,materialName:itemRow.material_name,...decision,actor:req.user?.name||req.user?.email||'',createdAt:now};
+    payload.approvalHistory=Array.isArray(payload.approvalHistory)?[...payload.approvalHistory,historyEntry]:[historyEntry];
+    payload.status=overallStatus;
+    if(overallStatus==='Rejected') payload.rejectionReason=reason;
+    const updated=await client.query(
+      `UPDATE vyavastha_purchase_requests SET status=$2,payload=$3::jsonb,version=version+1,updated_by=$4,updated_at=now() WHERE id=$1 RETURNING *`,
+      [row.id,overallStatus,JSON.stringify(payload),req.user?.email||'']
+    );
+    const approvedItem = status === 'Approved';
+    const rejectedItem = status === 'Rejected';
+    await notifyEvent(client, req, {
+      eventKey: `vy-purchase-request-item-${status.toLowerCase().replace(/\s+/g,'-')}:${row.pr_number}:${itemRow.id}`,
+      targetDepartment: normalizeDepartment(row.department || 'Purchase Department'),
+      targetEmployeeId: text(row.requested_by_employee_id) || null,
+      sourceDepartment: normalizeDepartment(req.user?.department || 'Admin'),
+      type: `vyavastha_purchase_request_item_${approvedItem ? 'approved' : rejectedItem ? 'rejected' : 'partially_approved'}`,
+      category: 'approvals',
+      severity: rejectedItem ? 'danger' : approvedItem ? 'success' : 'warning',
+      title: `Purchase Request Line ${approvedItem ? 'Approved' : rejectedItem ? 'Rejected' : 'Partially Approved'}`,
+      message: `Line ${itemRow.line_number} (${itemRow.part_number || itemRow.material_name}) of Purchase Request ${row.pr_number} was ${status.toLowerCase()}${reason ? `: ${reason}` : ''}. Approved ${approvedQty}, rejected ${rejectedQty}.`,
+      referenceId: row.pr_number,
+      documentType: 'Purchase Request',
+      documentNumber: row.pr_number,
+      action: 'Review Purchase Request decision',
+      actionRequired: rejectedItem ? 'Review rejection reason and resubmit if required' : 'Proceed with approved quantity',
+      navigationPath: '/vyavastha/purchase-requests',
+      metadata: { prNumber: row.pr_number, itemId: itemRow.id, lineNumber: Number(itemRow.line_number), status, approvedQty, rejectedQty, reason, overallStatus }
+    });
+    await client.query('COMMIT');
+    res.json({record:purchaseView(updated.rows[0])});
+  }catch(error){
+    await client.query('ROLLBACK');
+    throw error;
+  }finally{client.release();}
 });
 
 router.get('/skill-matrices/:employeeId',async(req,res)=>{

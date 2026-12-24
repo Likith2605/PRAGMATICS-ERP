@@ -23,6 +23,8 @@ import StoreAuditLogView from '../components/StoreAuditLogView.jsx';
 import EmployeeSearchSelect from '../components/EmployeeSearchSelect.jsx';
 import ReportRegister from '../components/ReportRegister.jsx';
 import VendorMasterAutocomplete from '../components/VendorMasterAutocomplete.jsx';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 const parseINR = (v) => Number(String(v || '').replace(/[^0-9.-]/g, '')) || 0;
 
@@ -184,7 +186,7 @@ const SalesReturnForm = ({ invoices, onCreate, onDone, onCancel }) => {
 
       <div className="template-modal-actions start-actions">
         <button type="button" className="button-secondary" onClick={onCancel}>Cancel</button>
-        <button type="button" className="button-primary" onClick={handleConfirm} disabled={busy}>{busy ? 'Saving…' : 'Confirm Sales Return'}</button>
+        <button type="button" className="button-primary" onClick={handleConfirm} disabled={busy}>{(busy) && <ButtonLoader />}{busy ? 'Saving' : 'Confirm Sales Return'}</button>
       </div>
     </div>
   );
@@ -353,7 +355,7 @@ const PurchaseReturnForm = ({ bills, onCreate, onDone, onCancel }) => {
 
       <div className="template-modal-actions start-actions">
         <button type="button" className="button-secondary" onClick={onCancel}>Cancel</button>
-        <button type="button" className="button-primary" onClick={handleConfirm} disabled={busy}>{busy ? 'Saving…' : 'Confirm Purchase Return'}</button>
+        <button type="button" className="button-primary" onClick={handleConfirm} disabled={busy}>{(busy) && <ButtonLoader />}{busy ? 'Saving' : 'Confirm Purchase Return'}</button>
       </div>
     </div>
   );
@@ -482,7 +484,7 @@ const MaterialReturnsPage = () => {
         </div>
       </div>
 
-      {loading && <p className="muted" role="status">Loading Store returns from PostgreSQL…</p>}
+      {loading && <p className="muted" role="status"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></p>}
       {loadError && <p className="form-error" role="alert">{loadError}</p>}
       {commercialLoadError && <p className="form-error" role="alert">{commercialLoadError}</p>}
       {invoiceSourceError && <p className="form-error" role="alert">{invoiceSourceError}</p>}
@@ -552,7 +554,7 @@ const MaterialReturnsPage = () => {
                 </>
               )}
               {['Draft', 'Rejected'].includes(selectedSalesReturn.status || 'Draft') && hasPermission('material_return.create') && (
-                <button type="button" className="button-secondary" onClick={() => runCommercialReturnAction('sales', selectedSalesReturn.returnNumber, 'delete')}>Delete</button>
+                <DeleteIconButton type="button" className="button-secondary" onClick={() => runCommercialReturnAction('sales', selectedSalesReturn.returnNumber, 'delete')} />
               )}
               <button type="button" className="button-primary" onClick={() => { setViewNumber(null); setMode('list'); setRefreshTick((t) => t + 1); }}>&larr; Back to Sales Returns</button>
             </div>
@@ -634,7 +636,7 @@ const MaterialReturnsPage = () => {
                 </>
               )}
               {['Draft', 'Rejected'].includes(selectedPurchaseReturn.status || 'Draft') && hasPermission('material_return.create') && (
-                <button type="button" className="button-secondary" onClick={() => runCommercialReturnAction('purchase', selectedPurchaseReturn.returnNumber, 'delete')}>Delete</button>
+                <DeleteIconButton type="button" className="button-secondary" onClick={() => runCommercialReturnAction('purchase', selectedPurchaseReturn.returnNumber, 'delete')} />
               )}
               <button type="button" className="button-primary" onClick={() => { setViewNumber(null); setMode('list'); setRefreshTick((t) => t + 1); }}>&larr; Back to Purchase Returns</button>
             </div>
@@ -854,7 +856,7 @@ const CreateReturn = ({ issues, onDone, onCancel }) => {
       <div className="template-modal-actions start-actions">
         <button type="button" className="button-secondary" onClick={onCancel}>Cancel</button>
         <button type="button" className="button-primary" disabled={busy} onClick={handleConfirm}>
-          {busy ? 'Recording...' : 'Confirm Return'}
+          {(busy) && <ButtonLoader />}{busy ? 'Recording' : 'Confirm Return'}
         </button>
       </div>
     </div>

@@ -5,6 +5,7 @@ import { getProjectStoreIssues } from '../services/projectStoreApi.js';
 import { listProcurementRecords } from '../services/procurementIntakeApi.js';
 import { getJobCardMaterialInventory } from '../services/productionApi.js';
 import { normalizeInventoryItem } from '../utils/reportApiData.js';
+import TableSkeleton from './loading/TableSkeleton.jsx';
 import {
   ACK_STATUS,
   computeAckLines,
@@ -168,7 +169,9 @@ const MaterialStatusPanel = ({ jobCardNumber }) => {
         const normalizedInventory = inventoryRows.map(normalizeInventoryItem);
         setRequests(normalizedRequests);
         // Combine regular store issues and project store issues
-        const allIssues = [...issueRows, ...projectIssueRows];
+        // Project store issues have job_card_number; filter by the current job card
+        const projectIssues = projectIssueRows.filter((issue) => issue.job_card_number === jobCardNumber);
+        const allIssues = [...issueRows, ...projectIssues];
         setStoreIssues(allIssues);
         setInventory(normalizedInventory);
         try {
@@ -201,11 +204,15 @@ const MaterialStatusPanel = ({ jobCardNumber }) => {
     .map((mr) => ({
       mr,
       status: mr.status,
-      issues: storeIssues.filter((issue) => issue.mrNumber === mr.mrNumber)
+      issues: storeIssues.filter((issue) => {
+        // Regular store issues have mrNumber; project store issues have job_card_number
+        if (issue.mrNumber) return issue.mrNumber === mr.mrNumber;
+        return issue.job_card_number === jobCardNumber;
+      })
     })), [requests, storeIssues, jobCardNumber]);
 
   if (profile.length === 0) {
-    if (loading) return <div className="content-block" role="status">Loading Job Card material status from PostgreSQL…</div>;
+    if (loading) return <div className="content-block"><TableSkeleton columns={5} rows={5} /></div>;
     if (error) return <div className="content-block"><div role="alert" className="form-error">{error}</div></div>;
     return (
       <div className="content-block">

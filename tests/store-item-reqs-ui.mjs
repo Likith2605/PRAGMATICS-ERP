@@ -236,14 +236,14 @@ ${buildIsolatedApiMockScript(initialProductionApiState, handleProductionApiReque
   const text = () => evaluate('document.body.innerText');
   const rowButtons = () => evaluate(`
     [...document.querySelectorAll('.history-table tbody tr')]
-      .map(r => [...r.querySelectorAll('button')].map(b => b.textContent.trim()).join('+'))
+      .map(r => [...r.querySelectorAll('button')].map(b => b.getAttribute('aria-label') || b.textContent.trim()).join('+'))
       .filter(s => s.length > 0)
       .join('|')
   `);
   const clickButton = async (label, { index = 0, waitMs = 900 } = {}) => {
     const ok = await evaluate(`
       (() => {
-        const matches = [...document.querySelectorAll('button')].filter(b => b.textContent.trim() === ${JSON.stringify(label)});
+        const matches = [...document.querySelectorAll('button')].filter(b => b.textContent.trim() === ${JSON.stringify(label)} || b.getAttribute('aria-label') === ${JSON.stringify(label)} || b.title === ${JSON.stringify(label)});
         if (!matches[${index}]) return false;
         matches[${index}].click();
         return true;

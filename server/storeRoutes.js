@@ -4,6 +4,7 @@ import { getPool } from './database.js';
 import { requireAdmin, safeAuditValues } from './auth.js';
 import { hasPermissionForRole, normalizeDepartment } from './departmentAccess.js';
 import { postStockMovement } from './stockLedger.js';
+import { notifyEvent } from './notificationService.js';
 import {
   calculateMaterialRequestScopeQuantities,
   calculateMaxMaterialRequestQty,
@@ -992,20 +993,46 @@ const transitionRequest = (target, action, allowedFrom) => async (req, res) => {
       const projectId = text(current.rows[0].project_id || payload.projectId);
       const jobCardNumber = text(current.rows[0].job_card_number || payload.jobCardNumber);
       const context = [projectId && `Project ${projectId}`, jobCardNumber && `Job Card ${jobCardNumber}`].filter(Boolean).join(' · ');
-      await client.query(
-        `INSERT INTO erp_notifications
-           (id,event_key,target_department,notification_type,title,message,reference_id,navigation_path,created_by)
-         VALUES($1,$2,'Store Department','material_request_submitted','New Production Material Request',$3,$4,$5,$6)
-         ON CONFLICT(event_key) DO NOTHING`,
-        [
-          randomUUID(),
-          `material-request-submit:${req.params.mrNumber}:${Number(current.rows[0].version) + 1}`,
-          `Material Request ${req.params.mrNumber} submitted by Production${context ? ` — ${context}` : ''} is ready for Store review.`,
-          req.params.mrNumber,
-          '/store/issues?tab=pending',
-          req.user?.email || 'System'
-        ]
-      );
+      await notifyEvent(client, req, {
+        eventKey: `material-request-submit:${req.params.mrNumber}:${Number(current.rows[0].version) + 1}`,
+        targetDepartment: 'Store Department',
+        targetPermission: 'material_request.approve',
+        sourceDepartment: current.rows[0].department || 'Production Department',
+        type: 'material_request_submitted',
+        category: 'requests',
+        severity: 'warning',
+        title: 'New Production Material Request',
+        message: `Material Request ${req.params.mrNumber} submitted by Production${context ? ` — ${context}` : ''} is ready for Store review.`,
+        referenceId: req.params.mrNumber,
+        documentType: 'Material Request',
+        documentNumber: req.params.mrNumber,
+        action: 'Review Material Request',
+        actionRequired: 'Review and approve or issue Material Request',
+        navigationPath: '/store/issues?tab=pending',
+        metadata: { projectId, jobCardNumber, department: current.rows[0].department || 'Production Department' }
+      });
+    } else if (action === 'MATERIAL_REQUEST_APPROVED' || action === 'MATERIAL_REQUEST_REJECTED') {
+      const approved = action === 'MATERIAL_REQUEST_APPROVED';
+      const originDepartment = normalizeDepartment(current.rows[0].department || payload.department || 'Production Department');
+      const reason = text(req.body?.reason);
+      await notifyEvent(client, req, {
+        eventKey: `material-request-${approved ? 'approved' : 'rejected'}:${req.params.mrNumber}:${Number(current.rows[0].version) + 1}`,
+        targetDepartment: originDepartment,
+        targetEmployeeId: text(payload.requestedByEmployeeId || payload.employeeId) || null,
+        sourceDepartment: 'Store Department',
+        type: approved ? 'material_request_approved' : 'material_request_rejected',
+        category: 'approvals',
+        severity: approved ? 'success' : 'danger',
+        title: approved ? 'Material Request Approved' : 'Material Request Rejected',
+        message: `Material Request ${req.params.mrNumber} was ${approved ? 'approved' : 'rejected'} by Store${reason ? `. Reason: ${reason}` : ''}.`,
+        referenceId: req.params.mrNumber,
+        documentType: 'Material Request',
+        documentNumber: req.params.mrNumber,
+        action: approved ? 'Collect material from Store' : 'Review rejection reason',
+        actionRequired: approved ? 'Coordinate material issue with Store' : 'Review and resubmit the request',
+        navigationPath: '/production/material-requests',
+        metadata: { status: target, reason, decidedBy: req.user?.email || '', originDepartment }
+      });
     }
     await client.query('COMMIT');
     res.json({ record: await requestView(client, saved.rows[0]) });
@@ -1312,6 +1339,23 @@ router.post('/issue', requirePermission('material_issue.confirm'), async (req, r
         `Material status ${status} after Store Issue ${issueNumber}`);
     }
     await auditIssue(client, req, issueNumber, 'MATERIAL_ISSUE', null, payload, `Issued ${prepared.length} line(s) against ${mrNumber}`);
+    await notifyEvent(client, req, {
+      eventKey: `material-issue:${issueNumber}`,
+      targetDepartment: normalizeDepartment(mr.department || payload.department || 'Production Department'),
+      sourceDepartment: 'Store Department',
+      type: 'material_issued',
+      category: 'transfers',
+      severity: 'info',
+      title: 'Material Issued from Store',
+      message: `Store Issue ${issueNumber} for Material Request ${mrNumber} was issued to ${receiver.name || receiver.employeeId}.`,
+      referenceId: issueNumber,
+      documentType: 'Store Issue',
+      documentNumber: issueNumber,
+      action: 'Receive issued material',
+      actionRequired: 'Acknowledge receipt of issued material',
+      navigationPath: '/production/material-requests',
+      metadata: { issueNumber, mrNumber, projectId: payload.projectId, jobCardNumber, itemCount: prepared.length, receiver }
+    });
     await client.query('COMMIT');
     res.status(201).json({ success: true, issueNumber, record: payload, stockMovements: prepared.map((line) => ({ itemCode: line.materialId, quantity: line.currentIssueQty })) });
   } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }

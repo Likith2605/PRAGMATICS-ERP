@@ -4,6 +4,8 @@ import NotificationsPanel from '../components/NotificationsPanel.jsx';
 import { listProjectPurchaseRequirements } from '../services/productionApi.js';
 import { createProjectPurchaseIndent } from '../services/procurementIntakeApi.js';
 import { openWorkflowDocument } from '../utils/workflowFiles.js';
+import { TableSkeletonRows } from '../components/loading/TableSkeleton.jsx';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
 
 const badgeClass = (status) =>
   `status-badge st-${String(status || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}`;
@@ -157,7 +159,7 @@ const ProjectPurchaseRequirementsPage = () => {
             </thead>
             <tbody>
               {loading ? (
-                <tr><td colSpan="8" className="no-history-row">Loading Project PO requirements…</td></tr>
+                <TableSkeletonRows columns={8} rows={6} />
               ) : loadFailed ? (
                 <tr><td colSpan="8" className="no-history-row">Requirements are unavailable because loading failed.</td></tr>
               ) : filtered.length === 0 ? (
@@ -274,7 +276,7 @@ const ProjectPurchaseRequirementsPage = () => {
               </button>
             ) : (
               <button className="button-primary" onClick={createIndent} disabled={saving || loading}>
-                {saving ? 'Creating Indent…' : 'Create Purchase Indent & Send for Admin Approval'}
+                {(saving) && <ButtonLoader />}{(saving) && <ButtonLoader />}{saving ? 'Creating Indent' : 'Create Purchase Indent & Send for Admin Approval'}
               </button>
             )}
           </div>

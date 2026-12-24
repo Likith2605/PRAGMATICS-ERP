@@ -9,6 +9,8 @@ import {
 } from '../services/employeeApi.js';
 import { SKILL_ASSESSMENT_RATINGS } from '../../shared/skillAssessmentRatings.js';
 import './employee-profile-form.css';
+import ButtonLoader from './loading/ButtonLoader.jsx';
+import DeleteIconButton from './DeleteIconButton.jsx';
 
 const TABS = ['Personal Details', 'Professional Details', 'Bank & Salary Details', 'Skill Matrix'];
 const GENDERS = [
@@ -374,7 +376,7 @@ const EmployeeProfileForm = ({ open, initialEmployee, employees, onClose, onSave
       {documents.length > 0 ? <ul className="employee-profile-document-list">{documents.map((document) => (
         <li key={document.id}>
           <span>{document.fileName} <small>{DOCUMENT_CATEGORIES.find(([key]) => key === document.category)?.[1] || document.category}</small></span>
-          <span><button type="button" className="button-secondary button-small" disabled={working} onClick={() => openDocument(document)}>Open</button> <button type="button" className="button-secondary button-small" disabled={working} onClick={() => removeDocument(document)}>Delete</button></span>
+          <span><button type="button" className="button-secondary button-small" disabled={working} onClick={() => openDocument(document)}>Open</button> <DeleteIconButton type="button" className="button-secondary button-small" disabled={working} onClick={() => removeDocument(document)} /></span>
         </li>
       ))}</ul> : <p className="muted-text">No employee attachments.</p>}
     </section>
@@ -405,7 +407,7 @@ const EmployeeProfileForm = ({ open, initialEmployee, employees, onClose, onSave
         </nav>
         {error && <div className="form-error" role="alert">{error}</div>}
         {notice && <div className="employee-profile-notice" role="status">{notice}</div>}
-        {loading ? <div className="muted-text" role="status">Loading employee profile…</div> : (
+        {loading ? <div className="muted-text" role="status"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div> : (
           <div className="employee-profile-content">
             {!employee ? (
               <div className="employee-profile-grid">
@@ -479,8 +481,8 @@ const EmployeeProfileForm = ({ open, initialEmployee, employees, onClose, onSave
           <button type="button" className="button-secondary" onClick={close}>Back to List</button>
           {tab > 0 && <button type="button" className="button-secondary" disabled={working || loading} onClick={() => setTab((current) => Math.max(0, current - 1))}>Previous</button>}
           {tab < TABS.length - 1
-            ? <button type="button" className="button-primary" disabled={working || loading || !employee} onClick={() => persist(false)}>{working ? 'Saving…' : 'Save & Next'}</button>
-            : <button type="button" className="button-primary" disabled={working || loading || !employee} onClick={() => persist(true)}>{working ? 'Saving…' : 'Final Save'}</button>}
+            ? <button type="button" className="button-primary" disabled={working || loading || !employee} onClick={() => persist(false)}>{(working) && <ButtonLoader />}{working ? 'Saving' : 'Save & Next'}</button>
+            : <button type="button" className="button-primary" disabled={working || loading || !employee} onClick={() => persist(true)}>{(working) && <ButtonLoader />}{working ? 'Saving' : 'Final Save'}</button>}
         </footer>
       </section>
     </div>

@@ -17,6 +17,8 @@ import {
   reverseAdvanceAdjustment,
   updateAdvance
 } from '../services/advanceApi.js';
+import { TableSkeletonRows } from './loading/TableSkeleton.jsx';
+import DeleteIconButton from './DeleteIconButton.jsx';
 
 const initialForm = () => ({
   date: new Date().toISOString().slice(0, 10),
@@ -305,7 +307,7 @@ const AdvanceRegister = ({
     <div className="content-block" style={{ marginTop: '16px' }}>
       <div className="block-header">
         <h3 className="block-title">{title}</h3>
-        <span className="muted-text">{loading ? 'Loading PostgreSQL records…' : `${filteredRows.length} record(s)`}</span>
+        <span className="muted-text">{loading ? <span className="erp-skeleton erp-skeleton-inline" aria-hidden="true" /> : `${filteredRows.length} record(s)`}</span>
       </div>
 
       <form className="form-grid" onSubmit={handleSave} style={{ marginBottom: '18px' }}>
@@ -399,7 +401,7 @@ const AdvanceRegister = ({
         <table className="history-table report-table">
           <thead><tr>{columns.map((column) => <th key={column.key} style={{ textAlign: column.align === 'right' ? 'right' : 'left' }}>{column.label}</th>)}<th>Action</th></tr></thead>
           <tbody>
-            {loading ? <tr><td colSpan={columns.length + 1} className="no-history-row">Loading advances from PostgreSQL…</td></tr>
+            {loading ? <TableSkeletonRows columns={columns.length + 1} rows={6} />
               : filteredRows.length === 0 ? <tr><td colSpan={columns.length + 1} className="no-history-row">No advances recorded yet.</td></tr>
                 : filteredRows.map((record) => (
                   <tr key={record.advanceNumber}>
@@ -408,7 +410,7 @@ const AdvanceRegister = ({
                       <button type="button" className="button-secondary button-small" disabled={busy} onClick={() => handleEdit(record)}>Edit</button>
                       {record.balanceAmount > 0 && <button type="button" className="button-secondary button-small" disabled={busy} onClick={() => { setAdjusting(record); setAdjustmentForm({ invoiceNumber: '', amount: '' }); }}>Adjust</button>}
                       <button type="button" className="button-secondary button-small" disabled={busy} onClick={() => openHistory(record)}>History</button>
-                      {isAdmin() && <button type="button" className="button-secondary button-small button-delete" disabled={busy} onClick={() => handleDelete(record)}>Delete</button>}
+                      {isAdmin() && <DeleteIconButton type="button" className="button-secondary button-small button-delete" disabled={busy} onClick={() => handleDelete(record)} />}
                     </td>
                   </tr>
                 ))}

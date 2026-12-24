@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { isAdmin } from '../utils/auth.js';
 import { base64ToBlob, confirmFileChecksum, getFileChecksumReview, getMissingChecksumInventory } from '../services/fileApi.js';
+import ButtonLoader from './loading/ButtonLoader.jsx';
 
 const sha256 = async (blob) => {
   const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
@@ -78,7 +79,7 @@ const FileChecksumReviewPanel = () => {
       <p>Enquiry drawing attachments without a checksum are never approved automatically. Compare the PostgreSQL copy with a trusted original before confirming.</p>
       {!inventory ? (
         <button className="button-secondary" type="button" disabled={busy} onClick={() => loadInventory(0)}>
-          {busy ? 'Loading…' : 'Review missing-checksum inventory'}
+          {(busy) && <ButtonLoader />}{busy ? <span className="erp-skeleton erp-skeleton-inline" aria-hidden="true" /> : 'Review missing-checksum inventory'}
         </button>
       ) : (
         <>
@@ -114,7 +115,7 @@ const FileChecksumReviewPanel = () => {
           I compared this PostgreSQL attachment with the identified trusted original.
         </label>
         <button className="button-primary" type="button" disabled={busy || !matches || !reference.trim() || !confirmed} onClick={verify}>
-          {busy ? 'Saving verification…' : 'Confirm comparison and backfill checksum'}
+          {(busy) && <ButtonLoader />}{(busy) && <ButtonLoader />}{busy ? 'Saving verification' : 'Confirm comparison and backfill checksum'}
         </button>
       </div>}
       {error && <p className="form-error" role="alert">{error}</p>}

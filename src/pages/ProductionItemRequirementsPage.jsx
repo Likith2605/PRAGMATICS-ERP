@@ -18,6 +18,7 @@ import { getProductionSalesOrderReference, listProductionSalesOrderReferences } 
 import { buildSalesOrderRequirementItems } from '../utils/salesOrderRequirementItems.js';
 import { saveWorkflowDocument, deleteWorkflowDocument, openWorkflowDocument } from '../utils/workflowFiles.js';
 import { getDrawingInfo, openDrawing, attachDrawing, hasEnquiryDrawing } from '../utils/drawingLookup.js';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 const REQUIREMENT_STATUS = Object.freeze({
   DRAFT: 'Draft',
@@ -733,7 +734,7 @@ const ProductionItemRequirementsPage = () => {
 
   const statusBanner = (
     <>
-      {loading && <div className="form-error" style={{ marginBottom: '12px' }}>Loading item requirements from PostgreSQL…</div>}
+      {loading && <div role="status" aria-label="Loading" style={{ marginBottom: '12px' }}><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div>}
       {loadError && <div className="form-error" style={{ marginBottom: '12px' }}>{loadError}</div>}
       {inventoryError && <div className="form-error" role="alert" style={{ marginBottom: '12px' }}>Inventory not loaded. {inventoryError}</div>}
     </>
@@ -790,14 +791,14 @@ const ProductionItemRequirementsPage = () => {
             <div className="field-group">
               <label>Sales Order Ref</label>
               <select value={form.soNumber} onChange={(e) => void handleSOChange(e.target.value)} disabled={salesOrdersLoading || salesOrderItemsLoading}>
-                <option value="">{salesOrdersLoading ? 'Loading Sales Orders…' : '— Select Sales Order —'}</option>
+                <option value="">— Select Sales Order —</option>
                 {salesOrders.map((so) => (
                   <option key={so.reference} value={so.reference}>
                     {so.reference} — {so.company}
                   </option>
                 ))}
               </select>
-              {salesOrderItemsLoading && <p role="status">Fetching Sales Order items…</p>}
+              {salesOrderItemsLoading && <p role="status" aria-label="Loading"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(300px, 85%)' }} aria-hidden="true" /></p>}
               {salesOrderError && <p className="form-error" role="alert">{salesOrderError}</p>}
             </div>
             <div className="field-group">
@@ -1177,10 +1178,10 @@ const ProductionItemRequirementsPage = () => {
               Required Items ({lines.length}{shortage > 0 ? ` · ${shortage} with shortage` : ''})
             </h3>
             <span className={badgeClass(inventoryReady ? (shortage > 0 ? 'Shortage' : 'Available') : 'Pending')}>
-              {inventoryLoading ? 'Loading inventory…' : inventoryError ? 'Inventory not loaded' : shortage > 0 ? `${shortage} item(s) in shortage` : 'Availability to be checked'}
+              {inventoryLoading ? <span className="erp-skeleton erp-skeleton-inline" aria-hidden="true" /> : inventoryError ? 'Inventory not loaded' : shortage > 0 ? `${shortage} item(s) in shortage` : 'Availability to be checked'}
             </span>
           </div>
-          {inventoryLoading ? <p className="muted-text">Loading inventory…</p> : inventoryError ? null : <div className="history-table-wrapper">
+          {inventoryLoading ? <p className="muted-text"><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></p> : inventoryError ? null : <div className="history-table-wrapper">
             <table className="history-table">
               <thead>
                 <tr>
@@ -1295,13 +1296,11 @@ const ProductionItemRequirementsPage = () => {
                   Cancel Requirement
                 </button>
               )}
-              {isAdmin() && <button
+              {isAdmin() && <DeleteIconButton
                 className="button-secondary"
                 style={{ color: '#dc2626', borderColor: '#fca5a5' }}
                 onClick={() => handleDelete(requirement.requirementNumber)}
-              >
-                Delete
-              </button>}
+               />}
             </div>
           )}
         </div>
@@ -1401,13 +1400,11 @@ const ProductionItemRequirementsPage = () => {
                           </button>
                         )}
                         {canManage && isAdmin() && (
-                          <button
+                          <DeleteIconButton
                             className="button-small button-secondary"
                             style={{ color: '#dc2626', borderColor: '#fca5a5' }}
                             onClick={() => handleDelete(r.requirementNumber)}
-                          >
-                            Delete
-                          </button>
+                           />
                         )}
                       </div>
                     </td>

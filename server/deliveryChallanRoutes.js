@@ -3,6 +3,7 @@ import { getPool } from './database.js';
 import { requireAdmin, safeAuditValues } from './auth.js';
 import { postStockMovement } from './stockLedger.js';
 import { deliveryQuantityRow, normalizeDeliveryQuantity, validateDispatchQuantity } from '../src/utils/deliveryChallanInvoice.js';
+import { notifyEvent } from './notificationService.js';
 
 const router = express.Router();
 const bad = (message) => Object.assign(new Error(message), { status: 400 });
@@ -385,7 +386,26 @@ router.post('/:number/confirm-dispatch', async (req, res) => {
     const payload = { ...current.rows[0].payload, dcDetails: { ...current.rows[0].payload.dcDetails, challanStatus: 'Dispatched' } };
     await confirmDispatchRequest(client, req, payload, number);
     const saved = await client.query("UPDATE delivery_challans SET status='Dispatched',payload=$2::jsonb,version=version+1,updated_at=now(),updated_by=$3 WHERE dc_number=$1 RETURNING *", [number, JSON.stringify(payload), req.user.email]);
-    await audit(client, req, number, 'DISPATCH', current.rows[0].payload, payload); await client.query('COMMIT'); res.json({ record: view(saved.rows[0]) });
+    await audit(client, req, number, 'DISPATCH', current.rows[0].payload, payload);
+    await notifyEvent(client, req, {
+      eventKey: `delivery-challan-dispatched:${number}`,
+      targetDepartment: 'Store Department',
+      targetPermission: 'delivery.view',
+      sourceDepartment: 'Sales Department',
+      type: 'delivery_challan_dispatched',
+      category: 'transfers',
+      severity: 'info',
+      title: 'Delivery Challan Dispatched',
+      message: `Delivery Challan ${number} for ${customerNameOf(payload) || 'the customer'} has been dispatched.`,
+      referenceId: number,
+      documentType: 'Delivery Challan',
+      documentNumber: number,
+      action: 'Track dispatch and update records',
+      actionRequired: '',
+      navigationPath: `/store/regular/delivery-challans?dc=${encodeURIComponent(number)}`,
+      metadata: { dcNumber: number, customer: customerNameOf(payload), itemCount: (payload.items || []).length }
+    });
+    await client.query('COMMIT'); res.json({ record: view(saved.rows[0]) });
   } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
 });
 router.delete('/:number', requireAdmin, async (req, res) => {

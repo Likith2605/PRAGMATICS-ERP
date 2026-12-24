@@ -10,6 +10,8 @@ import { viewDrawingFile } from '../utils/fileViewer.js';
 import AddableSelect from '../components/AddableSelect.jsx';
 import MaterialNameSelector from '../components/MaterialNameSelector.jsx';
 import { DEFAULT_UNITS } from '../utils/addableMasters.js';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 /** Opens the authoritative PostgreSQL drawing for a project + drawing number. */
 const openDrawingPDF = async (projectId, drawingNumber) => {
@@ -123,7 +125,7 @@ const BOMPage = () => {
         </div>
       </div>
 
-      {loading && <div className="form-error" style={{ marginBottom: '12px' }}>Loading BOMs from PostgreSQL…</div>}
+      {loading && <div role="status" aria-label="Loading" style={{ marginBottom: '12px' }}><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div>}
       {error && <div className="form-error" style={{ marginBottom: '12px' }}>{error}</div>}
 
       {mode === 'create' || mode === 'edit' ? (
@@ -199,7 +201,7 @@ const BOMPage = () => {
                         {canCreate && (
                           <>
                             <button type="button" className="button-secondary button-small" onClick={() => handleEdit(bom)}>Edit</button>
-                            {isAdmin() && <button type="button" className="button-secondary button-small" onClick={() => handleDelete(bom)} style={{ color: '#dc2626' }}>Delete</button>}
+                            {isAdmin() && <DeleteIconButton type="button" className="button-secondary button-small" onClick={() => handleDelete(bom)} style={{ color: '#dc2626' }} />}
                           </>
                         )}
                       </div>
@@ -455,7 +457,7 @@ const BOMForm = ({ bom, onSave, onCancel }) => {
       </div>
 
       <div style={{ marginTop: '16px', display: 'flex', gap: '10px' }}>
-        <button type="submit" className="button-primary" disabled={busy}>{busy ? 'Saving...' : bom ? 'Update Item List' : 'Create Item List'}</button>
+        <button type="submit" className="button-primary" disabled={busy}>{(busy) && <ButtonLoader />}{busy ? 'Saving' : bom ? 'Update Item List' : 'Create Item List'}</button>
         <button type="button" className="button-secondary" onClick={onCancel}>Cancel</button>
       </div>
     </form>
@@ -475,7 +477,7 @@ const BOMDetailView = ({ bom, onBack, onEdit, onDelete, canCreate, onViewDrawing
       </div>
       <div style={{ display: 'flex', gap: '8px' }}>
         {canCreate && <button type="button" className="button-secondary" onClick={onEdit}>Edit</button>}
-        {isAdmin() && <button type="button" className="button-secondary" onClick={onDelete} style={{ color: '#dc2626' }}>Delete</button>}
+        {isAdmin() && <DeleteIconButton type="button" className="button-secondary" onClick={onDelete} style={{ color: '#dc2626' }} />}
         <button type="button" className="button-secondary" onClick={onBack}>&larr; Back</button>
       </div>
     </div>

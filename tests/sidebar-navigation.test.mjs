@@ -15,7 +15,8 @@ const nested = filterNavigationItems([
 assert.equal(nested.length, 1);
 assert.equal(nested[0].children[0].path, '/inventory');
 const multiDepartmentUser = { assignments: [{ department: 'Sales Department' }, { department: 'Store Department' }], activeDepartment: 'Store Department', department: 'Store Department' };
-assert.equal(homePathFor(multiDepartmentUser), '/workflow');
+assert.equal(homePathFor(multiDepartmentUser), '/store/regular/dashboard');
+assert.equal(homePathFor({ roleKey: 'admin', role: 'Administrator', department: 'Store Department' }), '/', 'Admin role always lands on the Admin dashboard');
 assert.equal(dashboardNavigationItemFor('Admin').path, '/');
 assert.equal(dashboardNavigationItemFor('Sales Department').path, '/sales-dashboard');
 assert.equal(dashboardNavigationItemFor('Production Department'), null);

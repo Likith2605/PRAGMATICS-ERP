@@ -3,6 +3,7 @@ import { getPool } from './database.js';
 import { requireAdmin, safeAuditValues } from './auth.js';
 import { money, convertToINR } from '../src/utils/currency.js';
 import { sameCustomer } from '../src/utils/salesOrderCustomerPOs.js';
+import { notifyEvent } from './notificationService.js';
 
 const router = express.Router();
 const badRequest = (message) => Object.assign(new Error(message), { status: 400 });
@@ -253,6 +254,41 @@ router.post('/', async (req, res) => {
     );
     await insertItems(client, number, payload.items);
     await audit(client, req, { number, action: 'CREATE', after: payload });
+    await notifyEvent(client, req, {
+      eventKey: `sales-order-created:${number}`,
+      targetDepartment: 'Store Department',
+      targetPermission: 'store.module',
+      sourceDepartment: 'Sales Department',
+      type: 'sales_order_created',
+      category: 'requests',
+      severity: 'info',
+      title: 'New Sales Order Received',
+      message: `Sales Order ${number} for ${customer.customerName || customer.companyName}${details.projectId ? ` (Project ${details.projectId})` : ''} was created and may require material planning and dispatch.`,
+      referenceId: number,
+      documentType: 'Sales Order',
+      documentNumber: number,
+      action: 'Review material availability and dispatch plan',
+      actionRequired: 'Check Store material availability for the Sales Order',
+      navigationPath: `/sales-order?so=${encodeURIComponent(number)}`,
+      metadata: { soNumber: number, customer: customer.customerName || customer.companyName || '', projectId: details.projectId || '', grandTotal: total, currency, itemCount: payload.items.length }
+    });
+    await notifyEvent(client, req, {
+      eventKey: `sales-order-created-production:${number}`,
+      targetDepartment: 'Production Department',
+      sourceDepartment: 'Sales Department',
+      type: 'sales_order_created',
+      category: 'requests',
+      severity: 'info',
+      title: 'New Sales Order for Production Planning',
+      message: `Sales Order ${number} for ${customer.customerName || customer.companyName}${details.projectId ? ` (Project ${details.projectId})` : ''} is ready for production planning.`,
+      referenceId: number,
+      documentType: 'Sales Order',
+      documentNumber: number,
+      action: 'Plan production / job card',
+      actionRequired: 'Review the Sales Order and plan production',
+      navigationPath: `/sales-order?so=${encodeURIComponent(number)}`,
+      metadata: { soNumber: number, customer: customer.customerName || customer.companyName || '', projectId: details.projectId || '' }
+    });
     await client.query('COMMIT');
     res.status(201).json({ record: view(result.rows[0]), duplicate: false });
   } catch (error) { await client.query('ROLLBACK'); throw error; }

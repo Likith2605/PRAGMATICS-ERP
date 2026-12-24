@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { saveWorkflowDocument } from '../utils/workflowFiles.js';
 import { getReceiptTypeOptions } from '../utils/replacementEligibility.js';
+import ButtonLoader from './loading/ButtonLoader.jsx';
 
 const numeric = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
 const text = (value) => String(value ?? '').trim();
@@ -746,9 +747,7 @@ const ProjectReceiptForm = ({
           className="button-primary"
           disabled={uploading || busy || !selectedOrder || effectiveReceiptType === 'none'}
         >
-          {busy
-            ? 'Saving Material Receipt…'
-            : isReplacement
+          {(busy) && <ButtonLoader />}{(busy) && <ButtonLoader />}{busy ? 'Saving Material Receipt' : isReplacement
               ? 'Save Replacement Receipt'
               : 'Save Material Receipt'}
         </button>

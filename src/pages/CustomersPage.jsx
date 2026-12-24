@@ -18,6 +18,8 @@ import { validateContactField } from '../../shared/fieldValidation.js';
 import { customerPhonePayload, formatCustomerPhone, normalizeCustomerPhone, validateCustomerPhone } from '../../shared/customerPhone.js';
 import CountryCodePhoneInput from '../components/CountryCodePhoneInput.jsx';
 import { CUSTOMER_EXCEL_COLUMNS, mapCustomerExcelRow, validateCustomerExcelRow } from '../utils/customerExcelImport.js';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
+import DeleteIconButton from '../components/DeleteIconButton.jsx';
 
 /**
  * Customers — Vyapar-style Parties page.
@@ -545,8 +547,8 @@ const CustomersPage = () => {
           <button type="button" className="button-secondary button-small" onClick={() => refreshMasters().catch((err) => setMasterError(err.message))}>Retry</button>
         </div>
       )}
-      {masterLoading && <div role="status" style={{ margin: '12px 0', color: '#475569' }}>Loading customers from PostgreSQL…</div>}
-      {transactionsLoading && <div role="status" style={{ margin: '12px 0', color: '#475569' }}>Loading customer transactions from PostgreSQL…</div>}
+      {masterLoading && <div role="status" style={{ margin: '12px 0', color: '#475569' }}><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div>}
+      {transactionsLoading && <div role="status" style={{ margin: '12px 0', color: '#475569' }}><span className="erp-skeleton erp-skeleton--line" style={{ display: 'block', width: 'min(340px, 85%)' }} aria-hidden="true" /></div>}
       {transactionsMessage && <div role="alert" style={{ margin: '12px 0', padding: '10px 12px', borderRadius: 8, color: '#991b1b', background: '#fef2f2', border: '1px solid #fecaca' }}>{transactionsMessage}</div>}
       {showCustomerModal && (
         <div role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !masterBusy) setShowCustomerModal(false); }} style={{ position: 'fixed', inset: 0, zIndex: 1000, background: 'rgba(15,23,42,.48)', display: 'grid', placeItems: 'center', padding: 16 }}>
@@ -585,7 +587,7 @@ const CustomersPage = () => {
             {customerFormError && <div role="alert" style={{ color: '#b91c1c', marginTop: 12 }}>{customerFormError}</div>}
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 20 }}>
               <button type="button" className="button-secondary" onClick={() => setShowCustomerModal(false)} disabled={masterBusy}>Cancel</button>
-              <button type="submit" className="button-primary" disabled={masterBusy}>{masterBusy ? 'Saving…' : 'Save Customer'}</button>
+              <button type="submit" className="button-primary" disabled={masterBusy}>{(masterBusy) && <ButtonLoader />}{masterBusy ? 'Saving' : 'Save Customer'}</button>
             </div>
           </form>
         </div>
@@ -607,7 +609,7 @@ const CustomersPage = () => {
           {customerActionMessage && <div role="alert" style={{ marginBottom: 16, padding: 10, borderRadius: 7, color: '#991b1b', background: '#fef2f2', border: '1px solid #fecaca', fontSize: 13 }}>{customerActionMessage.text}</div>}
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
             <button type="button" className="button-secondary" disabled={deleteCustomerBusy} onClick={() => { setDeleteCustomerTarget(null); setCustomerActionMessage(null); }}>Cancel</button>
-            <button type="button" className="button-primary" disabled={deleteCustomerBusy} onClick={confirmDeleteCustomer} style={{ background: '#b91c1c', borderColor: '#b91c1c' }}>{deleteCustomerBusy ? 'Deleting…' : 'Delete Customer'}</button>
+            <DeleteIconButton busy={deleteCustomerBusy} label="Delete Customer" className="button-primary" onClick={confirmDeleteCustomer} style={{ background: '#b91c1c', borderColor: '#b91c1c', color: '#fff', width: 38, height: 38, minWidth: 38 }} />
           </div>
         </section>
       </div>}
@@ -655,9 +657,7 @@ const CustomersPage = () => {
           <div style={{ maxHeight: '66vh', overflowY: 'auto' }}>
             {filtered.length === 0 ? (
               <div style={{ padding: '40px 16px', textAlign: 'center', color: '#94a3b8', fontSize: '13px' }}>
-                {masterLoading
-                  ? 'Loading customers from PostgreSQL…'
-                  : masterRecords.length === 0
+                {masterLoading ? <span className="erp-skeleton erp-skeleton-inline" aria-hidden="true" /> : masterRecords.length === 0
                     ? 'No customers on record. Add the first customer.'
                     : 'No parties match your search.'}
               </div>
@@ -799,7 +799,7 @@ const CustomersPage = () => {
                 <ActionBtn icon="＋" label="Tax Invoice" onClick={() => navigate('/customer-invoice')} />
                 <span style={{ flex: 1 }} />
                 {active.id && <button type="button" className="button-secondary button-small" title="Edit Customer" onClick={() => openCustomerForm(masterRecords.find((record) => String(record.id) === String(active.id)) || active)} disabled={masterBusy}>Edit</button>}
-                {adminUser && active.id && <button type="button" className="button-secondary button-small" title="Delete Customer" onClick={() => { setCustomerActionMessage(null); setDeleteCustomerTarget(active); }} style={{ color: '#b91c1c', borderColor: '#fecaca' }}><Trash2 size={14} aria-hidden="true" /> Delete</button>}
+                {adminUser && active.id && <DeleteIconButton type="button" className="button-secondary button-small" title="Delete Customer" onClick={() => { setCustomerActionMessage(null); setDeleteCustomerTarget(active); }} style={{ color: '#b91c1c', borderColor: '#fecaca' }} />}
                 <button type="button" className="button-secondary button-small" onClick={downloadLedger} title="Download ledger as PDF (statement of account)">
                   ⬇ Download Ledger PDF
                 </button>

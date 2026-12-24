@@ -1,0 +1,118 @@
+.app-shell .consumables-dashboard-page {
+  --consumables-dashboard-navy: #17324d;
+  --consumables-dashboard-muted: #64748b;
+}
+
+.app-shell .consumables-dashboard-page .consumables-dashboard-header {
+  align-items: center;
+  margin-bottom: 16px;
+}
+
+.app-shell .consumables-dashboard-page .consumables-dashboard-header h1 {
+  margin-bottom: 0;
+  color: var(--consumables-dashboard-navy);
+}
+
+.app-shell .consumables-dashboard-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.app-shell .consumables-dashboard-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.app-shell .consumables-dashboard-refresh:disabled {
+  cursor: wait;
+  opacity: .7;
+}
+
+.app-shell .consumables-dashboard-error { margin-bottom: 12px; }
+
+.app-shell .consumables-dashboard-metric-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.app-shell .consumables-dashboard-metric {
+  display: flex;
+  min-width: 0;
+  min-height: 108px;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 15px;
+  padding: 15px 16px;
+  border: 1px solid #d5e4f2;
+  border-radius: 10px;
+  background: #eff6fc;
+}
+
+.app-shell .consumables-dashboard-metric:nth-child(1) { background: #eff6fc; border-color: #d5e4f2; --consumables-dashboard-icon: #587da8; }
+.app-shell .consumables-dashboard-metric:nth-child(2) { background: #edf8f7; border-color: #d1e9e5; --consumables-dashboard-icon: #4b8982; }
+.app-shell .consumables-dashboard-metric:nth-child(3) { background: #fff5e9; border-color: #f0dfc6; --consumables-dashboard-icon: #a9783f; }
+.app-shell .consumables-dashboard-metric:nth-child(4) { background: #fff0f0; border-color: #f0d8d9; --consumables-dashboard-icon: #b75e66; }
+.app-shell .consumables-dashboard-metric:nth-child(5) { background: #f4f0fb; border-color: #e1d9f0; --consumables-dashboard-icon: #7864a1; }
+.app-shell .consumables-dashboard-metric:nth-child(6) { background: #eff8ef; border-color: #d7e9d7; --consumables-dashboard-icon: #53845c; }
+.app-shell .consumables-dashboard-metric:nth-child(7) { background: #fff9e8; border-color: #eee3bd; --consumables-dashboard-icon: #947a35; }
+.app-shell .consumables-dashboard-metric:nth-child(8) { background: #f5f0fc; border-color: #e1d8f0; --consumables-dashboard-icon: #79659c; }
+
+.app-shell .consumables-dashboard-metric-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 9px;
+  color: #41566d;
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.4;
+}
+
+.app-shell .consumables-dashboard-metric-heading svg {
+  flex: 0 0 auto;
+  color: var(--consumables-dashboard-icon, #587da8);
+}
+
+.app-shell .consumables-dashboard-metric-value {
+  color: var(--consumables-dashboard-navy);
+  font-size: 31px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 750;
+  line-height: 1;
+}
+
+.app-shell .consumables-dashboard-panel {
+  margin-top: 16px;
+  padding: 16px;
+  background: #fff;
+  border: 1px solid #d5e4f2;
+  border-radius: 10px;
+}
+.app-shell .consumables-dashboard-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.app-shell .consumables-dashboard-panel-head h2 { margin: 0 0 4px; color: var(--consumables-dashboard-navy); font-size: 17px; }
+.app-shell .consumables-dashboard-panel-head p { margin: 0; color: var(--consumables-dashboard-muted); font-size: 13px; }
+.app-shell .consumables-dashboard-panel-empty { margin: 0; color: var(--consumables-dashboard-muted); }
+.app-shell .consumables-dashboard-table td, .app-shell .consumables-dashboard-table th { font-variant-numeric: tabular-nums; }
+
+@media (max-width: 1000px) {
+  .app-shell .consumables-dashboard-metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 560px) {
+  .app-shell .consumables-dashboard-page .consumables-dashboard-header { align-items: flex-start; }
+  .app-shell .consumables-dashboard-actions { justify-content: flex-start; }
+  .app-shell .consumables-dashboard-metric-grid { grid-template-columns: 1fr; }
+  .app-shell .consumables-dashboard-metric { min-height: 96px; }
+}

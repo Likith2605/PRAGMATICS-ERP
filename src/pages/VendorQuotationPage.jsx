@@ -42,6 +42,7 @@ import {
   hasQuotationForEnquiryVendor,
   vendorEntryName
 } from '../utils/vendorQuotationVendor.js';
+import ButtonLoader from '../components/loading/ButtonLoader.jsx';
 
 const STATUS_COLORS = {
   Received: { bg: '#eff6ff', color: '#1d4ed8' },
@@ -1073,7 +1074,7 @@ const VendorQuotationPage = () => {
           )}
 
           <div className="form-actions" style={{ marginTop: '20px' }}>
-            <button type="button" className="button-primary" onClick={handleCreateVQ} disabled={busy}>{busy ? 'Saving...' : revisingQuotation ? 'Submit Revision for Admin Review' : editingQuotation ? 'Update Vendor Quotation' : 'Save Vendor Quotation'}</button>
+            <button type="button" className="button-primary" onClick={handleCreateVQ} disabled={busy}>{(busy) && <ButtonLoader />}{(busy) && <ButtonLoader />}{busy ? 'Saving' : revisingQuotation ? 'Submit Revision for Admin Review' : editingQuotation ? 'Update Vendor Quotation' : 'Save Vendor Quotation'}</button>
             <button type="button" className="button-secondary" onClick={handleBackToList} disabled={busy}>Cancel</button>
           </div>
         </div>
@@ -1192,7 +1193,7 @@ const VendorQuotationPage = () => {
             </table>
           </div>
           <div className="form-actions">
-            <button type="button" className="button-primary" onClick={handleCreateFollowup} disabled={followupBusy}>{followupBusy ? 'Creating...' : 'Create Follow-up Enquiry'}</button>
+            <button type="button" className="button-primary" onClick={handleCreateFollowup} disabled={followupBusy}>{(followupBusy) && <ButtonLoader />}{(followupBusy) && <ButtonLoader />}{followupBusy ? 'Creating' : 'Create Follow-up Enquiry'}</button>
           </div>
         </section>
       )}
@@ -1239,7 +1240,7 @@ const VendorQuotationPage = () => {
           </div>
           <div className="form-actions">
             <button type="button" className="button-primary" onClick={handleSendFollowupEmail} disabled={followupEmailBusy || !followupEmailDraft.subject.trim() || !followupEmailDraft.body.trim()}>
-              {followupEmailBusy ? 'Sending enquiry...' : 'Send Vendor Enquiry Email'}
+              {(followupEmailBusy) && <ButtonLoader />}{followupEmailBusy ? 'Sending enquiry' : 'Send Vendor Enquiry Email'}
             </button>
           </div>
         </section>
@@ -1538,7 +1539,7 @@ const VendorQuotationPage = () => {
                       {event.purchaseRemarks ? ` · Purchase remarks: ${event.purchaseRemarks}` : ''}
                       {!event.purchaseRemarks && event.reason ? ` · ${event.reason}` : ''}
                     </p>
-                  )) : !revisionHistoryErrors[vq.quotationNumber] ? <p>{revisionHistory ? 'No revision activity is available.' : 'Loading revision activity…'}</p> : null}
+                  )) : !revisionHistoryErrors[vq.quotationNumber] ? <p role="status" aria-label="Loading"><span className="erp-skeleton erp-skeleton-inline" aria-hidden="true" /></p> : null}
                 </div>
 
                 {(vq.otherTerms || vq.remarks) && (
